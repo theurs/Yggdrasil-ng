@@ -51,7 +51,9 @@ listen = ["tcp://0.0.0.0:0"]
 if_name = "auto"
 
 # Maximum Transmission Unit (MTU) for the TUN interface.
-if_mtu = 65535
+# 8192 works noticeably better on symmetric 100 Mbit/s links than the
+# old 65535 default (less overhead per packet at that bandwidth).
+if_mtu = 8192
 
 # DNS servers to assign to the TUN interface (Windows only). Useful when you use
 # DNS servers inside the Yggdrasil network. Ignored on other platforms.
@@ -79,9 +81,13 @@ if_mtu = 65535
 # on the local network without manual configuration.
 #
 # Each entry controls which network interfaces participate in discovery.
-# Multiple entries can be added to apply different settings per interface.
+# Multiple entries can be added to apply different settings per interface (first match wins).
 #
-# filter   - glob pattern to match interface names, e.g. "eth*", "en*", "*" (default: "*")
+# filter   - glob pattern (or array of patterns, `!` negates) to match interface names,
+#            e.g. "*", "eth*", or ["*", "!*VMware*"] (default: "*")
+# types    - interface types to include: "ethernet", "wifi", "virtual", "all"
+#            (default: ["ethernet", "wifi"] — skips VPNs, tunnels, and virtual bridges)
+# exclude  - optional list of glob patterns to exclude specific interfaces (default: [])
 # beacon   - advertise this node's presence on matching interfaces (default: true)
 # listen   - connect to other nodes discovered on matching interfaces (default: true)
 # port     - TLS listener port for this interface, 0 = auto-assign (default: 0)
@@ -91,6 +97,8 @@ if_mtu = 65535
 #            will discover each other on this interface (default: none)
 [[multicast_interfaces]]
 filter = "*"
+types = ["ethernet", "wifi"]
+exclude = []
 beacon = true
 listen = true
 # port = 0
@@ -115,11 +123,51 @@ listen = true
 # Built-in stateful firewall. Default policy when enabled: drop inbound
 # from the mesh unless it's a reply to outbound traffic, comes from a
 # whitelisted source subnet, or hits an explicitly opened port. Outbound
-# is always allowed. Default off so servers reachable only via Yggdrasil
-# keep working after upgrade.
+# is always allowed.
 [firewall]
-enable = false
-open_tcp = [22, 80, 443]
-open_udp = [53]
+enable = true
+open_tcp = []
+open_udp = []
 # open_all_for = ["200:abcd:1234::/48"]   # trusted friend subnets
 allow_icmp_echo = true
+
+# Automatic public peer manager.
+# Ensures global Yggdrasil connectivity out of the box, selects low-latency
+# stable peers, caches discovered peers next to the log (or config/temp),
+# and temporarily pauses flapping/dead configured peers.
+[auto_peers]
+enable = true
+target_peers = 3
+schemes = ["tls", "quic", "tcp", "ws", "wss"]
+sources = ["https://publicpeers.neilalexander.dev/"]
+# cache_file = ""                # empty = auto (next to --logto / --config / temp)
+manual_cooldown_secs = 600       # pause flapping/dead manual `peers` for 10 min
+
+# Built-in P2P NAT traversal (Yggdrasil-Jumper).
+# Automatically punches NAT via STUN + UDP/QUIC for active sessions to establish
+# direct low-latency links without intermediary relays.
+# Works natively with other yggdrasil-ng nodes via internal protocol (no open
+# firewall ports needed), and optionally falls back to UDP:4701 for standalone
+# yggdrasil-jumper v0.4 (QUIC mode).
+[jumper]
+enable = true
+legacy_compat = true
+listen_port = 4701
+allow_ipv4 = true
+allow_ipv6 = true
+stun_servers = [
+    "stun.sipnet.ru:3478",
+    "stun.comtube.ru:3478",
+    "stun.cloudflare.com:3478",
+    "stun.nextcloud.com:443",
+    "stun.sipgate.net:3478",
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.freeswitch.org:3478",
+    "stun.voip.blackberry.com:3478",
+]
+# whitelist = []                 # empty = all sessions; or ["200:abcd::/64", "201::1"]
+only_peers_advertising_jumper = false
+avoid_redundant_peering = true
+retry_cooldown_secs = 300
+priority = 0

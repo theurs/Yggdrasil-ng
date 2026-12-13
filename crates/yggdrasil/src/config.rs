@@ -4,14 +4,36 @@ use std::collections::HashMap;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
+/// Network interface category for multicast discovery filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MulticastInterfaceType {
+    Ethernet,
+    #[serde(alias = "wi-fi")]
+    Wifi,
+    Virtual,
+    All,
+}
+
 /// Per-interface multicast discovery configuration.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MulticastInterfaceConfig {
-    /// Glob pattern to match network interface names.
+    /// Glob pattern (or list of patterns; `!` negates) to match network interface names.
     /// Accepts the legacy name `regex` for backwards compatibility
     /// (the value has always been interpreted as a glob, despite the old name).
-    #[serde(default = "default_multicast_filter", alias = "regex")]
-    pub filter: String,
+    #[serde(
+        default = "default_multicast_filter",
+        alias = "regex",
+        deserialize_with = "deserialize_string_or_vec",
+        serialize_with = "serialize_string_or_vec"
+    )]
+    pub filter: Vec<String>,
+    /// Interface types to allow (default: ["ethernet", "wifi"]).
+    #[serde(default = "default_multicast_types")]
+    pub types: Vec<MulticastInterfaceType>,
+    /// Glob patterns to exclude specific interfaces.
+    #[serde(default)]
+    pub exclude: Vec<String>,
     /// Whether to send beacons on matching interfaces.
     #[serde(default = "default_true")]
     pub beacon: bool,
@@ -29,8 +51,62 @@ pub struct MulticastInterfaceConfig {
     pub password: String,
 }
 
-fn default_multicast_filter() -> String {
-    "*".to_string()
+fn default_multicast_filter() -> Vec<String> {
+    vec!["*".to_string()]
+}
+
+fn default_multicast_types() -> Vec<MulticastInterfaceType> {
+    vec![
+        MulticastInterfaceType::Ethernet,
+        MulticastInterfaceType::Wifi,
+    ]
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrVec;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrVec {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or a sequence of strings")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(vec![v.to_string()])
+        }
+
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(vec![v])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element::<String>()? {
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVec)
+}
+
+fn serialize_string_or_vec<S>(values: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if values.len() == 1 {
+        serializer.serialize_str(&values[0])
+    } else {
+        values.serialize(serializer)
+    }
 }
 
 fn default_true() -> bool {
@@ -39,7 +115,9 @@ fn default_true() -> bool {
 
 fn default_multicast_interfaces() -> Vec<MulticastInterfaceConfig> {
     vec![MulticastInterfaceConfig {
-        filter: "*".to_string(),
+        filter: default_multicast_filter(),
+        types: default_multicast_types(),
+        exclude: Vec::new(),
         beacon: true,
         listen: true,
         port: 0,
@@ -49,7 +127,7 @@ fn default_multicast_interfaces() -> Vec<MulticastInterfaceConfig> {
 }
 
 /// Yggdrasil node configuration.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// Ed25519 private key as hex string (128 hex chars = 64 bytes).
     #[serde(default)]
@@ -71,7 +149,7 @@ pub struct Config {
     #[serde(default = "default_if_name")]
     pub if_name: String,
 
-    /// TUN MTU (default 65535).
+    /// TUN MTU (default 8192; noticeably better than 65535 on symmetric 100 Mbit/s links).
     #[serde(default = "default_mtu")]
     pub if_mtu: u64,
 
@@ -111,16 +189,176 @@ pub struct Config {
     /// from the per-peer/per-multicast `password`, which gates direct peering.
     #[serde(default)]
     pub group_password: String,
+
+    /// Automatic public peer manager configuration.
+    #[serde(default)]
+    pub auto_peers: AutoPeersConfig,
+
+    /// Built-in NAT traversal (yggdrasil-jumper) configuration.
+    #[serde(default)]
+    pub jumper: JumperConfig,
 }
 
-/// Built-in stateful firewall configuration. Default-off; when enabled,
+/// Built-in P2P NAT traversal configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JumperConfig {
+    /// Enable built-in NAT traversal for active sessions (default: true).
+    #[serde(default = "default_true")]
+    pub enable: bool,
+
+    /// Enable compatibility with standalone `yggdrasil-jumper` v0.4 over UDP `listen_port` (default: true).
+    #[serde(default = "default_true")]
+    pub legacy_compat: bool,
+
+    /// UDP port on the Yggdrasil TUN interface for legacy `yggdrasil-jumper` v0.4 signaling (default: 4701).
+    #[serde(default = "default_jumper_listen_port")]
+    pub listen_port: u16,
+
+    /// STUN servers (host:port) used to discover external IP:port candidates.
+    #[serde(default = "default_jumper_stun_servers")]
+    pub stun_servers: Vec<String>,
+
+    /// Allow IPv4 NAT traversal (default: true).
+    #[serde(default = "default_true")]
+    pub allow_ipv4: bool,
+
+    /// Allow IPv6 NAT traversal (default: true).
+    #[serde(default = "default_true")]
+    pub allow_ipv6: bool,
+
+    /// Optional whitelist of Yggdrasil IPv6 addresses or /64 subnets (empty = allow all).
+    #[serde(default)]
+    pub whitelist: Vec<String>,
+
+    /// Only attempt direct peering with nodes advertising `jumper: true` in node_info (default: false).
+    #[serde(default)]
+    pub only_peers_advertising_jumper: bool,
+
+    /// Skip traversal if a direct peering with the target node is already active (default: true).
+    #[serde(default = "default_true")]
+    pub avoid_redundant_peering: bool,
+
+    /// Cooldown in seconds before retrying a failed traversal to the same node (default: 300).
+    #[serde(default = "default_jumper_retry_cooldown")]
+    pub retry_cooldown_secs: u64,
+
+    /// Connection priority for direct P2P links (0-255, lower = preferred, default: 0).
+    #[serde(default)]
+    pub priority: u8,
+}
+
+fn default_jumper_listen_port() -> u16 {
+    4701
+}
+
+fn default_jumper_retry_cooldown() -> u64 {
+    300
+}
+
+fn default_jumper_stun_servers() -> Vec<String> {
+    vec![
+        "stun.sipnet.ru:3478".to_string(),
+        "stun.comtube.ru:3478".to_string(),
+        "stun.cloudflare.com:3478".to_string(),
+        "stun.nextcloud.com:443".to_string(),
+        "stun.sipgate.net:3478".to_string(),
+        "stun.l.google.com:19302".to_string(),
+        "stun1.l.google.com:19302".to_string(),
+        "stun.freeswitch.org:3478".to_string(),
+        "stun.voip.blackberry.com:3478".to_string(),
+    ]
+}
+
+impl Default for JumperConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            legacy_compat: true,
+            listen_port: default_jumper_listen_port(),
+            stun_servers: default_jumper_stun_servers(),
+            allow_ipv4: true,
+            allow_ipv6: true,
+            whitelist: Vec::new(),
+            only_peers_advertising_jumper: false,
+            avoid_redundant_peering: true,
+            retry_cooldown_secs: default_jumper_retry_cooldown(),
+            priority: 0,
+        }
+    }
+}
+
+/// Configuration for automatic public peer discovery and health management.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoPeersConfig {
+    /// Enable automatic public peer management (default: true).
+    #[serde(default = "default_true")]
+    pub enable: bool,
+
+    /// Minimum number of healthy global peers to maintain (default: 3).
+    #[serde(default = "default_target_peers")]
+    pub target_peers: usize,
+
+    /// Allowed URI schemes in priority order (default: tls, quic, tcp, ws, wss).
+    #[serde(default = "default_auto_peer_schemes")]
+    pub schemes: Vec<String>,
+
+    /// HTTP/HTTPS peer list URLs (HTML, JSON, or plain text).
+    #[serde(default = "default_auto_peer_sources")]
+    pub sources: Vec<String>,
+
+    /// Optional explicit path for the persistent peer cache file.
+    /// Empty = auto (next to --logto, else next to --config, else system temp).
+    #[serde(default)]
+    pub cache_file: String,
+
+    /// Cooldown in seconds for flapping/dead manual `peers` (default: 600; 0 = disable).
+    #[serde(default = "default_manual_cooldown_secs")]
+    pub manual_cooldown_secs: u64,
+}
+
+fn default_target_peers() -> usize {
+    3
+}
+
+fn default_auto_peer_schemes() -> Vec<String> {
+    vec![
+        "tls".to_string(),
+        "quic".to_string(),
+        "tcp".to_string(),
+        "ws".to_string(),
+        "wss".to_string(),
+    ]
+}
+
+fn default_auto_peer_sources() -> Vec<String> {
+    vec!["https://publicpeers.neilalexander.dev/".to_string()]
+}
+
+fn default_manual_cooldown_secs() -> u64 {
+    600
+}
+
+impl Default for AutoPeersConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            target_peers: default_target_peers(),
+            schemes: default_auto_peer_schemes(),
+            sources: default_auto_peer_sources(),
+            cache_file: String::new(),
+            manual_cooldown_secs: default_manual_cooldown_secs(),
+        }
+    }
+}
+
+/// Built-in stateful firewall configuration. Default-on; when enabled,
 /// inbound mesh traffic is dropped unless it matches an outbound flow
 /// (stateful return), comes from `open_all_for`, or hits an open port.
 /// Outbound is always allowed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FirewallConfig {
-    /// Master switch. False = no filtering (preserves legacy behavior).
-    #[serde(default)]
+    /// Master switch. Default: true. False disables filtering.
+    #[serde(default = "default_true")]
     pub enable: bool,
 
     /// Inbound TCP destination ports that are open to the mesh.
@@ -144,7 +382,7 @@ pub struct FirewallConfig {
 impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
-            enable: false,
+            enable: true,
             open_tcp: Vec::new(),
             open_udp: Vec::new(),
             open_all_for: Vec::new(),
@@ -156,7 +394,7 @@ impl Default for FirewallConfig {
 /// Crypto-Key Routing (CKR) tunnel configuration.
 /// Maps IP subnets to Yggdrasil node public keys for VPN tunneling.
 #[cfg(feature = "ckr")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TunnelRoutingConfig {
     /// Enable or disable tunnel routing.
     #[serde(default)]
@@ -223,7 +461,7 @@ fn default_if_name() -> String {
 }
 
 fn default_mtu() -> u64 {
-    65535
+    8192
 }
 
 fn default_node_info() -> toml::Value {
@@ -248,6 +486,8 @@ impl Default for Config {
             tunnel_routing: TunnelRoutingConfig::default(),
             firewall: FirewallConfig::default(),
             group_password: String::new(),
+            auto_peers: AutoPeersConfig::default(),
+            jumper: JumperConfig::default(),
         }
     }
 }
@@ -326,7 +566,173 @@ fn merge_missing(into: &mut toml_edit::Table, from: &toml_edit::Table) {
     }
 }
 
+#[cfg(feature = "ckr")]
+fn validate_ipv4_cidr(cidr: &str) -> Result<(), String> {
+    let parts: Vec<&str> = cidr.split('/').collect();
+    let (addr_str, prefix_str) = match parts.as_slice() {
+        [a] => (*a, "32"),
+        [a, p] => (*a, *p),
+        _ => return Err(format!("invalid IPv4 CIDR '{}': expected addr or addr/prefix", cidr)),
+    };
+    addr_str
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|e| format!("invalid IPv4 address '{}': {}", addr_str, e))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|e| format!("invalid prefix length '{}': {}", prefix_str, e))?;
+    if prefix > 32 {
+        return Err(format!("IPv4 prefix length {} exceeds 32", prefix));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ckr")]
+fn validate_ipv6_cidr(cidr: &str) -> Result<(), String> {
+    let parts: Vec<&str> = cidr.split('/').collect();
+    let (addr_str, prefix_str) = match parts.as_slice() {
+        [a] => (*a, "128"),
+        [a, p] => (*a, *p),
+        _ => return Err(format!("invalid IPv6 CIDR '{}': expected addr or addr/prefix", cidr)),
+    };
+    addr_str
+        .parse::<std::net::Ipv6Addr>()
+        .map_err(|e| format!("invalid IPv6 address '{}': {}", addr_str, e))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|e| format!("invalid prefix length '{}': {}", prefix_str, e))?;
+    if prefix > 128 {
+        return Err(format!("IPv6 prefix length {} exceeds 128", prefix));
+    }
+    Ok(())
+}
+
 impl Config {
+    /// Validate configuration semantics before applying (e.g. on hot-reload).
+    pub fn validate(&self, self_key: &[u8; 32]) -> Result<(), String> {
+        #[cfg(not(feature = "ckr"))]
+        let _ = self_key; // only used by the CKR ip_addresses check below
+        if !self.private_key.is_empty() {
+            self.signing_key()
+                .map_err(|e| format!("invalid private_key: {}", e))?;
+        }
+
+        for (i, hex_key) in self.allowed_public_keys.iter().enumerate() {
+            let bytes = hex::decode(hex_key).map_err(|e| {
+                format!("allowed_public_keys[{}] invalid hex '{}': {}", i, hex_key, e)
+            })?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "allowed_public_keys[{}] must be 32 bytes (64 hex chars), got {}",
+                    i,
+                    bytes.len()
+                ));
+            }
+            let arr: [u8; 32] = bytes.try_into().unwrap();
+            if !ironwood::is_public_key_valid(&arr) {
+                return Err(format!(
+                    "allowed_public_keys[{}] is not a valid Ed25519 public key",
+                    i
+                ));
+            }
+        }
+
+        for uri in &self.peers {
+            crate::links::validate_peer_uri(uri)
+                .map_err(|e| format!("invalid peer '{}': {}", uri, e))?;
+        }
+
+        for addr in &self.listen {
+            crate::links::validate_listen_uri(addr)
+                .map_err(|e| format!("invalid listen '{}': {}", addr, e))?;
+        }
+
+        if !self.admin_listen.is_empty() && self.admin_listen != "none" {
+            let addr = self.admin_listen.strip_prefix("tcp://").ok_or_else(|| {
+                format!(
+                    "admin_listen must start with tcp://, got: {}",
+                    self.admin_listen
+                )
+            })?;
+            if addr.is_empty() {
+                return Err("admin_listen has empty address".to_string());
+            }
+        }
+
+        if self.firewall.enable {
+            crate::firewall::Firewall::new(&self.firewall)?;
+        }
+
+        for scheme in &self.auto_peers.schemes {
+            if !matches!(scheme.as_str(), "tcp" | "tls" | "quic" | "ws" | "wss") {
+                return Err(format!("auto_peers: unsupported scheme '{}'", scheme));
+            }
+        }
+        for src in &self.auto_peers.sources {
+            let parsed = url::Url::parse(src)
+                .map_err(|e| format!("auto_peers: invalid source URL '{}': {}", src, e))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!(
+                    "auto_peers: source URL '{}' must be http:// or https:// with a host",
+                    src
+                ));
+            }
+        }
+
+        if self.jumper.enable {
+            if !self.jumper.allow_ipv4 && !self.jumper.allow_ipv6 {
+                return Err("jumper: allow_ipv4 and allow_ipv6 cannot both be false".to_string());
+            }
+            if self.jumper.legacy_compat && self.jumper.listen_port == 0 {
+                return Err("jumper: listen_port must be non-zero when legacy_compat is enabled".to_string());
+            }
+            for srv in &self.jumper.stun_servers {
+                let Some((host, port_str)) = srv.rsplit_once(':') else {
+                    return Err(format!("jumper: STUN server '{}' must be host:port", srv));
+                };
+                if host.is_empty() || port_str.parse::<u16>().is_err() {
+                    return Err(format!("jumper: invalid STUN server '{}'", srv));
+                }
+            }
+            for entry in &self.jumper.whitelist {
+                if entry.parse::<std::net::Ipv6Addr>().is_err()
+                    && entry.parse::<ipnet::Ipv6Net>().is_err()
+                {
+                    return Err(format!(
+                        "jumper: whitelist entry '{}' must be an IPv6 address or CIDR",
+                        entry
+                    ));
+                }
+            }
+        }
+
+        #[cfg(feature = "ckr")]
+        if self.tunnel_routing.enable {
+            let effective_key = if !self.private_key.is_empty() {
+                self.signing_key()?.verifying_key().to_bytes()
+            } else {
+                *self_key
+            };
+            crate::ckr::CryptoKey::new(&self.tunnel_routing, &effective_key)?;
+
+            if !self.tunnel_routing.ipv4_address.is_empty()
+                && self.tunnel_routing.ip_addresses.iter().all(|s| s.is_empty())
+            {
+                validate_ipv4_cidr(&self.tunnel_routing.ipv4_address)?;
+            }
+            for cidr in &self.tunnel_routing.ip_addresses {
+                if cidr.is_empty() {
+                    continue;
+                }
+                if cidr.contains(':') {
+                    validate_ipv6_cidr(cidr)?;
+                } else {
+                    validate_ipv4_cidr(cidr)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
 
     /// Parse the private key from hex.
     pub fn signing_key(&self) -> Result<SigningKey, String> {
@@ -392,6 +798,10 @@ impl Config {
             map.insert("buildversion".to_string(), serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()));
             map.insert("buildplatform".to_string(), serde_json::Value::String(std::env::consts::OS.to_string()));
             map.insert("buildarch".to_string(), serde_json::Value::String(std::env::consts::ARCH.to_string()));
+            #[cfg(feature = "jumper")]
+            if self.jumper.enable && !map.contains_key("jumper") {
+                map.insert("jumper".to_string(), serde_json::Value::Bool(true));
+            }
         }
 
         serde_json::to_string(&json_value).unwrap_or_else(|_| "{}".to_string())
@@ -454,10 +864,30 @@ mod normalize_tests {
         let out = Config::normalize_config_text(input).unwrap();
         assert!(out.contains("[firewall]"), "[firewall] not added:\n{out}");
         assert!(
-            out.contains("enable = false"),
+            out.contains("enable = true"),
             "firewall defaults missing:\n{out}"
         );
-        assert!(out.contains("open_tcp"), "open_tcp missing:\n{out}");
+        assert!(out.contains("open_tcp = []"), "open_tcp missing:\n{out}");
+        assert!(out.contains("open_udp = []"), "open_udp missing:\n{out}");
+        assert!(
+            out.contains("allow_icmp_echo = true"),
+            "allow_icmp_echo missing:\n{out}"
+        );
+    }
+
+    #[test]
+    fn firewall_defaults_enabled_with_closed_ports() {
+        let cfg = Config::default();
+        assert!(cfg.firewall.enable);
+        assert!(cfg.firewall.open_tcp.is_empty());
+        assert!(cfg.firewall.open_udp.is_empty());
+        assert!(cfg.firewall.allow_icmp_echo);
+
+        let parsed: Config = toml::from_str("").unwrap();
+        assert!(parsed.firewall.enable);
+        assert!(parsed.firewall.open_tcp.is_empty());
+        assert!(parsed.firewall.open_udp.is_empty());
+        assert!(parsed.firewall.allow_icmp_echo);
     }
 
     #[test]
@@ -466,9 +896,14 @@ mod normalize_tests {
         let out = Config::normalize_config_text(input).unwrap();
         assert!(out.contains("if_mtu = 1280"), "if_mtu rewritten:\n{out}");
         assert!(
-            !out.contains("if_mtu = 65535"),
+            !out.contains("if_mtu = 8192"),
             "template default leaked over user value:\n{out}"
         );
+
+        let def = Config::default();
+        assert_eq!(def.if_mtu, 8192);
+        let parsed: Config = toml::from_str("").unwrap();
+        assert_eq!(parsed.if_mtu, 8192);
     }
 
     #[test]
@@ -522,5 +957,112 @@ mod normalize_tests {
             out.contains("private_key = \"\""),
             "normalize must not mint a key:\n{out}"
         );
+    }
+
+    #[test]
+    fn validate_accepts_generated_config_and_rejects_bad_fields() {
+        let cfg = Config::generate();
+        let self_key = cfg.signing_key().unwrap().verifying_key().to_bytes();
+        assert!(cfg.validate(&self_key).is_ok());
+
+        let mut bad_fw = cfg.clone();
+        bad_fw.firewall.open_all_for = vec!["not-a-cidr".to_string()];
+        assert!(bad_fw.validate(&self_key).is_err());
+
+        let mut bad_peer = cfg.clone();
+        bad_peer.peers = vec!["ftp://example.com:21".to_string()];
+        assert!(bad_peer.validate(&self_key).is_err());
+
+        let mut bad_allowed = cfg.clone();
+        bad_allowed.allowed_public_keys = vec!["deadbeef".to_string()];
+        assert!(bad_allowed.validate(&self_key).is_err());
+    }
+
+    #[test]
+    fn multicast_config_parses_legacy_and_new_syntax() {
+        // Legacy single-string filter & legacy `regex` alias without types/exclude
+        let legacy: Config = toml::from_str(
+            r#"
+            [[multicast_interfaces]]
+            regex = "eth*"
+            beacon = true
+            listen = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(legacy.multicast_interfaces[0].filter, vec!["eth*"]);
+        assert_eq!(
+            legacy.multicast_interfaces[0].types,
+            vec![MulticastInterfaceType::Ethernet, MulticastInterfaceType::Wifi]
+        );
+        assert!(legacy.multicast_interfaces[0].exclude.is_empty());
+
+        // New array filter + types + exclude
+        let modern: Config = toml::from_str(
+            r#"
+            [[multicast_interfaces]]
+            filter = ["*", "!*VMware*"]
+            types = ["ethernet"]
+            exclude = ["docker*"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            modern.multicast_interfaces[0].filter,
+            vec!["*", "!*VMware*"]
+        );
+        assert_eq!(
+            modern.multicast_interfaces[0].types,
+            vec![MulticastInterfaceType::Ethernet]
+        );
+        assert_eq!(modern.multicast_interfaces[0].exclude, vec!["docker*"]);
+
+        // Invalid interface type must be rejected
+        let bad: Result<Config, _> = toml::from_str(
+            r#"
+            [[multicast_interfaces]]
+            types = ["bluetooth"]
+            "#,
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn auto_peers_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.auto_peers.enable);
+        assert_eq!(cfg.auto_peers.target_peers, 3);
+        assert!(!cfg.auto_peers.sources.is_empty());
+
+        let self_key = [0u8; 32];
+        let mut bad_scheme = cfg.clone();
+        bad_scheme.auto_peers.schemes = vec!["ftp".to_string()];
+        assert!(bad_scheme.validate(&self_key).is_err());
+
+        let mut bad_url = cfg.clone();
+        bad_url.auto_peers.sources = vec!["not-a-url".to_string()];
+        assert!(bad_url.validate(&self_key).is_err());
+    }
+
+    #[test]
+    fn jumper_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.jumper.enable);
+        assert!(cfg.jumper.legacy_compat);
+        assert_eq!(cfg.jumper.listen_port, 4701);
+        assert!(cfg.jumper.stun_servers.len() >= 5);
+
+        let self_key = [0u8; 32];
+        let mut bad_stun = cfg.clone();
+        bad_stun.jumper.stun_servers = vec!["no-port".to_string()];
+        assert!(bad_stun.validate(&self_key).is_err());
+
+        let mut bad_wl = cfg.clone();
+        bad_wl.jumper.whitelist = vec!["not-ip".to_string()];
+        assert!(bad_wl.validate(&self_key).is_err());
+
+        let mut ok_wl = cfg.clone();
+        ok_wl.jumper.whitelist = vec!["200::1".to_string(), "300:abcd::/64".to_string()];
+        assert!(ok_wl.validate(&self_key).is_ok());
     }
 }

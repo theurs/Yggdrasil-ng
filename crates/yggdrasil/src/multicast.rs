@@ -12,7 +12,7 @@ use tokio::sync::{watch, Mutex};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::MulticastInterfaceConfig;
+use crate::config::{MulticastInterfaceConfig, MulticastInterfaceType};
 use crate::core::Core;
 use crate::links::{self, LinkOptions, LinkType, Stream};
 use crate::version::{PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR};
@@ -115,7 +115,7 @@ struct InterfaceState {
 struct ListenerInfo {
     port: u16,
     cancel: CancellationToken,
-    _handle: tokio::task::JoinHandle<()>,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
@@ -134,8 +134,8 @@ pub struct Multicast {
     cancel: CancellationToken,
     interfaces: Arc<Mutex<HashMap<String, InterfaceState>>>,
     listeners: Arc<Mutex<HashMap<String, ListenerInfo>>>,
-    _monitor_handle: tokio::task::JoinHandle<()>,
-    _receiver_handle: tokio::task::JoinHandle<()>,
+    monitor_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    receiver_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Multicast {
@@ -149,8 +149,10 @@ impl Multicast {
         config: Vec<MulticastInterfaceConfig>,
         external_rx: Option<watch::Receiver<Vec<NetworkInterface>>>,
     ) -> Result<Self, String> {
-        // Check if any interface has beacon or listen enabled
-        let any_enabled = config.iter().any(|c| c.beacon || c.listen);
+        // Check if any interface rule has beacon or listen enabled
+        let any_enabled = config
+            .iter()
+            .any(|c| (c.beacon || c.listen) && !c.types.is_empty());
         if !any_enabled {
             return Err("no multicast interfaces enabled".to_string());
         }
@@ -200,14 +202,37 @@ impl Multicast {
             cancel,
             interfaces,
             listeners,
-            _monitor_handle: monitor_handle,
-            _receiver_handle: receiver_handle,
+            monitor_handle: Mutex::new(Some(monitor_handle)),
+            receiver_handle: Mutex::new(Some(receiver_handle)),
         })
     }
 
     /// Stop the multicast discovery engine.
     pub fn close(&self) {
         self.cancel.cancel();
+    }
+
+    /// Stop the multicast discovery engine and wait for its sockets/listeners to close.
+    pub async fn close_wait(&self) {
+        self.cancel.cancel();
+        if let Some(mut handle) = self.monitor_handle.lock().await.take() {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        if let Some(mut handle) = self.receiver_handle.lock().await.take() {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
     }
 
     /// Get the list of active multicast interfaces (for admin API).
@@ -251,7 +276,257 @@ fn create_multicast_socket() -> std::io::Result<Socket> {
 /// Intermediate: collects per-interface data from the getifaddrs iterator.
 struct IfInfo {
     index: u32,
+    raw_name: String,
     addrs: Vec<Ipv6Addr>,
+}
+
+/// Detected category of a network interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetectedKind {
+    Ethernet,
+    Wifi,
+    Virtual,
+}
+
+/// Check interface name/description against known virtual/tunnel/overlay adapters.
+/// Note: deliberately avoids overly broad substrings like `"virtio"` or `"virtual"`
+/// so guest VM primary NICs (e.g. VirtIO, Hyper-V Network Adapter) stay allowed.
+fn is_known_virtual_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+
+    // Unix / Linux / macOS interface name prefixes
+    let unix_prefixes = [
+        "zt",
+        "tun",
+        "tap",
+        "utun",
+        "wg",
+        "tailscale",
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "lxc",
+        "lxd",
+        "podman",
+        "cni",
+        "flannel",
+        "calico",
+        "cilium",
+        "kube",
+        "weave",
+        "vboxnet",
+        "vmnet",
+        "ygg",
+        "nebula",
+        "awdl",
+        "llw",
+        "feth",
+        "bridge",
+        "gif",
+        "stf",
+        "anpi",
+        "ppp",
+        "ipsec",
+    ];
+    if unix_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+
+    // Windows / descriptive adapter substrings
+    let substrings = [
+        "zerotier",
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "tap-windows",
+        "tap-win",
+        "openvpn",
+        "vethernet",
+        "hyper-v virtual",
+        "vmware network adapter vmnet",
+        "virtualbox host-only",
+        "wi-fi direct",
+        "hamachi",
+        "radmin",
+        "nordlynx",
+        "protonvpn",
+        "mullvad",
+        "cloudflare warp",
+        "teredo",
+        "isatap",
+        "6to4",
+        "pseudo-interface",
+        "loopback",
+        "yggdrasil",
+    ];
+    substrings.iter().any(|s| lower.contains(s))
+}
+
+fn is_wifi_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("wlan")
+        || lower.starts_with("wl")
+        || lower.contains("wi-fi")
+        || lower.contains("wifi")
+        || lower.contains("wireless")
+}
+
+#[cfg(target_os = "linux")]
+fn classify_system_interface(_index: u32, raw_name: &str, display_name: &str) -> DetectedKind {
+    if is_known_virtual_name(raw_name) || is_known_virtual_name(display_name) {
+        return DetectedKind::Virtual;
+    }
+
+    let net_dir = std::path::Path::new("/sys/class/net").join(raw_name);
+    // Physical NICs (and VM guest NICs) have a `device` symlink in sysfs;
+    // virtual bridges/tunnels/overlays (zt*, docker*, veth*, br-*, wg*, tun*) do not.
+    if !net_dir.join("device").exists() {
+        return DetectedKind::Virtual;
+    }
+
+    // ARPHRD_ETHER == 1 (covers both wired Ethernet and 802.11 Wi-Fi)
+    let is_ether = std::fs::read_to_string(net_dir.join("type"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    if !is_ether {
+        return DetectedKind::Virtual;
+    }
+
+    if net_dir.join("wireless").exists() || net_dir.join("phy80211").exists() {
+        DetectedKind::Wifi
+    } else {
+        DetectedKind::Ethernet
+    }
+}
+
+#[cfg(windows)]
+fn classify_system_interface(index: u32, raw_name: &str, display_name: &str) -> DetectedKind {
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, MIB_IF_ROW2,
+    };
+
+    if is_known_virtual_name(display_name) || is_known_virtual_name(raw_name) {
+        return DetectedKind::Virtual;
+    }
+
+    if index != 0 {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceIndex: index,
+            ..Default::default()
+        };
+        // SAFETY: `row` is initialized with `InterfaceIndex` for `GetIfEntry2`.
+        let status = unsafe { GetIfEntry2(&mut row) };
+        if status == NO_ERROR {
+            // Bit 0: HardwareInterface, Bit 1: FilterInterface
+            let flags = row.InterfaceAndOperStatusFlags._bitfield;
+            let is_hardware = (flags & 0x01) != 0;
+            let is_filter = (flags & 0x02) != 0;
+            if !is_hardware || is_filter {
+                return DetectedKind::Virtual;
+            }
+            // NdisPhysicalMediumWirelessLan = 1, NdisPhysicalMediumNative802_11 = 9
+            if row.Type == IF_TYPE_IEEE80211
+                || matches!(row.PhysicalMediumType.0, 1 | 9)
+            {
+                return DetectedKind::Wifi;
+            }
+            if row.Type == IF_TYPE_ETHERNET_CSMACD {
+                return DetectedKind::Ethernet;
+            }
+            return DetectedKind::Virtual;
+        }
+    }
+
+    if is_wifi_name(display_name) || is_wifi_name(raw_name) {
+        DetectedKind::Wifi
+    } else {
+        DetectedKind::Ethernet
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn classify_system_interface(_index: u32, raw_name: &str, display_name: &str) -> DetectedKind {
+    if is_known_virtual_name(raw_name) || is_known_virtual_name(display_name) {
+        return DetectedKind::Virtual;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !raw_name.starts_with("en") {
+            return DetectedKind::Virtual;
+        }
+    }
+    if is_wifi_name(raw_name) || is_wifi_name(display_name) {
+        DetectedKind::Wifi
+    } else {
+        DetectedKind::Ethernet
+    }
+}
+
+fn classify_external_interface(name: &str) -> DetectedKind {
+    if is_known_virtual_name(name) {
+        DetectedKind::Virtual
+    } else if is_wifi_name(name) {
+        DetectedKind::Wifi
+    } else {
+        DetectedKind::Ethernet
+    }
+}
+
+fn type_matches(types: &[MulticastInterfaceType], kind: DetectedKind) -> bool {
+    types.iter().any(|t| {
+        matches!(
+            (t, kind),
+            (MulticastInterfaceType::All, _)
+                | (MulticastInterfaceType::Ethernet, DetectedKind::Ethernet)
+                | (MulticastInterfaceType::Wifi, DetectedKind::Wifi)
+                | (MulticastInterfaceType::Virtual, DetectedKind::Virtual)
+        )
+    })
+}
+
+fn filter_matches(filters: &[String], exclude: &[String], name: &str) -> bool {
+    if exclude.iter().any(|ex| glob_match(ex, name)) {
+        return false;
+    }
+    let mut has_include = false;
+    let mut matched_include = false;
+    for pat in filters {
+        if let Some(neg) = pat.strip_prefix('!') {
+            if glob_match(neg, name) {
+                return false;
+            }
+        } else {
+            has_include = true;
+            if glob_match(pat, name) {
+                matched_include = true;
+            }
+        }
+    }
+    !has_include || matched_include
+}
+
+/// Find the first matching rule for `(name, kind)`.
+/// Returns `None` if no rule matches or if the matching rule disables both `beacon` and `listen`.
+fn match_interface_rules<'a>(
+    name: &str,
+    kind: DetectedKind,
+    patterns: &'a [MulticastInterfaceConfig],
+) -> Option<&'a MulticastInterfaceConfig> {
+    for cfg in patterns {
+        if !type_matches(&cfg.types, kind) {
+            continue;
+        }
+        if !filter_matches(&cfg.filter, &cfg.exclude, name) {
+            continue;
+        }
+        if !cfg.beacon && !cfg.listen {
+            return None;
+        }
+        return Some(cfg);
+    }
+    None
 }
 
 /// Get the display name for an interface entry.
@@ -300,6 +575,7 @@ fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> Ha
         if flags.contains(InterfaceFlags::LOOPBACK) { continue; }
 
         let index = entry.index.unwrap_or(0);
+        let raw_name = entry.name.clone();
         let display_name = interface_display_name(&entry);
 
         // Check for IPv6 link-local address
@@ -309,6 +585,7 @@ fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> Ha
             if segments[0] & 0xffc0 == 0xfe80 {
                 let info = by_name.entry(display_name).or_insert_with(|| IfInfo {
                     index,
+                    raw_name,
                     addrs: Vec::new(),
                 });
                 info.addrs.push(ip);
@@ -323,33 +600,27 @@ fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> Ha
             continue;
         }
 
-        // Match against configured patterns (first match wins)
-        for cfg in patterns {
-            if !cfg.beacon && !cfg.listen {
-                continue;
-            }
-            if !glob_match(&cfg.filter, name) {
-                continue;
-            }
+        let kind = classify_system_interface(info.index, &info.raw_name, name);
+        let Some(cfg) = match_interface_rules(name, kind, patterns) else {
+            tracing::trace!("Multicast skipping interface {} ({:?})", name, kind);
+            continue;
+        };
 
-            let password = cfg.password.as_bytes().to_vec();
-            let hash = compute_auth_hash(pk, &password);
+        let password = cfg.password.as_bytes().to_vec();
+        let hash = compute_auth_hash(pk, &password);
 
-            result.insert(name.clone(), InterfaceState {
-                index: info.index,
-                addrs: info.addrs.clone(),
-                beacon: cfg.beacon,
-                listen: cfg.listen,
-                port: cfg.port,
-                priority: cfg.priority,
-                password,
-                hash,
-                beacon_interval: Duration::from_secs(1),
-                last_beacon: Instant::now() - Duration::from_secs(60), // trigger immediate first beacon
-            });
-
-            break; // first match wins
-        }
+        result.insert(name.clone(), InterfaceState {
+            index: info.index,
+            addrs: info.addrs.clone(),
+            beacon: cfg.beacon,
+            listen: cfg.listen,
+            port: cfg.port,
+            priority: cfg.priority,
+            password,
+            hash,
+            beacon_interval: Duration::from_secs(1),
+            last_beacon: Instant::now() - Duration::from_secs(60), // trigger immediate first beacon
+        });
     }
 
     result
@@ -370,33 +641,26 @@ fn discover_from_external(
             continue;
         }
 
-        // Match against configured patterns (first match wins)
-        for cfg in patterns {
-            if !cfg.beacon && !cfg.listen {
-                continue;
-            }
-            if !glob_match(&cfg.filter, &iface.name) {
-                continue;
-            }
+        let kind = classify_external_interface(&iface.name);
+        let Some(cfg) = match_interface_rules(&iface.name, kind, patterns) else {
+            continue;
+        };
 
-            let password = cfg.password.as_bytes().to_vec();
-            let hash = compute_auth_hash(pk, &password);
+        let password = cfg.password.as_bytes().to_vec();
+        let hash = compute_auth_hash(pk, &password);
 
-            result.insert(iface.name.clone(), InterfaceState {
-                index: iface.index,
-                addrs: iface.addrs.clone(),
-                beacon: cfg.beacon,
-                listen: cfg.listen,
-                port: cfg.port,
-                priority: cfg.priority,
-                password,
-                hash,
-                beacon_interval: Duration::from_secs(1),
-                last_beacon: Instant::now() - Duration::from_secs(60),
-            });
-
-            break; // first match wins
-        }
+        result.insert(iface.name.clone(), InterfaceState {
+            index: iface.index,
+            addrs: iface.addrs.clone(),
+            beacon: cfg.beacon,
+            listen: cfg.listen,
+            port: cfg.port,
+            priority: cfg.priority,
+            password,
+            hash,
+            beacon_interval: Duration::from_secs(1),
+            last_beacon: Instant::now() - Duration::from_secs(60),
+        });
     }
 
     result
@@ -436,6 +700,7 @@ async fn monitor_and_announce_loop(
                     let mut lsns = listeners.lock().await;
                     if let Some(info) = lsns.remove(name) {
                         info.cancel.cancel();
+                        info.handle.abort();
                         tracing::debug!("Stopped multicast listener on {}", name);
                     }
                 }
@@ -477,6 +742,7 @@ async fn monitor_and_announce_loop(
                 if !ifaces.contains_key(name) {
                     if let Some(info) = lsns.remove(name) {
                         info.cancel.cancel();
+                        info.handle.abort();
                     }
                 }
             }
@@ -498,7 +764,7 @@ async fn monitor_and_announce_loop(
                                 lsns.insert(name.clone(), ListenerInfo {
                                     port: actual_port,
                                     cancel: lcancel,
-                                    _handle: handle,
+                                    handle,
                                 });
                             }
                             Err(e) => {
@@ -550,6 +816,19 @@ async fn monitor_and_announce_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+
+    // Stop all active beacon TLS listeners on shutdown so ports are released immediately.
+    let mut lsns = listeners.lock().await;
+    for (_, mut info) in lsns.drain() {
+        info.cancel.cancel();
+        if tokio::time::timeout(Duration::from_millis(200), &mut info.handle)
+            .await
+            .is_err()
+        {
+            info.handle.abort();
+            let _ = info.handle.await;
         }
     }
 }
@@ -824,3 +1103,113 @@ use std::os::unix::io::FromRawFd;
 #[cfg(windows)]
 use std::os::windows::io::FromRawSocket;
 use blake2::digest::KeyInit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(
+        filter: Vec<&str>,
+        types: Vec<MulticastInterfaceType>,
+        exclude: Vec<&str>,
+        beacon: bool,
+        listen: bool,
+    ) -> MulticastInterfaceConfig {
+        MulticastInterfaceConfig {
+            filter: filter.into_iter().map(String::from).collect(),
+            types,
+            exclude: exclude.into_iter().map(String::from).collect(),
+            beacon,
+            listen,
+            port: 0,
+            priority: 0,
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn known_virtual_names_detected() {
+        for name in [
+            "zt0",
+            "zthnh12345",
+            "ZeroTier One [8056c2e21c000001]",
+            "docker0",
+            "br-a1b2c3d4e5f6",
+            "veth12ab",
+            "wg0",
+            "tailscale0",
+            "tun0",
+            "tap0",
+            "utun3",
+            "ygg0",
+            "vEthernet (Default Switch)",
+            "VMware Network Adapter VMnet1",
+            "VirtualBox Host-Only Ethernet Adapter",
+            "Wintun Userspace Tunnel",
+            "Microsoft Wi-Fi Direct Virtual Adapter",
+        ] {
+            assert!(is_known_virtual_name(name), "expected virtual: {name}");
+        }
+
+        for name in [
+            "eth0",
+            "enp3s0",
+            "wlan0",
+            "wlp2s0",
+            "en0",
+            "Ethernet",
+            "Wi-Fi",
+            "Intel(R) Ethernet Connection",
+            "Red Hat VirtIO Ethernet Adapter",
+            "Microsoft Hyper-V Network Adapter",
+        ] {
+            assert!(!is_known_virtual_name(name), "unexpected virtual: {name}");
+        }
+    }
+
+    #[test]
+    fn match_rules_filters_types_excludes_and_first_match() {
+        let default_rules = vec![rule(
+            vec!["*"],
+            vec![MulticastInterfaceType::Ethernet, MulticastInterfaceType::Wifi],
+            vec![],
+            true,
+            true,
+        )];
+
+        assert!(match_interface_rules("eth0", DetectedKind::Ethernet, &default_rules).is_some());
+        assert!(match_interface_rules("wlan0", DetectedKind::Wifi, &default_rules).is_some());
+        assert!(match_interface_rules("zt0", DetectedKind::Virtual, &default_rules).is_none());
+
+        // Disable specific interface first, allow rest
+        let rules = vec![
+            rule(
+                vec!["Ethernet 2"],
+                vec![MulticastInterfaceType::All],
+                vec![],
+                false,
+                false,
+            ),
+            rule(
+                vec!["*", "!*VMware*"],
+                vec![MulticastInterfaceType::Ethernet, MulticastInterfaceType::Wifi],
+                vec!["en9*"],
+                true,
+                true,
+            ),
+        ];
+        assert!(match_interface_rules("Ethernet 2", DetectedKind::Ethernet, &rules).is_none());
+        assert!(match_interface_rules("en99", DetectedKind::Ethernet, &rules).is_none());
+        assert!(match_interface_rules("Ethernet", DetectedKind::Ethernet, &rules).is_some());
+
+        // Explicit opt-in for virtual interface
+        let allow_zt = vec![rule(
+            vec!["zt*"],
+            vec![MulticastInterfaceType::All],
+            vec![],
+            true,
+            true,
+        )];
+        assert!(match_interface_rules("zt0", DetectedKind::Virtual, &allow_zt).is_some());
+    }
+}

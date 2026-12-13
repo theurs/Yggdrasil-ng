@@ -16,20 +16,20 @@ This project aims to provide a lightweight, self-arranging, and secure mesh netw
 
 **✅ Fully Implemented:**
 - Core routing protocol (spanning tree, path discovery, bloom filters)
-- End-to-end encryption with forward secrecy (session key ratcheting)
-- TCP and TLS transports with automatic reconnection and exponential backoff
-- TUN/TAP interface for IPv6 traffic
+- End-to-end encryption with forward secrecy (session key ratcheting) and optional closed-network `group_password`
+- TCP, TLS, WebSocket (`ws`/`wss`), and QUIC transports with automatic reconnection and exponential backoff
+- TUN/TAP interface for IPv6 traffic (plus automatic default config generation when missing)
+- Built-in stateful firewall (`[firewall]`, enabled by default with all ports closed and ICMPv6 Echo allowed)
+- Live configuration hot-reload (validates changes every 2s; applies peers, listeners, firewall, multicast, CKR routes, auto-peers, and jumper live, or performs an internal node restart for fundamental changes)
+- Multicast peer discovery on local Ethernet/Wi-Fi interfaces (`[[multicast_interfaces]]`, skipping VPN/tunnel adapters by default)
+- Automatic public peer manager (`[auto_peers]`, selects low-latency stable public peers with disk caching and anti-flapping cooldown)
+- Built-in P2P NAT traversal (`[jumper]`, native internal signaling + `yggdrasil-jumper` v0.4 QUIC compatibility)
+- Size-capped log writer (`--logto`, trims 1 MB → 512 KB, never keeps the file locked)
 - Admin socket API (getSelf, getPeers, getTree, getPaths, getSessions, addPeer, removePeer, etc.)
-- Session cleanup and timeout handling
-- Optimized Ed25519→Curve25519 key conversion
 - Single binary for daemon and control commands (no separate `yggdrasilctl`)
 - Windows service support (runs as `yggdrasil-ng` service via SCM)
 - UniFFI bindings for Android
 - Crypto-Key Routing (CKR) — tunnel arbitrary IPv4/IPv6 subnets through the mesh (enabled by default via the `ckr` feature)
-
-**⏳ Planned Features:**
-- Multicast peer discovery on local networks
-- Performance optimizations and protocol improvements
 
 ## Building from Source
 
@@ -108,9 +108,12 @@ yggdrasil [options]
 | `--autoconf` | Run without a configuration file (use ephemeral keys) |
 | `-a, --address` | Print the IPv6 address for the given config and exit |
 | `-s, --subnet` | Print the IPv6 subnet for the given config and exit |
+| `--normalize [FILE]` | Add missing default fields/comments to an existing config (prints to stdout) |
 | `-l, --loglevel LEVEL` | Log level: error, warn, info, debug, trace (default: info) |
 | `-n, --no-replace` | With `--genconf FILE`, skip if the file already exists |
-| `--logto FILE` | Log to a file instead of stderr (appends) |
+| `--logto FILE` | Log to a file instead of stderr (auto-trims 1 MB → 512 KB; unlocked so it can be deleted at any time) |
+| `--peers-cache FILE` | Path to auto-peers cache file (overrides config/default) |
+| `-p, --peer URI` | Peer URI to connect to on startup (repeatable) |
 | `--service` | Run as a Windows service (Windows only) |
 | `-h, --help` | Print help message |
 | `-v, --version` | Print version |
@@ -206,10 +209,15 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `listen` | array | Listen addresses, e.g. `["tcp://[::]:1234"]` |
 | `admin_listen` | string | Admin socket address, e.g. `"tcp://localhost:9001"` |
 | `if_name` | string | TUN interface name: "auto" (default) or "none" to disable |
-| `if_mtu` | integer | TUN MTU (default: 65535) |
+| `if_mtu` | integer | TUN MTU (default: 8192; noticeably better than 65535 on symmetric 100 Mbit/s links) |
+| `group_password` | string | Optional closed-network password required for encrypted sessions (empty = open) |
 | `node_info` | table | Custom node metadata (TOML table) |
 | `node_info_privacy` | bool | Hide node info from other nodes (default: false) |
 | `allowed_public_keys` | array | Whitelist of allowed peer keys (empty = allow all) |
+| `[[multicast_interfaces]]` | array | LAN discovery rules (`filter`, `types = ["ethernet", "wifi"]`, `exclude`, `beacon`, `listen`) |
+| `[firewall]` | table | Built-in stateful firewall (`enable = true`, `open_tcp = []`, `open_udp = []`, `allow_icmp_echo = true`) |
+| `[auto_peers]` | table | Automatic public peer manager (`enable = true`, `target_peers = 3`, `sources`, `schemes`, `cache_file`, `manual_cooldown_secs`) |
+| `[jumper]` | table | Built-in P2P NAT traversal (`enable = true`, `legacy_compat = true`, `listen_port = 4701`, `stun_servers`, `whitelist`, etc.) |
 | `[tunnel_routing]` | table | CKR tunnel routing config (`ckr` feature, enabled by default) — see [docs/CKR.md](docs/CKR.md) |
 
 **Example minimal configuration:**
@@ -232,13 +240,22 @@ admin_listen = "tcp://localhost:9001"
 
 # TUN interface settings
 if_name = "auto"
-if_mtu = 65535
+if_mtu = 8192
 
 # Custom node metadata (optional)
 [node_info]
 name = "my-node"
 location = "datacenter-1"
 ```
+
+### Built-in Defaults, Hot-Reload & Automation
+
+- **Auto-generated config:** When started without `-c` (or as `--service`), a missing `yggdrasil.toml` (and its parent directory) is created automatically with defaults.
+- **Hot-reload:** When running with a config file, changes are polled every 2 seconds and validated before applying. `peers`, `listen`, `firewall`, `node_info`, `allowed_public_keys` (disconnecting newly disallowed inbound peers), `multicast_interfaces`, `admin_listen`, `auto_peers`, `jumper`, and CKR `remote_subnets` update live; changes to `private_key`, `if_*`, `group_password`, or CKR TUN IPs trigger a clean internal node restart.
+- **Default firewall (`[firewall]`):** Enabled by default (`enable = true`, `allow_icmp_echo = true`, `open_tcp = []`, `open_udp = []`), blocking unsolicited inbound mesh connections while allowing return traffic for outbound flows.
+- **LAN discovery (`[[multicast_interfaces]]`):** Defaults to `types = ["ethernet", "wifi"]` so virtual/tunnel interfaces (ZeroTier, Docker bridges, WireGuard, etc.) are skipped automatically; `filter` accepts a glob or array with `!` negations, alongside `exclude = []`.
+- **Automatic public peers (`[auto_peers]`):** Enabled by default (`target_peers = 3`). Uses an embedded seed list + cached RTTs (`auto_peers.json` next to `--logto`, else `--config`, else temp dir) + periodic refresh from `sources` (HTTP/HTTPS, including Yggdrasil-internal sites). Disconnects flapping auto-peers and temporarily pauses flapping/unreachable manual `peers` (`manual_cooldown_secs = 600`).
+- **Built-in NAT traversal (`[jumper]`):** Enabled by default (`jumper` feature, requires `quic`). Uses STUN + direct QUIC links for active sessions via native internal signaling (`TYPE_PROTO_JUMPER`) and falls back to `UDP:4701` (`legacy_compat = true`) for standalone `yggdrasil-jumper` v0.4.
 
 ### Transports
 
@@ -252,7 +269,7 @@ Both `peers` and `listen` accept the following URI schemes:
 | `wss://` | WebSocket over TLS — e.g. behind nginx with a real certificate | `ws` (default) |
 | `quic://` | QUIC over UDP | `quic` (default) |
 
-`ws://host` and `wss://host` default to ports 80/443; a path (e.g. `wss://host/yggdrasil`) is honored when dialing, which allows reverse proxies to route by path. For slim builds (e.g. OpenWrt), `ws` (~300 KiB) and `quic` (~1.2 MiB) can be excluded via `--no-default-features` with a hand-picked feature list, e.g. `--no-default-features --features ctl,tun,systemd` for the smallest useful daemon.
+`ws://host` and `wss://host` default to ports 80/443; a path (e.g. `wss://host/yggdrasil`) is honored when dialing, which allows reverse proxies to route by path. For slim builds (e.g. OpenWrt), `ws` (~300 KiB), `quic` (~1.2 MiB), and `jumper` (which requires `quic`) can be excluded via `--no-default-features` with a hand-picked feature list, e.g. `--no-default-features --features ctl,tun,systemd` for the smallest useful daemon.
 
 ### Peer URI Query Parameters
 

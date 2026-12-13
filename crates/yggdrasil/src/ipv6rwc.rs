@@ -49,8 +49,8 @@ pub struct ReadWriteCloser {
     /// interface MTU after the kernel may have clamped `if_mtu`.
     mtu: AtomicU32,
     #[cfg(feature = "ckr")]
-    ckr: Option<CryptoKey>,
-    firewall: Option<Arc<Firewall>>,
+    ckr: ArcSwap<Option<CryptoKey>>,
+    firewall: ArcSwap<Option<Arc<Firewall>>>,
 }
 
 #[derive(Clone)]
@@ -101,9 +101,26 @@ impl ReadWriteCloser {
             }),
             mtu: AtomicU32::new(mtu.clamp(1280, 65535) as u32),
             #[cfg(feature = "ckr")]
-            ckr,
-            firewall,
+            ckr: ArcSwap::from_pointee(ckr),
+            firewall: ArcSwap::from_pointee(firewall),
         })
+    }
+
+    /// Replace the active firewall instance at runtime (hot-reload).
+    pub fn set_firewall(&self, firewall: Option<Arc<Firewall>>) {
+        self.firewall.store(Arc::new(firewall));
+    }
+
+    /// Replace the CKR routing table at runtime (hot-reload).
+    #[cfg(feature = "ckr")]
+    pub fn update_ckr(&self, cfg: &TunnelRoutingConfig) -> Result<(), String> {
+        let new_ckr = if cfg.enable {
+            Some(CryptoKey::new(cfg, self.core.public_key())?)
+        } else {
+            None
+        };
+        self.ckr.store(Arc::new(new_ckr));
+        Ok(())
     }
 
     /// Read a packet from the network (Core) destined for the TUN.
@@ -130,7 +147,9 @@ impl ReadWriteCloser {
             let is_ip6 = packet[0] & 0xf0 == 0x60;
 
             #[cfg(feature = "ckr")]
-            let ckr_active = self.ckr.is_some();
+            let ckr_guard = self.ckr.load();
+            #[cfg(feature = "ckr")]
+            let ckr_active = ckr_guard.is_some();
             #[cfg(not(feature = "ckr"))]
             let ckr_active = false;
 
@@ -169,12 +188,12 @@ impl ReadWriteCloser {
 
             // CKR path: dual-mode validation
             #[cfg(feature = "ckr")]
-            if let Some(ref ckr) = self.ckr {
+            if let Some(ckr) = (**ckr_guard).as_ref() {
                 let accepted = self.ckr_read_validate(ckr, packet, is_ip4, is_ip6, &from_key).await;
                 if !accepted {
                     continue;
                 }
-                if let Some(fw) = &self.firewall {
+                if let Some(fw) = (**self.firewall.load()).as_ref() {
                     if fw.enabled() && is_ip6 && !fw.check_inbound(packet) {
                         tracing::debug!("RWC firewall: drop inbound (CKR path)");
                         continue;
@@ -219,7 +238,7 @@ impl ReadWriteCloser {
                 continue;
             }
 
-            if let Some(fw) = &self.firewall {
+            if let Some(fw) = (**self.firewall.load()).as_ref() {
                 if fw.enabled() && !fw.check_inbound(packet) {
                     tracing::debug!("RWC firewall: drop inbound");
                     continue;
@@ -240,7 +259,7 @@ impl ReadWriteCloser {
         // Firewall: observe outbound IPv6 flows so matching inbound replies pass.
         // Outbound is never blocked.
         if is_ip6 {
-            if let Some(fw) = &self.firewall {
+            if let Some(fw) = (**self.firewall.load()).as_ref() {
                 if fw.enabled() {
                     fw.observe_outbound(buf);
                 }
@@ -249,15 +268,18 @@ impl ReadWriteCloser {
 
         // CKR path: handle IPv4 and non-Yggdrasil IPv6 destinations
         #[cfg(feature = "ckr")]
-        if let Some(ref ckr) = self.ckr {
-            let is_ip4 = buf.first().map_or(false, |b| b & 0xf0 == 0x40);
-            if !is_ip4 && !is_ip6 {
-                return Ok(buf.len()); // silently drop non-IP
+        {
+            let ckr_guard = self.ckr.load();
+            if let Some(ckr) = (**ckr_guard).as_ref() {
+                let is_ip4 = buf.first().map_or(false, |b| b & 0xf0 == 0x40);
+                if !is_ip4 && !is_ip6 {
+                    return Ok(buf.len()); // silently drop non-IP
+                }
+                if is_ip6 && buf.len() < IPV6_HEADER_LEN {
+                    return Ok(buf.len());
+                }
+                return self.ckr_write(ckr, buf, is_ip4, is_ip6).await;
             }
-            if is_ip6 && buf.len() < IPV6_HEADER_LEN {
-                return Ok(buf.len());
-            }
-            return self.ckr_write(ckr, buf, is_ip4, is_ip6).await;
         }
 
         // Standard (non-CKR) path: IPv6 only

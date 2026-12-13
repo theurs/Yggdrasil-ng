@@ -178,7 +178,8 @@ toml_array() {
 
     printf 'admin_listen = "tcp://localhost:9001"\n'
     printf 'if_name = "auto"\n'
-    printf 'if_mtu = 65535\n\n'
+    printf '# 8192 works noticeably better on symmetric 100 Mbit/s links than 65535.\n'
+    printf 'if_mtu = 8192\n\n'
 
     printf '[node_info]\n\n'
 

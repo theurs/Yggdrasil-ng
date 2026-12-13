@@ -1,0 +1,1148 @@
+//! Automatic public peer manager.
+//!
+//! Keeps the node connected to a target number of healthy, low-latency,
+//! non-flapping global peers out of the box:
+//! - Maintains an on-disk peer cache (`auto_peers.json`) next to the log/config/temp
+//!   so restarts reconnect immediately to known fast peers.
+//! - Uses an embedded current seed list as fallback when all remote sources
+//!   are unreachable/blocked.
+//! - Fetches peer lists from HTTP/HTTPS sources (clearnet or Yggdrasil-internal
+//!   `http://[200:...]` sites), supporting HTML, JSON, and plain text.
+//! - Probes candidates via real Yggdrasil `meta` handshake to measure RTT and
+//!   check v0.5+ compatibility, deduplicating by host and public key.
+//! - Evicts flapping/dead auto-peers into exponential cooldown and temporarily
+//!   pauses flapping/dead manual `peers` without spamming logs.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::config::AutoPeersConfig;
+use crate::core::Core;
+use crate::links;
+use crate::version::Metadata;
+
+const LOOP_INTERVAL: Duration = Duration::from_secs(10);
+const SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const PROBE_CONCURRENCY: usize = 12;
+const PROBE_BATCH_SIZE: usize = 28;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const AUTO_COOLDOWN_BASE_SECS: u64 = 30 * 60;
+const AUTO_COOLDOWN_MAX_SECS: u64 = 6 * 60 * 60;
+const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
+const CACHE_FILENAME: &str = "auto_peers.json";
+
+/// Built-in fallback list of public peers (diverse regions and schemes).
+/// Used on cold start or when all remote peer list URLs are unreachable.
+const SEED_PEERS: &[&str] = &[
+    // Russia
+    "tls://kursk.cleverfox.org:15015",
+    "quic://kursk.cleverfox.org:15015",
+    "ws://kursk.cleverfox.org:15016",
+    "tcp://ygg-msk-1.averyan.ru:8363",
+    "tls://kem.txlyre.website:14437",
+    "quic://kem.txlyre.website:13337",
+    "tcp://kem.txlyre.website:1337",
+    "tls://box.paulll.cc:13338",
+    "tcp://box.paulll.cc:13337",
+    "tls://yg-ovb.magicum.net:32333",
+    "tcp://yg-ovb.magicum.net:32332",
+    "tcp://45.95.202.21:12403",
+    // Finland
+    "tls://dc.txlyre.website:1337",
+    "quic://dc.txlyre.website:13371",
+    "tcp://dc.txlyre.website:13372",
+    "ws://dc.txlyre.website:13370",
+    // Sweden
+    "tls://se.laerad.top:54001?key=29512833cbca43f1f0bb1833d0edcb45791e66f7955c577b57fd0fc78892e2f8",
+    "quic://ygg.ace.ctrl-c.liu.se:9997?key=5636b3af4738c3998284c4805d91209cab38921159c66a6f359f3f692af1c908",
+    "tcp://ygg.ace.ctrl-c.liu.se:9998?key=5636b3af4738c3998284c4805d91209cab38921159c66a6f359f3f692af1c908",
+    // Armenia
+    "tls://37.186.113.100:1515",
+    "quic://37.186.113.100:1515",
+    "tcp://37.186.113.100:1514",
+    "wss://ygg-evn-1.wgos.org:443",
+    // Austria
+    "tls://109.176.250.101:65534",
+    "tls://[2a02:1b8:10:147::1:1ea]:65534",
+    // Germany
+    "quic://ip4.fvm.mywire.org:443?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
+    "tcp://ip4.fvm.mywire.org:8080?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
+    "tcp://ip6.fvm.mywire.org:8080?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
+    // France & Poland
+    "tls://[2001:470:1f13:e56::64]:39575",
+    "tcp://[2001:470:1f13:e56::64]:39565",
+    "ws://waw01.yggdrasil.hosted-by.skhron.eu:8886?key=030602cee88a761c68f5f14e1dad430f25238a703b69dc382321a38f833035b0",
+    // Global extra
+    "tls://sirsegv.moe:7676",
+    "tls://yg-syd.magicum.net:23700",
+    "tls://koishi.nadeko.net:44442",
+    "tcp://Yggdrasil.UnderEu.Net:37001",
+    "quic://Yggdrasil.UnderEu.Net:37003",
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PeerCache {
+    #[serde(default)]
+    last_fetch_unix: u64,
+    #[serde(default)]
+    peers: HashMap<String, CachedPeer>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CachedPeer {
+    #[serde(default)]
+    rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub_key: Option<String>,
+    #[serde(default)]
+    last_ok_unix: u64,
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    cooldown_until_unix: u64,
+}
+
+/// Background manager for automatic public peers.
+pub struct AutoPeersManager {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AutoPeersManager {
+    pub fn spawn(core: Arc<Core>, config: AutoPeersConfig, cache_path: PathBuf) -> Self {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let handle = tokio::spawn(async move {
+            run_manager(core, config, cache_path, cancel_clone).await;
+        });
+        Self {
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+/// Resolve the persistent cache file location.
+/// Priority: CLI override -> config `cache_file` -> next to `--logto` -> next to `--config` -> temp dir.
+pub fn resolve_cache_path(
+    cli_override: Option<&str>,
+    cfg_cache_file: &str,
+    logto: Option<&str>,
+    config_path: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = cli_override.filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if !cfg_cache_file.is_empty() {
+        return PathBuf::from(cfg_cache_file);
+    }
+    if let Some(log_path) = logto.filter(|s| !s.is_empty()) {
+        return sibling_cache_path(Path::new(log_path));
+    }
+    if let Some(cfg_path) = config_path.filter(|s| !s.is_empty()) {
+        return sibling_cache_path(Path::new(cfg_path));
+    }
+    std::env::temp_dir().join("yggdrasil-auto-peers.json")
+}
+
+fn sibling_cache_path(path: &Path) -> PathBuf {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(CACHE_FILENAME),
+        None => PathBuf::from(CACHE_FILENAME),
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_scheme_compiled(scheme: &str) -> bool {
+    match scheme {
+        "tcp" | "tls" => true,
+        "ws" | "wss" => cfg!(feature = "ws"),
+        "quic" => cfg!(feature = "quic"),
+        _ => false,
+    }
+}
+
+fn uri_scheme(uri: &str) -> Option<String> {
+    Url::parse(uri).ok().map(|u| u.scheme().to_ascii_lowercase())
+}
+
+fn uri_host(uri: &str) -> Option<String> {
+    let url = Url::parse(uri).ok()?;
+    let host = url.host_str()?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_ascii_lowercase(),
+    )
+}
+
+fn is_link_local_uri(uri: &str) -> bool {
+    uri.contains("[fe80:") || uri.contains("[FE80:") || uri.contains('%')
+}
+
+fn scheme_allowed(uri: &str, allowed_schemes: &[String]) -> bool {
+    let Some(s) = uri_scheme(uri) else {
+        return false;
+    };
+    is_scheme_compiled(&s) && allowed_schemes.iter().any(|a| a.eq_ignore_ascii_case(&s))
+}
+
+fn scheme_priority(uri: &str, allowed_schemes: &[String]) -> usize {
+    let Some(s) = uri_scheme(uri) else {
+        return usize::MAX;
+    };
+    allowed_schemes
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case(&s))
+        .unwrap_or(usize::MAX)
+}
+
+fn load_cache(path: &Path) -> PeerCache {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(_) => PeerCache::default(),
+    }
+}
+
+fn save_cache(path: &Path, cache: &PeerCache) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::debug!("AutoPeers: failed to create cache dir: {}", e);
+            return;
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cache) {
+        if let Err(e) = std::fs::write(path, json) {
+            tracing::debug!("AutoPeers: failed to write cache {}: {}", path.display(), e);
+        }
+    }
+}
+
+fn seed_cache(cache: &mut PeerCache) {
+    for &uri in SEED_PEERS {
+        cache.peers.entry(uri.to_string()).or_default();
+    }
+}
+
+async fn run_manager(
+    core: Arc<Core>,
+    config: AutoPeersConfig,
+    cache_path: PathBuf,
+    cancel: CancellationToken,
+) {
+    let mut cache = load_cache(&cache_path);
+    seed_cache(&mut cache);
+    let mut cache_dirty = !cache_path.exists();
+
+    let mut peer_events = core.subscribe_peer_events();
+    let mut last_bg_fetch: Option<Instant> = None;
+    let mut bg_fetch_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
+
+    tracing::info!(
+        "AutoPeers enabled (target={}, cache={}, cached_peers={})",
+        config.target_peers,
+        cache_path.display(),
+        cache.peers.len()
+    );
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        // Collect background HTTP fetch results if ready.
+        if let Some(mut rx) = bg_fetch_rx.take() {
+            match rx.try_recv() {
+                Ok(fetched) => {
+                    let mut added = 0usize;
+                    for uri in fetched {
+                        if !cache.peers.contains_key(&uri) {
+                            cache.peers.insert(uri, CachedPeer::default());
+                            added += 1;
+                        }
+                    }
+                    cache.last_fetch_unix = now_unix();
+                    cache_dirty = true;
+                    tracing::debug!("AutoPeers: merged {} new peer(s) from sources (total={})", added, cache.peers.len());
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    bg_fetch_rx = Some(rx);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+            }
+        }
+
+        // Kick off source refresh in background if stale (>= 6h) or never fetched.
+        let now = now_unix();
+        let should_fetch = !config.sources.is_empty()
+            && bg_fetch_rx.is_none()
+            && now.saturating_sub(cache.last_fetch_unix) >= SOURCE_REFRESH_INTERVAL.as_secs()
+            && last_bg_fetch.map_or(true, |t| t.elapsed() >= Duration::from_secs(300));
+        if should_fetch {
+            last_bg_fetch = Some(Instant::now());
+            let sources = config.sources.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            bg_fetch_rx = Some(rx);
+            tokio::spawn(async move {
+                let uris = fetch_all_sources(&sources).await;
+                let _ = tx.send(uris);
+            });
+        }
+
+        // 1. Evaluate current peers & handle flapping / dead peers.
+        let health_map = core.get_peer_health_snapshot().await;
+        let active_peers = core.get_peers().await;
+
+        let mut active_hosts: HashSet<String> = HashSet::new();
+        let mut active_keys: HashSet<[u8; 32]> = HashSet::new();
+        let mut active_global_uris: HashSet<String> = HashSet::new();
+        let mut active_auto_peers: Vec<(String, f64)> = Vec::new();
+        let mut healthy_manual_stable = 0usize;
+
+        for p in &active_peers {
+            if !p.inbound && p.up && !is_link_local_uri(&p.uri) {
+                active_global_uris.insert(p.uri.clone());
+                active_keys.insert(p.key);
+                if let Some(h) = uri_host(&p.uri) {
+                    active_hosts.insert(h);
+                }
+                let is_auto = health_map.get(&p.uri).is_some_and(|h| h.is_auto);
+                if is_auto {
+                    active_auto_peers.push((p.uri.clone(), p.uptime_secs));
+                } else if p.uptime_secs >= STABLE_SURPLUS_GRACE_SECS {
+                    healthy_manual_stable += 1;
+                }
+            }
+        }
+
+        for (uri, h) in &health_map {
+            let is_flapping_or_dead = h.consecutive_failures >= 3 || h.recent_flaps.len() >= 3;
+            if !is_flapping_or_dead {
+                continue;
+            }
+            if h.is_auto {
+                let _ = core.remove_peer(uri).await;
+                active_global_uris.remove(uri);
+                let entry = cache.peers.entry(uri.clone()).or_default();
+                entry.failures = entry.failures.saturating_add(1);
+                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
+                    << entry.failures.saturating_sub(1).min(4))
+                .min(AUTO_COOLDOWN_MAX_SECS);
+                entry.cooldown_until_unix = now + cd_secs;
+                cache_dirty = true;
+                tracing::info!(
+                    "AutoPeers: disconnected unstable/dead peer {} (cooldown {}m)",
+                    uri,
+                    cd_secs / 60
+                );
+            } else if config.manual_cooldown_secs > 0 && h.paused_until.is_none() {
+                let cd = Duration::from_secs(config.manual_cooldown_secs);
+                if core.pause_peer(uri, cd).await.is_ok() {
+                    active_global_uris.remove(uri);
+                    tracing::warn!(
+                        "AutoPeers: temporarily pausing flapping/unreachable configured peer {} for {}s",
+                        uri,
+                        config.manual_cooldown_secs
+                    );
+                }
+            }
+        }
+
+        // Update cache `last_ok_unix` for currently healthy auto-peers (and clear failure penalty).
+        for (uri, uptime) in &active_auto_peers {
+            if *uptime >= 30.0 {
+                if let Some(c) = cache.peers.get_mut(uri) {
+                    c.last_ok_unix = now;
+                    c.failures = 0;
+                    c.cooldown_until_unix = 0;
+                }
+            }
+        }
+
+        // 2. If manual peers are healthy and we have surplus auto-peers, gently trim oldest/slowest surplus.
+        let total_global = active_global_uris.len();
+        if total_global > config.target_peers && healthy_manual_stable >= config.target_peers {
+            if let Some((uri, _)) = active_auto_peers.first() {
+                let _ = core.remove_peer(uri).await;
+                tracing::info!(
+                    "AutoPeers: disconnecting surplus public peer {} ({} healthy configured peers active)",
+                    uri,
+                    healthy_manual_stable
+                );
+            }
+        }
+
+        // 3. If below target_peers, connect from cached fast peers or probe new candidates.
+        let current_count = active_global_uris.len();
+        if current_count < config.target_peers {
+            let mut needed = config.target_peers - current_count;
+
+            // 3a. Fast path: try already-measured cached peers not on cooldown.
+            let mut fast_cached: Vec<(String, u64, usize)> = cache
+                .peers
+                .iter()
+                .filter(|(uri, info)| {
+                    info.rtt_ms.is_some()
+                        && info.cooldown_until_unix <= now
+                        && !health_map.contains_key(*uri)
+                        && scheme_allowed(uri, &config.schemes)
+                })
+                .map(|(uri, info)| {
+                    (
+                        uri.clone(),
+                        info.rtt_ms.unwrap_or(u64::MAX),
+                        scheme_priority(uri, &config.schemes),
+                    )
+                })
+                .collect();
+            fast_cached.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+
+            for (uri, rtt, _) in fast_cached {
+                if needed == 0 || cancel.is_cancelled() {
+                    break;
+                }
+                if !can_use_candidate(&uri, cache.peers.get(&uri), &active_hosts, &active_keys) {
+                    continue;
+                }
+                if core.add_auto_peer(&uri).await.is_ok() {
+                    tracing::info!("AutoPeers: added cached peer {} (rtt ~{}ms)", uri, rtt);
+                    mark_candidate_used(&uri, cache.peers.get(&uri), &mut active_hosts, &mut active_keys);
+                    needed -= 1;
+                }
+            }
+
+            // 3b. Still short: probe a batch of untested/stale candidates concurrently.
+            if needed > 0 && !cancel.is_cancelled() {
+                let candidates = pick_probe_candidates(
+                    &cache,
+                    &health_map,
+                    &config.schemes,
+                    &active_hosts,
+                    now,
+                    PROBE_BATCH_SIZE,
+                );
+                if !candidates.is_empty() {
+                    let results = probe_candidates(&core, candidates).await;
+                    let mut good: Vec<(String, u64, usize)> = Vec::new();
+                    for (uri, res) in results {
+                        let entry = cache.peers.entry(uri.clone()).or_default();
+                        match res {
+                            Ok((rtt_ms, pk)) => {
+                                entry.rtt_ms = Some(rtt_ms);
+                                entry.pub_key = pk.map(hex::encode);
+                                entry.last_ok_unix = now;
+                                entry.failures = 0;
+                                entry.cooldown_until_unix = 0;
+                                let sp = scheme_priority(&uri, &config.schemes);
+                                good.push((uri, rtt_ms, sp));
+                            }
+                            Err(_) => {
+                                entry.rtt_ms = None;
+                                entry.failures = entry.failures.saturating_add(1);
+                                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
+                                    << entry.failures.saturating_sub(1).min(4))
+                                .min(AUTO_COOLDOWN_MAX_SECS);
+                                entry.cooldown_until_unix = now + cd_secs;
+                            }
+                        }
+                        cache_dirty = true;
+                    }
+                    good.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+                    for (uri, rtt, _) in good {
+                        if needed == 0 || cancel.is_cancelled() {
+                            break;
+                        }
+                        if !can_use_candidate(&uri, cache.peers.get(&uri), &active_hosts, &active_keys) {
+                            continue;
+                        }
+                        if core.add_auto_peer(&uri).await.is_ok() {
+                            tracing::info!("AutoPeers: selected public peer {} (rtt={}ms)", uri, rtt);
+                            mark_candidate_used(&uri, cache.peers.get(&uri), &mut active_hosts, &mut active_keys);
+                            needed -= 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cache_dirty {
+            save_cache(&cache_path, &cache);
+            cache_dirty = false;
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(LOOP_INTERVAL) => {}
+            _ = peer_events.recv() => {
+                // Coalesce burst connect/disconnect events slightly before evaluating.
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+        }
+    }
+
+    save_cache(&cache_path, &cache);
+}
+
+fn can_use_candidate(
+    uri: &str,
+    cached: Option<&CachedPeer>,
+    active_hosts: &HashSet<String>,
+    active_keys: &HashSet<[u8; 32]>,
+) -> bool {
+    if let Some(host) = uri_host(uri) {
+        if active_hosts.contains(&host) {
+            return false;
+        }
+    }
+    if let Some(pk_hex) = cached.and_then(|c| c.pub_key.as_deref()) {
+        if let Ok(bytes) = hex::decode(pk_hex) {
+            if bytes.len() == 32 {
+                let arr: [u8; 32] = bytes.try_into().unwrap();
+                if active_keys.contains(&arr) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn mark_candidate_used(
+    uri: &str,
+    cached: Option<&CachedPeer>,
+    active_hosts: &mut HashSet<String>,
+    active_keys: &mut HashSet<[u8; 32]>,
+) {
+    if let Some(host) = uri_host(uri) {
+        active_hosts.insert(host);
+    }
+    if let Some(pk_hex) = cached.and_then(|c| c.pub_key.as_deref()) {
+        if let Ok(bytes) = hex::decode(pk_hex) {
+            if bytes.len() == 32 {
+                let arr: [u8; 32] = bytes.try_into().unwrap();
+                active_keys.insert(arr);
+            }
+        }
+    }
+}
+
+fn pick_probe_candidates(
+    cache: &PeerCache,
+    health_map: &HashMap<String, crate::links::PeerHealth>,
+    schemes: &[String],
+    active_hosts: &HashSet<String>,
+    now: u64,
+    limit: usize,
+) -> Vec<String> {
+    use rand::seq::SliceRandom;
+
+    let mut untested: Vec<String> = Vec::new();
+    let mut tested_stale: Vec<(String, u64)> = Vec::new();
+
+    for (uri, info) in &cache.peers {
+        if info.cooldown_until_unix > now {
+            continue;
+        }
+        if health_map.contains_key(uri) {
+            continue;
+        }
+        if !scheme_allowed(uri, schemes) {
+            continue;
+        }
+        if uri_host(uri).is_some_and(|h| active_hosts.contains(&h)) {
+            continue;
+        }
+        if info.rtt_ms.is_none() {
+            untested.push(uri.clone());
+        } else {
+            tested_stale.push((uri.clone(), info.last_ok_unix));
+        }
+    }
+
+    let mut rng = rand::thread_rng();
+    untested.shuffle(&mut rng);
+    // Prioritize preferred schemes among untested peers while keeping randomness across hosts.
+    untested.sort_by_key(|u| scheme_priority(u, schemes));
+
+    let mut picked: Vec<String> = Vec::with_capacity(limit);
+    let mut seen_hosts: HashSet<String> = HashSet::new();
+
+    for uri in untested {
+        if picked.len() >= limit {
+            break;
+        }
+        let host = uri_host(&uri).unwrap_or_default();
+        if seen_hosts.insert(host) {
+            picked.push(uri);
+        }
+    }
+
+    if picked.len() < limit {
+        tested_stale.sort_by_key(|(_, ts)| *ts);
+        for (uri, _) in tested_stale {
+            if picked.len() >= limit {
+                break;
+            }
+            let host = uri_host(&uri).unwrap_or_default();
+            if seen_hosts.insert(host) {
+                picked.push(uri);
+            }
+        }
+    }
+
+    picked
+}
+
+async fn probe_candidates(
+    core: &Arc<Core>,
+    candidates: Vec<String>,
+) -> Vec<(String, Result<(u64, Option<[u8; 32]>), String>)> {
+    let sem = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    let mut handles = Vec::with_capacity(candidates.len());
+
+    for uri in candidates {
+        let sem = sem.clone();
+        let core = core.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let res = probe_candidate(&uri, &core).await;
+            (uri, res)
+        }));
+    }
+
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            out.push(item);
+        }
+    }
+    out
+}
+
+async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]>), String> {
+    let options = links::parse_uri_options(uri)?;
+    let start = Instant::now();
+    let mut stream = tokio::time::timeout(PROBE_TIMEOUT, links::dial_uri_stream(uri, core))
+        .await
+        .map_err(|_| "probe connect timed out".to_string())??;
+
+    let handshake_res = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let meta = Metadata::new(core.public_key, 0);
+        let encoded = meta.encode(&core.signing_key, &options.password);
+        stream
+            .write_all(&encoded)
+            .await
+            .map_err(|e| format!("write: {}", e))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("flush: {}", e))?;
+
+        let mut header = [0u8; 6];
+        stream
+            .read_exact(&mut header)
+            .await
+            .map_err(|e| format!("read header: {}", e))?;
+        if &header[..4] != b"meta" {
+            return Err("invalid preamble".to_string());
+        }
+        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
+        if !(64..=4096).contains(&length) {
+            return Err("invalid metadata length".to_string());
+        }
+        let mut body = vec![0u8; length];
+        stream
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("read body: {}", e))?;
+
+        let mut full = Vec::with_capacity(6 + length);
+        full.extend_from_slice(&header);
+        full.extend_from_slice(&body);
+        let mut cursor = std::io::Cursor::new(&full);
+        let remote_meta = Metadata::decode(&mut cursor, &options.password)
+            .map_err(|e| format!("decode: {}", e))?;
+
+        if !remote_meta.check() {
+            return Err("incompatible version".to_string());
+        }
+        if remote_meta.public_key == core.public_key {
+            return Err("self".to_string());
+        }
+        if !options.pinned_keys.is_empty()
+            && !options.pinned_keys.contains(&remote_meta.public_key)
+        {
+            return Err("pinned key mismatch".to_string());
+        }
+        Ok(remote_meta.public_key)
+    })
+    .await
+    .map_err(|_| "probe handshake timed out".to_string())?;
+
+    let _ = stream.shutdown().await;
+    let rtt_ms = start.elapsed().as_millis().max(1) as u64;
+    handshake_res.map(|pk| (rtt_ms, Some(pk)))
+}
+
+async fn fetch_all_sources(sources: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut all = Vec::new();
+    for src in sources {
+        match tokio::time::timeout(HTTP_TIMEOUT, fetch_url_text(src)).await {
+            Ok(Ok(body)) => {
+                let uris = extract_peer_uris(&body);
+                tracing::debug!("AutoPeers: fetched {} peer URI(s) from {}", uris.len(), src);
+                for u in uris {
+                    if seen.insert(u.clone()) {
+                        all.push(u);
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("AutoPeers: source {} failed: {}", src, e);
+            }
+            Err(_) => {
+                tracing::debug!("AutoPeers: source {} timed out", src);
+            }
+        }
+    }
+    all
+}
+
+fn https_client_config() -> Arc<rustls::ClientConfig> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("valid TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    Arc::new(config)
+}
+
+async fn fetch_url_text(initial_url: &str) -> Result<String, String> {
+    let mut current = Url::parse(initial_url).map_err(|e| format!("invalid URL: {}", e))?;
+
+    for _redirect in 0..4 {
+        let is_https = match current.scheme() {
+            "https" => true,
+            "http" => false,
+            other => return Err(format!("unsupported URL scheme: {}", other)),
+        };
+
+        let raw_host = current.host_str().ok_or("missing host")?;
+        let bare_host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let port = current
+            .port_or_known_default()
+            .ok_or("missing port")?;
+
+        let host_header = if let Some(explicit_port) = current.port() {
+            format!("{}:{}", raw_host, explicit_port)
+        } else {
+            raw_host.to_string()
+        };
+
+        let mut path_and_query = current.path().to_string();
+        if path_and_query.is_empty() {
+            path_and_query = "/".to_string();
+        }
+        if let Some(q) = current.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(q);
+        }
+
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: yggdrasil-ng/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+            path_and_query,
+            host_header,
+            env!("CARGO_PKG_VERSION"),
+        );
+
+        let tcp = TcpStream::connect((bare_host, port))
+            .await
+            .map_err(|e| format!("connect: {}", e))?;
+        let _ = tcp.set_nodelay(true);
+
+        let raw_resp = if is_https {
+            let connector = TlsConnector::from(https_client_config());
+            let server_name = ServerName::try_from(bare_host.to_string()).map_err(|_| {
+                format!("invalid TLS server name: {}", bare_host)
+            })?;
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| format!("TLS: {}", e))?;
+            tls.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write: {}", e))?;
+            tls.flush().await.map_err(|e| format!("flush: {}", e))?;
+            read_bounded(&mut tls).await?
+        } else {
+            let mut tcp = tcp;
+            tcp.write_all(req.as_bytes())
+                .await
+                .map_err(|e| format!("write: {}", e))?;
+            tcp.flush().await.map_err(|e| format!("flush: {}", e))?;
+            read_bounded(&mut tcp).await?
+        };
+
+        let Some(header_end) = raw_resp.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("malformed HTTP response".to_string());
+        };
+        let headers_str = String::from_utf8_lossy(&raw_resp[..header_end]);
+        let body_bytes = &raw_resp[header_end + 4..];
+
+        let mut lines = headers_str.lines();
+        let status_line = lines.next().ok_or("empty HTTP response")?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or("invalid HTTP status line")?;
+
+        let mut location: Option<String> = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("location") {
+                    location = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = location {
+                current = current
+                    .join(&loc)
+                    .map_err(|e| format!("bad redirect '{}': {}", loc, e))?;
+                continue;
+            }
+        }
+
+        if !(200..300).contains(&status_code) {
+            return Err(format!("HTTP status {}", status_code));
+        }
+
+        let decoded = if is_chunked {
+            decode_chunked(body_bytes)
+        } else {
+            body_bytes.to_vec()
+        };
+        return Ok(String::from_utf8_lossy(&decoded).into_owned());
+    }
+
+    Err("too many HTTP redirects".to_string())
+}
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > MAX_HTTP_BODY_BYTES {
+                    let take = MAX_HTTP_BODY_BYTES - out.len();
+                    out.extend_from_slice(&buf[..take]);
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) => {
+                if out.is_empty() {
+                    return Err(format!("read: {}", e));
+                }
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_chunked(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(rel_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&data[pos..pos + rel_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = (pos + chunk_len).min(data.len());
+        out.extend_from_slice(&data[pos..end]);
+        pos = end;
+        if data.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+/// Extract valid Yggdrasil peer URIs from HTML (`publicpeers.neilalexander.dev`),
+/// JSON (`yggpeers`), or plain text/Markdown lists, filtering out entries marked offline.
+pub(crate) fn extract_peer_uris(body: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        collect_json_uris(&json, &mut seen, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let trimmed = body.trim_start();
+    if trimmed.contains("<tr") || trimmed.contains("<TR") {
+        // HTML table (e.g. publicpeers.neilalexander.dev): split by table rows so offline rows are skipped.
+        for chunk in body.split("<tr") {
+            let lower = chunk.to_ascii_lowercase();
+            let row_offline = lower.contains("statusoffline")
+                || (lower.contains("offline") && !lower.contains("statusonline"));
+            if row_offline {
+                continue;
+            }
+            extract_uris_from_fragment(chunk, &mut seen, &mut out);
+        }
+        return out;
+    }
+
+    for line in body.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("offline") && !lower.contains("online") {
+            continue;
+        }
+        extract_uris_from_fragment(line, &mut seen, &mut out);
+    }
+
+    out
+}
+
+fn collect_json_uris(
+    val: &serde_json::Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            extract_uris_from_fragment(s, seen, out);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_json_uris(item, seen, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let is_down = map.get("up").and_then(|v| v.as_bool()) == Some(false)
+                || map.get("online").and_then(|v| v.as_bool()) == Some(false)
+                || map
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("offline"));
+            if is_down {
+                return;
+            }
+            for (k, v) in map {
+                // Some yggpeers JSON formats key entries by their URI string.
+                let v_is_down = v.as_object().is_some_and(|obj| {
+                    obj.get("up").and_then(|x| x.as_bool()) == Some(false)
+                        || obj.get("online").and_then(|x| x.as_bool()) == Some(false)
+                });
+                if !v_is_down {
+                    extract_uris_from_fragment(k, seen, out);
+                }
+                collect_json_uris(v, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_uris_from_fragment(
+    text: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    const PREFIXES: &[&str] = &["tls://", "quic://", "tcp://", "wss://", "ws://"];
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let matched = PREFIXES
+            .iter()
+            .filter_map(|p| rest.find(p).map(|pos| (pos, *p)))
+            .min_by_key(|(pos, _)| *pos);
+
+        let Some((pos, _)) = matched else {
+            break;
+        };
+        let start = i + pos;
+        let tail = &text[start..];
+        let end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ',' | ';')
+            })
+            .unwrap_or(tail.len());
+        let candidate = tail[..end_rel].trim_end_matches('.');
+        if links::validate_peer_uri(candidate).is_ok() && seen.insert(candidate.to_string()) {
+            out.push(candidate.to_string());
+        }
+        i = start + end_rel.max(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cache_path_precedence() {
+        assert_eq!(
+            resolve_cache_path(
+                Some("/custom/cache.json"),
+                "/cfg/cache.json",
+                Some("/var/log/ygg.log"),
+                Some("/etc/ygg.toml")
+            ),
+            PathBuf::from("/custom/cache.json")
+        );
+        assert_eq!(
+            resolve_cache_path(
+                None,
+                "/cfg/cache.json",
+                Some("/var/log/ygg.log"),
+                Some("/etc/ygg.toml")
+            ),
+            PathBuf::from("/cfg/cache.json")
+        );
+        assert_eq!(
+            resolve_cache_path(
+                None,
+                "",
+                Some("/var/log/ygg.log"),
+                Some("/etc/ygg.toml")
+            ),
+            PathBuf::from("/var/log/auto_peers.json")
+        );
+        assert_eq!(
+            resolve_cache_path(None, "", None, Some("/etc/yggdrasil/yggdrasil.toml")),
+            PathBuf::from("/etc/yggdrasil/auto_peers.json")
+        );
+        assert_eq!(
+            resolve_cache_path(None, "", None, None),
+            std::env::temp_dir().join("yggdrasil-auto-peers.json")
+        );
+    }
+
+    #[test]
+    fn extract_peer_uris_filters_offline_html_json_and_text() {
+        let html = r#"
+        <table>
+          <tr><td id="address">tls://good.example.com:1337</td><td class="statusonline">online</td></tr>
+          <tr><td id="address">tcp://dead.example.com:1337</td><td class="statusoffline">offline</td></tr>
+          <tr><td><a href="quic://[2001:db8::1]:443?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217">quic</a></td><td class="statusonline">online</td></tr>
+        </table>
+        "#;
+        let uris = extract_peer_uris(html);
+        assert!(uris.contains(&"tls://good.example.com:1337".to_string()));
+        assert!(!uris.contains(&"tcp://dead.example.com:1337".to_string()));
+        assert!(uris.iter().any(|u| u.starts_with("quic://[2001:db8::1]:443")));
+
+        let json = r#"{
+            "ru": {
+                "tcp://up.node:1234": { "up": true },
+                "tcp://down.node:1234": { "up": false }
+            }
+        }"#;
+        let j_uris = extract_peer_uris(json);
+        assert_eq!(j_uris, vec!["tcp://up.node:1234".to_string()]);
+
+        let txt = "tls://a.example:443\ntcp://b.example:80 offline\nws://c.example:8080/ygg\n";
+        let t_uris = extract_peer_uris(txt);
+        assert_eq!(
+            t_uris,
+            vec![
+                "tls://a.example:443".to_string(),
+                "ws://c.example:8080/ygg".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn seed_peers_all_valid_and_load_save_roundtrip() {
+        for &uri in SEED_PEERS {
+            assert!(links::validate_peer_uri(uri).is_ok(), "invalid seed URI: {}", uri);
+        }
+
+        let dir = std::env::temp_dir().join(format!("ygg_ap_test_{}", rand::random::<u64>()));
+        let path = dir.join("sub").join("auto_peers.json");
+
+        let mut cache = PeerCache::default();
+        seed_cache(&mut cache);
+        save_cache(&path, &cache);
+        let loaded = load_cache(&path);
+        assert_eq!(loaded.peers.len(), cache.peers.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_chunked_handles_standard_chunks() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(raw), b"hello world");
+    }
+}
+

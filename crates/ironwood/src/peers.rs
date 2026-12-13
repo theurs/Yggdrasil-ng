@@ -688,7 +688,7 @@ pub(crate) async fn peer_reader(
             _ => "io",
         };
         let last_write_at = *last_write.lock().unwrap();
-        tracing::info!(
+        tracing::debug!(
             "peer_reader[{}]: disconnect from {} reason={} error=\"{}\" budget={}x{}ms probes_sent={} last_rx={} last_rx_type={} last_tx={}",
             peer_id,
             hex::encode(&peer_key[..8]),

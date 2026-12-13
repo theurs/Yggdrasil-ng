@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{ AtomicUsize, Ordering};
@@ -431,6 +431,7 @@ struct ActiveConn {
     last_rx: usize,
     last_tx: usize,
     up: Instant,
+    cancel: CancellationToken,
 }
 
 impl ActiveLinks {
@@ -446,7 +447,13 @@ impl ActiveLinks {
         }
     }
 
-    async fn register(&self, uri: String, inbound: bool, key: [u8; 32], priority: u8) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
+    async fn register(
+        &self,
+        uri: String,
+        inbound: bool,
+        key: [u8; 32],
+        priority: u8,
+    ) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>, CancellationToken)> {
         let mut inner = self.inner.lock().await;
         // Reject duplicate: same key + same direction
         if inner.connections.values().any(|c| c.key == key && c.inbound == inbound) {
@@ -456,6 +463,7 @@ impl ActiveLinks {
         inner.next_id += 1;
         let rx = Arc::new(AtomicUsize::new(0));
         let tx = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
         inner.connections.insert(
             id,
             ActiveConn {
@@ -470,11 +478,32 @@ impl ActiveLinks {
                 last_rx: 0,
                 last_tx: 0,
                 up: Instant::now(),
+                cancel: cancel.clone(),
             },
         );
         drop(inner);
         let _ = self.peer_tx.send(PeerEvent::Connected { key, uri, inbound });
-        Some((id, rx, tx))
+        Some((id, rx, tx, cancel))
+    }
+
+    /// Disconnect all active inbound connections whose key is not in `allowed`
+    /// (when `allowed` is non-empty).
+    pub async fn disconnect_disallowed_inbound(&self, allowed: &std::collections::HashSet<[u8; 32]>) {
+        if allowed.is_empty() {
+            return;
+        }
+        let to_cancel: Vec<CancellationToken> = {
+            let inner = self.inner.lock().await;
+            inner
+                .connections
+                .values()
+                .filter(|c| c.inbound && !allowed.contains(&c.key))
+                .map(|c| c.cancel.clone())
+                .collect()
+        };
+        for cancel in to_cancel {
+            cancel.cancel();
+        }
     }
 
     async fn unregister(&self, id: u64) {
@@ -562,9 +591,23 @@ impl ActiveLinks {
     }
 }
 
+/// Per-peer connection health telemetry (used by auto_peers and log throttling).
+#[derive(Clone, Debug, Default)]
+pub struct PeerHealth {
+    pub is_auto: bool,
+    pub consecutive_failures: u32,
+    pub recent_flaps: VecDeque<Instant>,
+    pub paused_until: Option<Instant>,
+    pub last_error: Option<String>,
+}
+
 struct PeerEntry {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+    is_auto: bool,
+    attempt_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    paused_until: Arc<std::sync::Mutex<Option<Instant>>>,
+    pause_notify: Arc<Notify>,
 }
 
 /// Manages TCP peer connections and listeners.
@@ -582,6 +625,8 @@ pub struct Links {
     connection_limiter: Arc<Semaphore>,
     /// Last error per configured peer URI (shared with reconnect tasks).
     peer_errors: Arc<Mutex<HashMap<String, Option<String>>>>,
+    /// Health/flap tracking per peer URI.
+    peer_health: Arc<std::sync::Mutex<HashMap<String, PeerHealth>>>,
 }
 
 impl Links {
@@ -596,11 +641,21 @@ impl Links {
             retry_notify: Arc::new(Notify::new()),
             connection_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING)),
             peer_errors: Arc::new(Mutex::new(HashMap::new())),
+            peer_health: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     /// Wake all sleeping peer reconnect loops so they retry immediately.
     pub fn retry_peers_now(&self) {
+        for entry in self.peers.values() {
+            *entry.paused_until.lock().unwrap() = None;
+        }
+        {
+            let mut health = self.peer_health.lock().unwrap();
+            for h in health.values_mut() {
+                h.paused_until = None;
+            }
+        }
         self.retry_notify.notify_waiters();
     }
 
@@ -614,6 +669,51 @@ impl Links {
                 (uri.clone(), err)
             })
             .collect()
+    }
+
+    /// Snapshot per-URI health telemetry for the auto-peer manager.
+    pub fn get_peer_health_snapshot(&self) -> HashMap<String, PeerHealth> {
+        self.peer_health.lock().unwrap().clone()
+    }
+
+    /// Temporarily pause a configured peer's reconnect loop and disconnect any active attempt.
+    pub async fn pause_peer(&mut self, uri: &str, duration: Duration) -> Result<(), String> {
+        let Some(entry) = self.peers.get(uri) else {
+            return Err("peer not found".to_string());
+        };
+        let until = Instant::now() + duration;
+        *entry.paused_until.lock().unwrap() = Some(until);
+        if let Some(cancel) = entry.attempt_cancel.lock().unwrap().take() {
+            cancel.cancel();
+        }
+        entry.pause_notify.notify_one();
+
+        {
+            let mut health = self.peer_health.lock().unwrap();
+            if let Some(h) = health.get_mut(uri) {
+                h.paused_until = Some(until);
+                h.consecutive_failures = 0;
+                h.recent_flaps.clear();
+            }
+        }
+        self.peer_errors.lock().await.insert(
+            uri.to_string(),
+            Some(format!("paused for {}s (flapping/unreachable)", duration.as_secs())),
+        );
+        Ok(())
+    }
+
+    /// Remove all auto-managed peers (e.g. when `auto_peers.enable` is turned off).
+    pub async fn remove_auto_peers(&mut self) {
+        let auto_uris: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|(_, e)| e.is_auto)
+            .map(|(u, _)| u.clone())
+            .collect();
+        for uri in auto_uris {
+            let _ = self.remove_peer(&uri).await;
+        }
     }
 
     /// Set the core reference. Must be called before listen/add_peer.
@@ -645,17 +745,11 @@ impl Links {
     /// Start listening on an address (e.g. "tcp://0.0.0.0:1234", "tls://0.0.0.0:2345",
     /// "ws://0.0.0.0:80", "wss://0.0.0.0:443" or "quic://0.0.0.0:4567").
     pub async fn listen(&mut self, addr: &str) -> Result<(), String> {
-        let url = Url::parse(addr).map_err(|e| format!("invalid URL: {}", e))?;
-        let scheme = url.scheme().to_string();
+        if self.listeners.contains_key(addr) {
+            return Err("listener already exists".to_string());
+        }
 
-        let host_port = url
-            .socket_addrs(|| Some(0))
-            .map_err(|e| format!("invalid address: {}", e))?
-            .first()
-            .ok_or("no address resolved")?
-            .to_string();
-
-        let options = parse_link_options(&url)?;
+        let (scheme, host_port, use_tls, use_ws, options) = parse_listen_target(addr)?;
         let core = self.core()?;
         let active = self.active.clone();
         let cancel = CancellationToken::new();
@@ -709,26 +803,6 @@ impl Links {
             self.listeners.insert(addr_str, (cancel, handle));
             return Ok(());
         }
-
-        // tcp / tls / ws / wss all listen on a TCP socket; tls/wss add a TLS
-        // handshake and ws/wss add a WebSocket handshake on top.
-        let (use_tls, use_ws) = match scheme.as_str() {
-            "tcp" => (false, false),
-            "tls" => (true, false),
-            #[cfg(feature = "ws")]
-            "ws" => (false, true),
-            #[cfg(feature = "ws")]
-            "wss" => (true, true),
-            #[cfg(not(feature = "ws"))]
-            "ws" | "wss" => {
-                return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
-            }
-            #[cfg(not(feature = "quic"))]
-            "quic" => {
-                return Err("quic support not compiled in (enable the `quic` feature)".to_string())
-            }
-            _ => return Err(format!("unsupported scheme: {}", scheme)),
-        };
 
         let listener = TcpListener::bind(&host_port)
             .await
@@ -829,39 +903,16 @@ impl Links {
 
     /// Add a persistent peer to connect to.
     pub async fn add_peer(&mut self, uri: &str) -> Result<(), String> {
+        self.add_peer_with_kind(uri, false).await
+    }
+
+    /// Add a persistent peer (`is_auto = true` for peers managed by AutoPeersManager).
+    pub async fn add_peer_with_kind(&mut self, uri: &str, is_auto: bool) -> Result<(), String> {
         if self.peers.contains_key(uri) {
             return Err("peer already exists".to_string());
         }
 
-        let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
-        let scheme = url.scheme().to_string();
-        // `use_quic` is only read when the quic feature is enabled.
-        #[cfg_attr(not(feature = "quic"), allow(unused_variables))]
-        let (use_tls, use_ws, use_quic) = match scheme.as_str() {
-            "tcp" => (false, false, false),
-            "tls" => (true, false, false),
-            #[cfg(feature = "ws")]
-            "ws" => (false, true, false),
-            #[cfg(feature = "ws")]
-            "wss" => (true, true, false),
-            #[cfg(feature = "quic")]
-            "quic" => (false, false, true),
-            #[cfg(not(feature = "ws"))]
-            "ws" | "wss" => {
-                return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
-            }
-            #[cfg(not(feature = "quic"))]
-            "quic" => {
-                return Err("quic support not compiled in (enable the `quic` feature)".to_string())
-            }
-            _ => return Err(format!("unsupported scheme: {}", scheme)),
-        };
-
-        let host = url.host_str().ok_or("missing host")?.to_string();
-        // `port_or_known_default()` so `ws://host` / `wss://host` infer 80/443.
-        // (The `url` crate omits a port equal to the scheme's known default, so
-        // even an explicit `wss://host:443` reports `port() == None`.)
-        let port = url.port_or_known_default().ok_or("missing port")?;
+        let (_url, _use_tls, _use_ws, _use_quic, host, port, options) = parse_peer_target(uri)?;
         let target = format!("{}:{}", host, port);
 
         // Attempt DNS resolution for duplicate detection.
@@ -882,12 +933,10 @@ impl Links {
                 resolved.first().map(|a| a.to_string())
             }
             Err(e) => {
-                tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
+                tracing::debug!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
                 None
             }
         };
-
-        let options = parse_link_options(&url)?;
         let core = self.core()?;
         let active = self.active.clone();
         let cancel = CancellationToken::new();
@@ -895,80 +944,127 @@ impl Links {
         let uri_str = uri.to_string();
         let retry_notify = self.retry_notify.clone();
 
-        // tls/wss use a TLS connector; quic needs the raw rustls client config.
-        let tls_connector = if use_tls {
-            let client_config = core.tls_client_config.read().await.clone();
-            Some(TlsConnector::from(client_config))
-        } else {
-            None
-        };
-        #[cfg(feature = "quic")]
-        let quic_client_config = if use_quic {
-            Some(core.tls_client_config.read().await.clone())
-        } else {
-            None
-        };
-
         let peer_errors = self.peer_errors.clone();
-        // Initialize error entry for this peer
         peer_errors.lock().await.insert(uri.to_string(), None);
 
+        let peer_health = self.peer_health.clone();
+        peer_health.lock().unwrap().insert(
+            uri.to_string(),
+            PeerHealth {
+                is_auto,
+                ..Default::default()
+            },
+        );
+
+        let attempt_cancel: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let attempt_cancel_task = attempt_cancel.clone();
+        let paused_until: Arc<std::sync::Mutex<Option<Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let paused_until_task = paused_until.clone();
+        let pause_notify = Arc::new(Notify::new());
+        let pause_notify_task = pause_notify.clone();
+
         let handle = tokio::spawn(async move {
+            const FLAP_WINDOW: Duration = Duration::from_secs(600);
+            const STABLE_RESET_UPTIME: Duration = Duration::from_secs(120);
+
             let mut backoff: u32 = 0;
             loop {
                 if cancel_clone.is_cancelled() {
                     break;
                 }
 
-                // Dial according to scheme. tcp/tls/ws/wss go through dial_stream
-                // (TCP + optional TLS + optional WebSocket); quic uses its own
-                // UDP-based dialer.
-                #[cfg(feature = "quic")]
-                let dial_result: Result<Stream, String> = if use_quic {
-                    quic::quic_connect(
-                        &url,
-                        options.tls_sni.as_deref(),
-                        quic_client_config.clone().expect("quic client config"),
-                    )
-                    .await
-                    .map(Stream::Quic)
-                } else {
-                    dial_stream(
-                        &target,
-                        &host,
-                        port,
-                        url.path(),
-                        options.tls_sni.as_deref(),
-                        tls_connector.as_ref(),
-                        use_ws,
-                    )
-                    .await
+                // Honor temporary cooldown pause if set (for flapping manual peers).
+                let pause_dur = {
+                    let mut guard = paused_until_task.lock().unwrap();
+                    match *guard {
+                        Some(until) => {
+                            let now = Instant::now();
+                            if until > now {
+                                Some(until - now)
+                            } else {
+                                *guard = None;
+                                None
+                            }
+                        }
+                        None => None,
+                    }
                 };
-                #[cfg(not(feature = "quic"))]
-                let dial_result: Result<Stream, String> = dial_stream(
-                    &target,
-                    &host,
-                    port,
-                    url.path(),
-                    options.tls_sni.as_deref(),
-                    tls_connector.as_ref(),
-                    use_ws,
-                )
-                .await;
+                if let Some(dur) = pause_dur {
+                    tokio::select! {
+                        _ = cancel_clone.cancelled() => break,
+                        _ = tokio::time::sleep(dur) => {
+                            *paused_until_task.lock().unwrap() = None;
+                            if let Some(h) = peer_health.lock().unwrap().get_mut(&uri_str) {
+                                h.paused_until = None;
+                            }
+                            backoff = 0;
+                        }
+                        _ = retry_notify.notified() => {
+                            *paused_until_task.lock().unwrap() = None;
+                            if let Some(h) = peer_health.lock().unwrap().get_mut(&uri_str) {
+                                h.paused_until = None;
+                            }
+                            backoff = 0;
+                        }
+                    }
+                    continue;
+                }
+
+                let dial_result = dial_uri_stream(&uri_str, &core).await;
 
                 match dial_result {
                     Ok(wrapped_stream) => {
-                        // Connected successfully — clear error
                         peer_errors.lock().await.insert(uri_str.clone(), None);
+                        {
+                            let mut health = peer_health.lock().unwrap();
+                            if let Some(h) = health.get_mut(&uri_str) {
+                                h.last_error = None;
+                            }
+                        }
+
+                        let conn_cancel = CancellationToken::new();
+                        *attempt_cancel_task.lock().unwrap() = Some(conn_cancel.clone());
 
                         let conn_start = Instant::now();
-                        let result = handle_connection(LinkType::Persistent, options.clone(), wrapped_stream, &core, &active, &uri_str).await;
+                        let result = handle_connection_cancellable(
+                            LinkType::Persistent,
+                            options.clone(),
+                            wrapped_stream,
+                            &core,
+                            &active,
+                            &uri_str,
+                            Some(conn_cancel),
+                        )
+                        .await;
+                        *attempt_cancel_task.lock().unwrap() = None;
 
-                        // Reset backoff on clean shutdown OR if the peering stayed
-                        // up long enough that the disconnect was almost certainly a
-                        // transient network event, not a broken peer.
-                        if result.is_ok() || conn_start.elapsed() >= BACKOFF_RESET_UPTIME {
+                        let uptime = conn_start.elapsed();
+                        if result.is_ok() || uptime >= BACKOFF_RESET_UPTIME {
                             backoff = 0;
+                        }
+
+                        {
+                            let now = Instant::now();
+                            let mut health = peer_health.lock().unwrap();
+                            if let Some(h) = health.get_mut(&uri_str) {
+                                if result.is_ok() || uptime >= STABLE_RESET_UPTIME {
+                                    h.consecutive_failures = 0;
+                                    h.recent_flaps.clear();
+                                } else {
+                                    h.consecutive_failures += 1;
+                                    h.recent_flaps.push_back(now);
+                                }
+                                while h
+                                    .recent_flaps
+                                    .front()
+                                    .is_some_and(|t| now.duration_since(*t) > FLAP_WINDOW)
+                                {
+                                    h.recent_flaps.pop_front();
+                                }
+                                h.last_error = result.as_ref().err().cloned();
+                            }
                         }
 
                         match result {
@@ -976,12 +1072,35 @@ impl Links {
                                 peer_errors.lock().await.insert(uri_str.clone(), None);
                             }
                             Err(e) => {
-                                peer_errors.lock().await.insert(uri_str.clone(), Some(e.to_string()));
+                                peer_errors.lock().await.insert(uri_str.clone(), Some(e));
                             }
                         }
                     }
                     Err(err_msg) => {
-                        tracing::info!("{} to {}", err_msg, target);
+                        let failures = {
+                            let now = Instant::now();
+                            let mut health = peer_health.lock().unwrap();
+                            if let Some(h) = health.get_mut(&uri_str) {
+                                h.consecutive_failures += 1;
+                                h.recent_flaps.push_back(now);
+                                while h
+                                    .recent_flaps
+                                    .front()
+                                    .is_some_and(|t| now.duration_since(*t) > FLAP_WINDOW)
+                                {
+                                    h.recent_flaps.pop_front();
+                                }
+                                h.last_error = Some(err_msg.clone());
+                                h.consecutive_failures
+                            } else {
+                                1
+                            }
+                        };
+                        if failures == 1 {
+                            tracing::info!("Peer {} connect failed: {} (subsequent retries at debug)", uri_str, err_msg);
+                        } else {
+                            tracing::debug!("{} to {}", err_msg, target);
+                        }
                         peer_errors.lock().await.insert(uri_str.clone(), Some(err_msg));
                     }
                 }
@@ -994,20 +1113,48 @@ impl Links {
 
                 tokio::select! {
                     _ = cancel_clone.cancelled() => break,
+                    _ = pause_notify_task.notified() => {}
                     _ = tokio::time::sleep(wait) => {}
                     _ = retry_notify.notified() => {
-                        // Reset backoff after the network change
                         backoff = 0;
                     }
                 }
             }
         });
 
-        self.peers.insert(uri.to_string(), PeerEntry { cancel, handle });
+        self.peers.insert(
+            uri.to_string(),
+            PeerEntry {
+                cancel,
+                handle,
+                is_auto,
+                attempt_cancel,
+                paused_until,
+                pause_notify,
+            },
+        );
         if let Some(ak) = addr_key {
             self.peer_addrs.insert(ak, uri.to_string());
         }
         Ok(())
+    }
+
+    /// Remove a listener by URI and wait for its socket to close.
+    pub async fn remove_listener(&mut self, addr: &str) -> Result<(), String> {
+        if let Some((cancel, mut handle)) = self.listeners.remove(addr) {
+            cancel.cancel();
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+            tracing::info!("Stopped listener on {}", addr);
+            Ok(())
+        } else {
+            Err("listener not found".to_string())
+        }
     }
 
     /// Remove a peer by URI.
@@ -1015,6 +1162,7 @@ impl Links {
         if let Some(entry) = self.peers.remove(uri) {
             entry.cancel.cancel();
             entry.handle.abort();
+            let _ = entry.handle.await;
 
             // The reconnect task is cancelled at `handle_conn().await`, which means
             // the `active.unregister(conn_id)` line after it never runs.  Clean up
@@ -1023,8 +1171,9 @@ impl Links {
 
             // Also remove from peer_addrs map
             self.peer_addrs.retain(|_, v| v != uri);
-            // Remove error tracking entry
+            // Remove error and health tracking entries
             self.peer_errors.lock().await.remove(uri);
+            self.peer_health.lock().unwrap().remove(uri);
 
             Ok(())
         } else {
@@ -1053,10 +1202,22 @@ impl Links {
 pub(crate) async fn handle_connection(
     link_type: LinkType,
     options: LinkOptions,
+    stream: Stream,
+    core: &Arc<Core>,
+    active: &ActiveLinks,
+    uri: &str,
+) -> Result<(), String> {
+    handle_connection_cancellable(link_type, options, stream, core, active, uri, None).await
+}
+
+pub(crate) async fn handle_connection_cancellable(
+    link_type: LinkType,
+    options: LinkOptions,
     mut stream: Stream,
     core: &Arc<Core>,
     active: &ActiveLinks,
     uri: &str,
+    external_cancel: Option<CancellationToken>,
 ) -> Result<(), String> {
     // Get peer IP address for ban checking
     let peer_ip = match stream.peer_addr() {
@@ -1229,7 +1390,7 @@ pub(crate) async fn handle_connection(
 
     // Register in active links (rejects duplicate key+direction)
     let inbound = link_type == LinkType::Incoming;
-    let (conn_id, rx_counter, tx_counter) = match active
+    let (conn_id, rx_counter, tx_counter, conn_cancel) = match active
         .register(uri.to_string(), inbound, remote_meta.public_key, priority)
         .await
     {
@@ -1242,11 +1403,19 @@ pub(crate) async fn handle_connection(
     // Wrap stream to count bytes
     let counting_stream = CountingStream::new(stream, rx_counter, tx_counter);
 
-    // Hand off to ironwood (blocks until peer disconnects)
-    let result = core
-        .handle_conn(remote_meta.public_key, Box::new(counting_stream), priority)
-        .await
-        .map_err(|e| format!("ironwood: {}", e));
+    // Hand off to ironwood (blocks until peer disconnects, is paused, or evicted by config reload)
+    let result = tokio::select! {
+        _ = conn_cancel.cancelled() => Err("disconnected: key no longer allowed".to_string()),
+        _ = async {
+            match &external_cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => Err("temporarily paused".to_string()),
+        res = core.handle_conn(remote_meta.public_key, Box::new(counting_stream), priority) => {
+            res.map_err(|e| format!("ironwood: {}", e))
+        }
+    };
 
     // Unregister when done
     active.unregister(conn_id).await;
@@ -1497,6 +1666,117 @@ fn parse_link_options(url: &Url) -> Result<LinkOptions, String> {
     }
 
     Ok(opts)
+}
+
+fn parse_peer_target(uri: &str) -> Result<(Url, bool, bool, bool, String, u16, LinkOptions), String> {
+    let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
+    let scheme = url.scheme();
+    let (use_tls, use_ws, use_quic) = match scheme {
+        "tcp" => (false, false, false),
+        "tls" => (true, false, false),
+        #[cfg(feature = "ws")]
+        "ws" => (false, true, false),
+        #[cfg(feature = "ws")]
+        "wss" => (true, true, false),
+        #[cfg(feature = "quic")]
+        "quic" => (false, false, true),
+        #[cfg(not(feature = "ws"))]
+        "ws" | "wss" => {
+            return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
+        }
+        #[cfg(not(feature = "quic"))]
+        "quic" => {
+            return Err("quic support not compiled in (enable the `quic` feature)".to_string())
+        }
+        _ => return Err(format!("unsupported scheme: {}", scheme)),
+    };
+
+    let host = url.host_str().ok_or("missing host")?.to_string();
+    // `port_or_known_default()` so `ws://host` / `wss://host` infer 80/443.
+    let port = url.port_or_known_default().ok_or("missing port")?;
+    let options = parse_link_options(&url)?;
+    Ok((url, use_tls, use_ws, use_quic, host, port, options))
+}
+
+fn parse_listen_target(addr: &str) -> Result<(String, String, bool, bool, LinkOptions), String> {
+    let url = Url::parse(addr).map_err(|e| format!("invalid URL: {}", e))?;
+    let scheme = url.scheme().to_string();
+    let (use_tls, use_ws) = match scheme.as_str() {
+        "tcp" => (false, false),
+        "tls" => (true, false),
+        #[cfg(feature = "ws")]
+        "ws" => (false, true),
+        #[cfg(feature = "ws")]
+        "wss" => (true, true),
+        #[cfg(feature = "quic")]
+        "quic" => (false, false),
+        #[cfg(not(feature = "ws"))]
+        "ws" | "wss" => {
+            return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
+        }
+        #[cfg(not(feature = "quic"))]
+        "quic" => {
+            return Err("quic support not compiled in (enable the `quic` feature)".to_string())
+        }
+        _ => return Err(format!("unsupported scheme: {}", scheme)),
+    };
+
+    let host_port = url
+        .socket_addrs(|| Some(0))
+        .map_err(|e| format!("invalid address: {}", e))?
+        .first()
+        .ok_or("no address resolved")?
+        .to_string();
+    let options = parse_link_options(&url)?;
+    Ok((scheme, host_port, use_tls, use_ws, options))
+}
+
+/// Validate an outbound peer URI without connecting or resolving DNS.
+pub(crate) fn validate_peer_uri(uri: &str) -> Result<(), String> {
+    parse_peer_target(uri).map(|_| ())
+}
+
+/// Validate a listen address URI without binding a socket.
+pub(crate) fn validate_listen_uri(addr: &str) -> Result<(), String> {
+    parse_listen_target(addr).map(|_| ())
+}
+
+/// Dial an outbound peer URI (tcp/tls/ws/wss/quic) using the core's current TLS config.
+pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, String> {
+    #[cfg_attr(not(feature = "quic"), allow(unused_variables))]
+    let (url, use_tls, use_ws, use_quic, host, port, options) = parse_peer_target(uri)?;
+    let target = format!("{}:{}", host, port);
+
+    #[cfg(feature = "quic")]
+    if use_quic {
+        let quic_client_config = core.tls_client_config.read().await.clone();
+        return quic::quic_connect(&url, options.tls_sni.as_deref(), quic_client_config)
+            .await
+            .map(Stream::Quic);
+    }
+
+    let tls_connector = if use_tls {
+        let client_config = core.tls_client_config.read().await.clone();
+        Some(TlsConnector::from(client_config))
+    } else {
+        None
+    };
+
+    dial_stream(
+        &target,
+        &host,
+        port,
+        url.path(),
+        options.tls_sni.as_deref(),
+        tls_connector.as_ref(),
+        use_ws,
+    )
+    .await
+}
+
+pub(crate) fn parse_uri_options(uri: &str) -> Result<LinkOptions, String> {
+    let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
+    parse_link_options(&url)
 }
 
 #[cfg(test)]

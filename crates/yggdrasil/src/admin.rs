@@ -96,6 +96,20 @@ impl AdminSocket {
             handle.abort();
         }
     }
+
+    /// Stop the admin socket and wait briefly for the listener task to drop the socket.
+    pub async fn close_wait(&mut self) {
+        self.cancel.cancel();
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
 }
 
 /// Maximum size of a single admin request (matches yggdrasil-go: 1 MB).
@@ -470,7 +484,7 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
             // No key or our own key: answer locally (matches yggdrasil-go).
             let self_key = hex::encode(core.public_key());
             if key_str.is_empty() || key_str.eq_ignore_ascii_case(&self_key) {
-                let own: serde_json::Value = serde_json::from_str(&core.config.node_info_json())
+                let own: serde_json::Value = serde_json::from_str(&core.node_info_json())
                     .unwrap_or_else(|_| serde_json::json!({}));
                 return Ok(serde_json::json!({ self_key: own }));
             }

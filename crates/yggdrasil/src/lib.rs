@@ -1,5 +1,6 @@
 pub mod address;
 pub mod admin;
+pub mod auto_peers;
 pub mod config;
 pub mod core;
 #[cfg(feature = "ctl")]
@@ -8,6 +9,8 @@ pub mod ctl;
 pub mod ckr;
 pub mod firewall;
 pub mod ipv6rwc;
+#[cfg(feature = "jumper")]
+pub mod jumper;
 pub mod links;
 pub mod multicast;
 pub mod proto;

@@ -1,0 +1,1591 @@
+//! Built-in P2P NAT traversal (Yggdrasil-Jumper).
+//!
+//! Monitors active encrypted sessions and establishes direct UDP/QUIC peerings
+//! to bypass intermediary relay peers:
+//! - Native mode (`yggdrasil-ng <-> yggdrasil-ng`): exchanges STUN-discovered
+//!   external candidates over encrypted `TYPE_PROTO_JUMPER` (`proto.rs`) without
+//!   requiring any open TUN firewall ports.
+//! - Legacy compatibility mode (`legacy_compat = true`): speaks the UDP:4701
+//!   `yggdrasil-jumper` v0.4 STUN/JSON signaling protocol over the Yggdrasil TUN
+//!   interface (using QUIC transport, no KCP/proxy needed).
+
+#![cfg(feature = "jumper")]
+
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ipnet::Ipv6Net;
+use rand::seq::SliceRandom;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::address::addr_for_key;
+use crate::config::JumperConfig;
+use crate::core::Core;
+use crate::links::{self, LinkOptions, LinkType, Stream};
+use crate::transport::quic;
+
+const MONITOR_INTERVAL: Duration = Duration::from_secs(3);
+const MIN_SESSION_UPTIME_SECS: f64 = 4.0;
+const STUN_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_RESPONSE: u16 = 0x0101;
+const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const STUN_ATTR_XOR_MAPPED_ADDRESS2: u16 = 0x8020;
+
+const NATIVE_PROTO_VERSION: u8 = 1;
+const LEGACY_PREFIX: &[u8; 4] = b"jmpr";
+const LEGACY_PROTO_VERSION: u8 = 4;
+const LEGACY_HEADER_SEQ: u16 = 0;
+const LEGACY_ALIGN_SECS: f64 = 20.0;
+
+/// Native signaling message sent over `TYPE_PROTO_JUMPER`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum NativeSignal {
+    Offer {
+        v: u8,
+        session_id: u64,
+        secret: u64,
+        tiebreak: u32,
+        candidates: Vec<SocketAddr>,
+    },
+    Answer {
+        v: u8,
+        session_id: u64,
+        secret: u64,
+        tiebreak: u32,
+        candidates: Vec<SocketAddr>,
+    },
+}
+
+/// Legacy `yggdrasil-jumper` v0.4 JSON header exchanged over Yggdrasil UDP:4701.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LegacyHeader {
+    version: u8,
+    rand: u32,
+    secret_rand: u32,
+    supported_protocols: Vec<String>,
+    server_available: Vec<String>,
+    candidates: Vec<SocketAddr>,
+}
+
+struct ActiveBridge {
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct PeerJumperState {
+    in_progress: bool,
+    cooldown_until: Option<Instant>,
+    advertises_jumper: Option<bool>,
+    native_unsupported: bool,
+}
+
+/// Background manager for built-in P2P NAT traversal.
+pub struct JumperManager {
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+    core: Arc<Core>,
+}
+
+impl JumperManager {
+    pub fn spawn(core: Arc<Core>, config: JumperConfig, tun_enabled: bool) -> Self {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let core_clone = core.clone();
+        let handle = tokio::spawn(async move {
+            run_manager(core_clone, config, tun_enabled, cancel_clone).await;
+        });
+        Self {
+            cancel,
+            handle: Some(handle),
+            core,
+        }
+    }
+
+    pub async fn stop(mut self) {
+        self.cancel.cancel();
+        self.core.proto_handler().set_jumper_tx(None);
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+struct Whitelist {
+    addrs: HashSet<Ipv6Addr>,
+    nets: Vec<Ipv6Net>,
+}
+
+impl Whitelist {
+    fn from_config(entries: &[String]) -> Option<Self> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut addrs = HashSet::new();
+        let mut nets = Vec::new();
+        for e in entries {
+            if let Ok(ip) = e.parse::<Ipv6Addr>() {
+                addrs.insert(ip);
+            } else if let Ok(net) = e.parse::<Ipv6Net>() {
+                nets.push(net);
+            }
+        }
+        Some(Self { addrs, nets })
+    }
+
+    fn contains(&self, ip: &Ipv6Addr) -> bool {
+        self.addrs.contains(ip) || self.nets.iter().any(|n| n.contains(ip))
+    }
+}
+
+struct PendingNativeOffer {
+    tx: tokio::sync::oneshot::Sender<NativeSignal>,
+}
+
+async fn run_manager(
+    core: Arc<Core>,
+    config: JumperConfig,
+    tun_enabled: bool,
+    cancel: CancellationToken,
+) {
+    let (proto_tx, mut proto_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
+    core.proto_handler().set_jumper_tx(Some(proto_tx));
+
+    let whitelist = Arc::new(Whitelist::from_config(&config.whitelist));
+    let peer_states: Arc<Mutex<HashMap<[u8; 32], PeerJumperState>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_bridges: Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let pending_offers: Arc<Mutex<HashMap<u64, PendingNativeOffer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Legacy UDP:4701 listener (only if legacy_compat is enabled and TUN is active).
+    let legacy_channels: Arc<Mutex<HashMap<Ipv6Addr, mpsc::Sender<Vec<u8>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let legacy_socket: Option<Arc<UdpSocket>> = if config.legacy_compat && tun_enabled {
+        match bind_legacy_udp_socket(config.listen_port) {
+            Ok(sock) => {
+                let sock = Arc::new(sock);
+                tracing::info!("Jumper legacy compatibility listening on UDP [::]:{}", config.listen_port);
+                let s_clone = sock.clone();
+                let chans = legacy_channels.clone();
+                let cfg_clone = config.clone();
+                let core_clone = core.clone();
+                let wl_clone = whitelist.clone();
+                let ps_clone = peer_states.clone();
+                let ab_clone = active_bridges.clone();
+                let c_clone = cancel.clone();
+                tokio::spawn(async move {
+                    legacy_udp_recv_loop(
+                        s_clone,
+                        chans,
+                        cfg_clone,
+                        core_clone,
+                        wl_clone,
+                        ps_clone,
+                        ab_clone,
+                        c_clone,
+                    )
+                    .await;
+                });
+                Some(sock)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Jumper legacy UDP:{} bind failed ({}); continuing with native mode only",
+                    config.listen_port,
+                    e
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    tracing::info!(
+        "Jumper enabled (native=true, legacy_compat={}, stun_servers={})",
+        legacy_socket.is_some(),
+        config.stun_servers.len()
+    );
+
+    let mut ticker = tokio::time::interval(MONITOR_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+
+            // Inbound native jumper signaling via TYPE_SESSION_PROTO
+            Some((from_key, raw)) = proto_rx.recv() => {
+                let Ok(sig) = serde_json::from_slice::<NativeSignal>(&raw) else {
+                    continue;
+                };
+                match sig {
+                    NativeSignal::Answer { session_id, .. } => {
+                        if let Some(waiter) = pending_offers.lock().await.remove(&session_id) {
+                            let _ = waiter.tx.send(sig);
+                        }
+                    }
+                    offer @ NativeSignal::Offer { .. } => {
+                        let peer_ip = addr_to_ipv6(&from_key);
+                        if let Some(ref wl) = *whitelist {
+                            if !wl.contains(&peer_ip) {
+                                continue;
+                            }
+                        }
+                        if active_bridges.lock().await.contains_key(&from_key) {
+                            continue;
+                        }
+                        if config.avoid_redundant_peering && core.active_links.has_key(&from_key).await {
+                            continue;
+                        }
+                        {
+                            let mut states = peer_states.lock().await;
+                            let st = states.entry(from_key).or_default();
+                            if st.in_progress {
+                                continue;
+                            }
+                            st.in_progress = true;
+                            st.native_unsupported = false;
+                        }
+
+                        let core = core.clone();
+                        let config = config.clone();
+                        let peer_states = peer_states.clone();
+                        let active_bridges = active_bridges.clone();
+                        let cancel = cancel.clone();
+                        tokio::spawn(async move {
+                            let res = handle_native_offer(
+                                &core,
+                                &config,
+                                from_key,
+                                offer,
+                                &active_bridges,
+                                cancel,
+                            )
+                            .await;
+                            let mut states = peer_states.lock().await;
+                            let st = states.entry(from_key).or_default();
+                            st.in_progress = false;
+                            if res.is_err() {
+                                st.cooldown_until = Some(
+                                    Instant::now() + Duration::from_secs(config.retry_cooldown_secs),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+
+            // Periodic session inspection
+            _ = ticker.tick() => {
+                let sessions = core.get_sessions().await;
+                let active_session_keys: HashSet<[u8; 32]> =
+                    sessions.iter().map(|s| s.key).collect();
+
+                // Close bridges whose Yggdrasil session has expired.
+                {
+                    let mut bridges = active_bridges.lock().await;
+                    let expired: Vec<[u8; 32]> = bridges
+                        .keys()
+                        .filter(|k| !active_session_keys.contains(*k))
+                        .copied()
+                        .collect();
+                    for k in expired {
+                        if let Some(b) = bridges.remove(&k) {
+                            tracing::info!("Jumper closing P2P link to {} (session ended)", addr_for_key(&k));
+                            b.cancel.cancel();
+                        }
+                    }
+                }
+
+                // Initiate traversal for eligible active sessions.
+                for sess in sessions {
+                    if sess.uptime_seconds < MIN_SESSION_UPTIME_SECS {
+                        continue;
+                    }
+                    let key = sess.key;
+                    let peer_ip = addr_to_ipv6(&key);
+
+                    if let Some(ref wl) = *whitelist {
+                        if !wl.contains(&peer_ip) {
+                            continue;
+                        }
+                    }
+                    if active_bridges.lock().await.contains_key(&key) {
+                        continue;
+                    }
+                    if config.avoid_redundant_peering && core.active_links.has_key(&key).await {
+                        continue;
+                    }
+
+                    let (skip, try_legacy_only) = {
+                        let mut states = peer_states.lock().await;
+                        let st = states.entry(key).or_default();
+                        if st.in_progress {
+                            (true, false)
+                        } else if st.cooldown_until.is_some_and(|t| t > Instant::now()) {
+                            (true, false)
+                        } else {
+                            st.cooldown_until = None;
+                            (false, st.native_unsupported)
+                        }
+                    };
+                    if skip {
+                        continue;
+                    }
+
+                    // Optionally check node_info for `"jumper": true`
+                    if config.only_peers_advertising_jumper {
+                        let cached = peer_states
+                            .lock()
+                            .await
+                            .get(&key)
+                            .and_then(|s| s.advertises_jumper);
+                        let supported = match cached {
+                            Some(b) => b,
+                            None => {
+                                let ok = check_node_info_jumper(&core, key).await;
+                                peer_states.lock().await.entry(key).or_default().advertises_jumper =
+                                    Some(ok);
+                                ok
+                            }
+                        };
+                        if !supported {
+                            peer_states.lock().await.entry(key).or_default().cooldown_until = Some(
+                                Instant::now() + Duration::from_secs(config.retry_cooldown_secs),
+                            );
+                            continue;
+                        }
+                    }
+
+                    peer_states.lock().await.entry(key).or_default().in_progress = true;
+
+                    let core = core.clone();
+                    let config = config.clone();
+                    let peer_states = peer_states.clone();
+                    let active_bridges = active_bridges.clone();
+                    let pending_offers = pending_offers.clone();
+                    let legacy_socket = legacy_socket.clone();
+                    let legacy_channels = legacy_channels.clone();
+                    let cancel = cancel.clone();
+                    let uptime = sess.uptime_seconds;
+
+                    tokio::spawn(async move {
+                        let mut native_ok = false;
+                        if !try_legacy_only {
+                            match initiate_native_traversal(
+                                &core,
+                                &config,
+                                key,
+                                &pending_offers,
+                                &active_bridges,
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(()) => native_ok = true,
+                                Err(NativeErr::NoAnswer) => {
+                                    peer_states
+                                        .lock()
+                                        .await
+                                        .entry(key)
+                                        .or_default()
+                                        .native_unsupported = true;
+                                }
+                                Err(NativeErr::Failed) => {}
+                            }
+                        }
+
+                        let mut legacy_ok = false;
+                        if !native_ok && !cancel.is_cancelled() {
+                            if let Some(ref lsock) = legacy_socket {
+                                legacy_ok = initiate_legacy_traversal(
+                                    &core,
+                                    &config,
+                                    key,
+                                    peer_ip,
+                                    uptime,
+                                    lsock,
+                                    &legacy_channels,
+                                    &active_bridges,
+                                    cancel,
+                                )
+                                .await
+                                .is_ok();
+                            }
+                        }
+
+                        let mut states = peer_states.lock().await;
+                        let st = states.entry(key).or_default();
+                        st.in_progress = false;
+                        if !native_ok && !legacy_ok {
+                            st.cooldown_until = Some(
+                                Instant::now() + Duration::from_secs(config.retry_cooldown_secs),
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    // Cancel all active P2P bridges on stop.
+    let mut bridges = active_bridges.lock().await;
+    for (_, b) in bridges.drain() {
+        b.cancel.cancel();
+    }
+}
+
+fn addr_to_ipv6(key: &[u8; 32]) -> Ipv6Addr {
+    Ipv6Addr::from(addr_for_key(key).0)
+}
+
+async fn check_node_info_jumper(core: &Core, key: [u8; 32]) -> bool {
+    let Ok(val) = core.proto_handler().send_nodeinfo_request(key).await else {
+        return false;
+    };
+    match val.get("jumper") {
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(LEGACY_PROTO_VERSION as u64),
+        _ => false,
+    }
+}
+
+enum NativeErr {
+    NoAnswer,
+    Failed,
+}
+
+async fn initiate_native_traversal(
+    core: &Arc<Core>,
+    config: &JumperConfig,
+    peer_key: [u8; 32],
+    pending_offers: &Arc<Mutex<HashMap<u64, PendingNativeOffer>>>,
+    active_bridges: &Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    manager_cancel: CancellationToken,
+) -> Result<(), NativeErr> {
+    let mut sockets = discover_stun_candidates(config).await;
+    if sockets.is_empty() {
+        return Err(NativeErr::Failed);
+    }
+
+    let session_id: u64 = rand::random();
+    let secret: u64 = rand::random();
+    let tiebreak: u32 = rand::random();
+    let candidates: Vec<SocketAddr> = sockets.iter().map(|s| s.external).collect();
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    pending_offers.lock().await.insert(session_id, PendingNativeOffer { tx });
+
+    let offer = NativeSignal::Offer {
+        v: NATIVE_PROTO_VERSION,
+        session_id,
+        secret,
+        tiebreak,
+        candidates: candidates.clone(),
+    };
+    let bytes = serde_json::to_vec(&offer).map_err(|_| NativeErr::Failed)?;
+    if core
+        .proto_handler()
+        .send_jumper_message(peer_key, &bytes)
+        .await
+        .is_err()
+    {
+        pending_offers.lock().await.remove(&session_id);
+        return Err(NativeErr::Failed);
+    }
+
+    let answer = match tokio::time::timeout(Duration::from_secs(3), rx).await {
+        Ok(Ok(ans)) => ans,
+        _ => {
+            pending_offers.lock().await.remove(&session_id);
+            return Err(NativeErr::NoAnswer);
+        }
+    };
+
+    let NativeSignal::Answer {
+        v,
+        secret: remote_secret,
+        tiebreak: remote_tiebreak,
+        candidates: remote_cands,
+        ..
+    } = answer
+    else {
+        return Err(NativeErr::Failed);
+    };
+    if v != NATIVE_PROTO_VERSION {
+        return Err(NativeErr::Failed);
+    }
+
+    let Some((local_sock, remote_cand)) = pick_matching_socket(&mut sockets, &remote_cands) else {
+        return Err(NativeErr::Failed);
+    };
+
+    let shared_secret = format!("{:016x}", secret ^ remote_secret);
+    let is_server = if tiebreak != remote_tiebreak {
+        tiebreak < remote_tiebreak
+    } else {
+        core.public_key < peer_key
+    };
+
+    run_punch_and_bridge(
+        core,
+        config,
+        peer_key,
+        local_sock,
+        remote_cand,
+        session_id,
+        &shared_secret,
+        is_server,
+        active_bridges,
+        manager_cancel,
+    )
+    .await
+    .map_err(|_| NativeErr::Failed)
+}
+
+async fn handle_native_offer(
+    core: &Arc<Core>,
+    config: &JumperConfig,
+    peer_key: [u8; 32],
+    offer: NativeSignal,
+    active_bridges: &Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    manager_cancel: CancellationToken,
+) -> Result<(), ()> {
+    let NativeSignal::Offer {
+        v,
+        session_id,
+        secret: remote_secret,
+        tiebreak: remote_tiebreak,
+        candidates: remote_cands,
+    } = offer
+    else {
+        return Err(());
+    };
+    if v != NATIVE_PROTO_VERSION || remote_cands.is_empty() {
+        return Err(());
+    }
+
+    let mut sockets = discover_stun_candidates(config).await;
+    if sockets.is_empty() {
+        return Err(());
+    }
+    let candidates: Vec<SocketAddr> = sockets.iter().map(|s| s.external).collect();
+    let Some((local_sock, remote_cand)) = pick_matching_socket(&mut sockets, &remote_cands) else {
+        return Err(());
+    };
+
+    let my_secret: u64 = rand::random();
+    let my_tiebreak: u32 = rand::random();
+    let answer = NativeSignal::Answer {
+        v: NATIVE_PROTO_VERSION,
+        session_id,
+        secret: my_secret,
+        tiebreak: my_tiebreak,
+        candidates,
+    };
+    let bytes = serde_json::to_vec(&answer).map_err(|_| ())?;
+    core.proto_handler()
+        .send_jumper_message(peer_key, &bytes)
+        .await
+        .map_err(|_| ())?;
+
+    let shared_secret = format!("{:016x}", my_secret ^ remote_secret);
+    let is_server = if my_tiebreak != remote_tiebreak {
+        my_tiebreak < remote_tiebreak
+    } else {
+        core.public_key < peer_key
+    };
+
+    run_punch_and_bridge(
+        core,
+        config,
+        peer_key,
+        local_sock,
+        remote_cand,
+        session_id,
+        &shared_secret,
+        is_server,
+        active_bridges,
+        manager_cancel,
+    )
+    .await
+}
+
+// ── Legacy yggdrasil-jumper v0.4 compatibility (UDP:4701 + QUIC) ─────────
+
+fn bind_legacy_udp_socket(port: u16) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_only_v6(true)?;
+    sock.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())?;
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn legacy_udp_recv_loop(
+    sock: Arc<UdpSocket>,
+    channels: Arc<Mutex<HashMap<Ipv6Addr, mpsc::Sender<Vec<u8>>>>>,
+    config: JumperConfig,
+    core: Arc<Core>,
+    whitelist: Arc<Option<Whitelist>>,
+    peer_states: Arc<Mutex<HashMap<[u8; 32], PeerJumperState>>>,
+    active_bridges: Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    cancel: CancellationToken,
+) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let (n, from) = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = sock.recv_from(&mut buf) => match res {
+                Ok(r) => r,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
+        };
+        let SocketAddr::V6(from_v6) = from else {
+            continue;
+        };
+        let peer_ip = *from_v6.ip();
+        let pkt = buf[..n].to_vec();
+
+        if let Some(tx) = channels.lock().await.get(&peer_ip).cloned() {
+            let _ = tx.try_send(pkt);
+            continue;
+        }
+
+        // Only accept unsolicited legacy probes from peers we have an active session with.
+        if from_v6.port() != config.listen_port {
+            continue;
+        }
+        if let Some(ref wl) = *whitelist {
+            if !wl.contains(&peer_ip) {
+                continue;
+            }
+        }
+        let sessions = core.get_sessions().await;
+        let Some(sess) = sessions.into_iter().find(|s| addr_to_ipv6(&s.key) == peer_ip) else {
+            continue;
+        };
+        let peer_key = sess.key;
+        if !core.is_key_allowed(&peer_key) {
+            continue;
+        }
+        if active_bridges.lock().await.contains_key(&peer_key) {
+            continue;
+        }
+        if config.avoid_redundant_peering && core.active_links.has_key(&peer_key).await {
+            continue;
+        }
+
+        {
+            let mut states = peer_states.lock().await;
+            let st = states.entry(peer_key).or_default();
+            if st.in_progress {
+                continue;
+            }
+            st.in_progress = true;
+            st.native_unsupported = true;
+        }
+
+        let (tx, rx) = mpsc::channel(32);
+        let _ = tx.try_send(pkt);
+        channels.lock().await.insert(peer_ip, tx);
+
+        let sock_c = sock.clone();
+        let chans_c = channels.clone();
+        let cfg_c = config.clone();
+        let core_c = core.clone();
+        let ps_c = peer_states.clone();
+        let ab_c = active_bridges.clone();
+        let cancel_c = cancel.clone();
+
+        tokio::spawn(async move {
+            let res = run_legacy_session(
+                &core_c,
+                &cfg_c,
+                peer_key,
+                peer_ip,
+                &sock_c,
+                rx,
+                &ab_c,
+                cancel_c,
+            )
+            .await;
+            chans_c.lock().await.remove(&peer_ip);
+            let mut states = ps_c.lock().await;
+            let st = states.entry(peer_key).or_default();
+            st.in_progress = false;
+            if res.is_err() {
+                st.cooldown_until = Some(
+                    Instant::now() + Duration::from_secs(cfg_c.retry_cooldown_secs),
+                );
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn initiate_legacy_traversal(
+    core: &Arc<Core>,
+    config: &JumperConfig,
+    peer_key: [u8; 32],
+    peer_ip: Ipv6Addr,
+    uptime_secs: f64,
+    sock: &Arc<UdpSocket>,
+    channels: &Arc<Mutex<HashMap<Ipv6Addr, mpsc::Sender<Vec<u8>>>>>,
+    active_bridges: &Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    cancel: CancellationToken,
+) -> Result<(), ()> {
+    // Align attempt timing with session uptime (mod 20s) to match yggdrasil-jumper,
+    // ensuring both nodes punch the Yggdrasil UDP:4701 stateful firewall together.
+    let delay = LEGACY_ALIGN_SECS - (uptime_secs % LEGACY_ALIGN_SECS);
+    tokio::select! {
+        _ = cancel.cancelled() => return Err(()),
+        _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+    }
+
+    let (tx, rx) = mpsc::channel(32);
+    {
+        let mut map = channels.lock().await;
+        if map.contains_key(&peer_ip) {
+            return Err(());
+        }
+        map.insert(peer_ip, tx);
+    }
+
+    let res = run_legacy_session(
+        core,
+        config,
+        peer_key,
+        peer_ip,
+        sock,
+        rx,
+        active_bridges,
+        cancel,
+    )
+    .await;
+
+    channels.lock().await.remove(&peer_ip);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_legacy_session(
+    core: &Arc<Core>,
+    config: &JumperConfig,
+    peer_key: [u8; 32],
+    peer_ip: Ipv6Addr,
+    sock: &Arc<UdpSocket>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    active_bridges: &Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    cancel: CancellationToken,
+) -> Result<(), ()> {
+    let remote_ygg = SocketAddr::V6(SocketAddrV6::new(peer_ip, config.listen_port, 0, 0));
+
+    // Phase 1: STUN probe over Yggdrasil UDP:4701 (firewall traversal)
+    let mut tx_id = [0u8; 12];
+    tx_id[..4].copy_from_slice(LEGACY_PREFIX);
+
+    let mut send_ack = false;
+    let mut got_remote_ack = false;
+    let mut retries = 5u32;
+
+    while retries > 0 {
+        retries -= 1;
+        let pkt = if send_ack {
+            encode_stun_binding_response(tx_id, Some(remote_ygg), None)
+        } else {
+            encode_stun_binding_request(tx_id, None)
+        };
+        let _ = sock.send_to(&pkt, remote_ygg).await;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(()),
+                _ = &mut deadline => break,
+                msg = rx.recv() => {
+                    let Some(data) = msg else { return Err(()) };
+                    if data.starts_with(LEGACY_PREFIX) {
+                        // Peer already advanced to header exchange; put packet back by breaking.
+                        got_remote_ack = true;
+                        break;
+                    }
+                    if let Some((msg_type, tid, _)) = decode_stun_basic(&data) {
+                        if !tid.starts_with(LEGACY_PREFIX) {
+                            continue;
+                        }
+                        if msg_type == STUN_BINDING_REQUEST && !send_ack {
+                            send_ack = true;
+                            retries += 1;
+                            let resp = encode_stun_binding_response(tid, Some(remote_ygg), None);
+                            let _ = sock.send_to(&resp, remote_ygg).await;
+                        } else if msg_type == STUN_BINDING_RESPONSE && !got_remote_ack {
+                            send_ack = true;
+                            got_remote_ack = true;
+                            retries = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if got_remote_ack && retries == 0 {
+            break;
+        }
+    }
+
+    if !got_remote_ack {
+        return Err(());
+    }
+
+    // Phase 2: STUN external discovery + LegacyHeader JSON exchange
+    let mut sockets = discover_stun_candidates(config).await;
+    if sockets.is_empty() {
+        return Err(());
+    }
+
+    let self_rand: u32 = rand::random();
+    let self_secret: u32 = rand::random();
+    let self_header = LegacyHeader {
+        version: LEGACY_PROTO_VERSION,
+        rand: self_rand,
+        secret_rand: self_secret,
+        supported_protocols: vec!["quic".to_string()],
+        server_available: vec!["quic".to_string()],
+        candidates: sockets.iter().map(|s| s.external).collect(),
+    };
+
+    let remote_header = legacy_exchange_header(sock, &mut rx, remote_ygg, &self_header, &cancel)
+        .await
+        .map_err(|_| ())?;
+
+    if remote_header.version != LEGACY_PROTO_VERSION {
+        return Err(());
+    }
+    if !remote_header.supported_protocols.iter().any(|p| p == "quic") {
+        tracing::debug!("Legacy peer {} does not support QUIC", peer_ip);
+        return Err(());
+    }
+
+    let mut rands = [self_rand, remote_header.rand];
+    rands.sort();
+    let session_id = ((rands[1] as u64) << 32) | (rands[0] as u64);
+
+    let mut secrets = [self_secret, remote_header.secret_rand];
+    secrets.sort();
+    let secret_u64 = ((secrets[0] as u64) << 32) | (secrets[1] as u64);
+    let shared_secret = format!("{:016x}", secret_u64);
+
+    let Some((local_sock, remote_cand)) =
+        pick_matching_socket(&mut sockets, &remote_header.candidates)
+    else {
+        return Err(());
+    };
+
+    // Match yggdrasil-jumper `bridge.rs::protocol_supported` role assignment:
+    // if both have "quic" in server_available, smaller rand is ToEndpoint (QUIC server);
+    // if only we have "quic" in server_available, we are ToEndpoint (QUIC server).
+    let remote_serv = remote_header.server_available.iter().any(|p| p == "quic");
+    let is_server = if remote_serv {
+        self_rand < remote_header.rand
+    } else {
+        true
+    };
+
+    run_punch_and_bridge(
+        core,
+        config,
+        peer_key,
+        local_sock,
+        remote_cand,
+        session_id,
+        &shared_secret,
+        is_server,
+        active_bridges,
+        cancel,
+    )
+    .await
+}
+
+async fn legacy_exchange_header(
+    sock: &UdpSocket,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    remote_ygg: SocketAddr,
+    header: &LegacyHeader,
+    cancel: &CancellationToken,
+) -> Result<LegacyHeader, ()> {
+    let mut ack = Vec::with_capacity(6);
+    ack.extend_from_slice(LEGACY_PREFIX);
+    ack.extend_from_slice(&LEGACY_HEADER_SEQ.to_le_bytes());
+
+    let mut pkt = ack.clone();
+    serde_json::to_writer(&mut pkt, header).map_err(|_| ())?;
+
+    let mut remote_header: Option<LegacyHeader> = None;
+    let mut got_ack = false;
+
+    let _ = sock.send_to(&pkt, remote_ygg).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut next_rto = tokio::time::Instant::now() + Duration::from_millis(400);
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(()),
+            _ = tokio::time::sleep_until(next_rto), if !got_ack => {
+                let _ = sock.send_to(&pkt, remote_ygg).await;
+                next_rto = tokio::time::Instant::now() + Duration::from_millis(400);
+            }
+            msg = rx.recv() => {
+                let Some(data) = msg else { return Err(()) };
+                if !data.starts_with(&ack) {
+                    continue;
+                }
+                if data == ack {
+                    got_ack = true;
+                } else if let Ok(h) = serde_json::from_slice::<LegacyHeader>(&data[ack.len()..]) {
+                    remote_header = Some(h);
+                    let _ = sock.send_to(&ack, remote_ygg).await;
+                }
+                if got_ack {
+                    if let Some(h) = remote_header {
+                        return Ok(h);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── UDP NAT punch + direct QUIC handoff ──────────────────────────────────
+
+struct BoundCandidate {
+    socket: UdpSocket,
+    external: SocketAddr,
+}
+
+async fn discover_stun_candidates(config: &JumperConfig) -> Vec<BoundCandidate> {
+    let mut out = Vec::new();
+    let mut servers = config.stun_servers.clone();
+    servers.shuffle(&mut rand::thread_rng());
+
+    if config.allow_ipv4 {
+        if let Some(c) = stun_discover_family(false, &servers).await {
+            out.push(c);
+        }
+    }
+    if config.allow_ipv6 {
+        if let Some(c) = stun_discover_family(true, &servers).await {
+            out.push(c);
+        }
+    }
+    out
+}
+
+async fn stun_discover_family(ipv6: bool, servers: &[String]) -> Option<BoundCandidate> {
+    let bind_addr: SocketAddr = if ipv6 {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+
+    let sock = Socket::new(
+        if ipv6 { Domain::IPV6 } else { Domain::IPV4 },
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )
+    .ok()?;
+    if ipv6 {
+        let _ = sock.set_only_v6(true);
+    }
+    sock.bind(&bind_addr.into()).ok()?;
+    sock.set_nonblocking(true).ok()?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    let udp = UdpSocket::from_std(std_sock).ok()?;
+
+    let mut buf = [0u8; 256];
+    for srv in servers.iter().take(4) {
+        let Ok(addrs) = tokio::net::lookup_host(srv.as_str()).await else {
+            continue;
+        };
+        let Some(target) = addrs.into_iter().find(|a| a.is_ipv6() == ipv6) else {
+            continue;
+        };
+        let tx_id: [u8; 12] = rand::random();
+        let req = encode_stun_binding_request(tx_id, None);
+        if udp.send_to(&req, target).await.is_err() {
+            continue;
+        }
+        let res = tokio::time::timeout(STUN_QUERY_TIMEOUT, async {
+            loop {
+                let (n, _from) = udp.recv_from(&mut buf).await.ok()?;
+                if let Some((mtype, rtid, mapped)) = decode_stun_basic(&buf[..n]) {
+                    if mtype == STUN_BINDING_RESPONSE && rtid == tx_id {
+                        if let Some(addr) = mapped {
+                            return Some(addr);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        if let Ok(Some(ext)) = res {
+            return Some(BoundCandidate {
+                socket: udp,
+                external: ext,
+            });
+        }
+    }
+    None
+}
+
+fn pick_matching_socket(
+    local: &mut Vec<BoundCandidate>,
+    remote_cands: &[SocketAddr],
+) -> Option<(UdpSocket, SocketAddr)> {
+    // Prefer IPv4 first (widely traversed), then IPv6.
+    for want_v4 in [true, false] {
+        if let Some(rc) = remote_cands.iter().find(|a| a.is_ipv4() == want_v4) {
+            if let Some(pos) = local.iter().position(|c| c.external.is_ipv4() == want_v4) {
+                let cand = local.remove(pos);
+                return Some((cand.socket, *rc));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_punch_and_bridge(
+    core: &Arc<Core>,
+    config: &JumperConfig,
+    peer_key: [u8; 32],
+    udp: UdpSocket,
+    mut remote_cand: SocketAddr,
+    session_id: u64,
+    shared_secret: &str,
+    is_server: bool,
+    active_bridges: &Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
+    manager_cancel: CancellationToken,
+) -> Result<(), ()> {
+    let mut tx_id = [0u8; 12];
+    tx_id[..4].copy_from_slice(LEGACY_PREFIX);
+    tx_id[4..12].copy_from_slice(&session_id.to_le_bytes());
+
+    let mut send_ack = false;
+    let mut got_remote_ack = false;
+    let mut retries = 15u32;
+    let mut buf = [0u8; 256];
+
+    while retries > 0 {
+        retries -= 1;
+        let pkt = if send_ack {
+            encode_stun_binding_response(tx_id, Some(remote_cand), Some(shared_secret.as_bytes()))
+        } else {
+            encode_stun_binding_request(tx_id, Some(shared_secret.as_bytes()))
+        };
+        let _ = udp.send_to(&pkt, remote_cand).await;
+
+        let delay = tokio::time::sleep(Duration::from_millis(450));
+        tokio::pin!(delay);
+
+        loop {
+            tokio::select! {
+                _ = manager_cancel.cancelled() => return Err(()),
+                _ = &mut delay => break,
+                res = udp.recv_from(&mut buf) => {
+                    let Ok((n, from)) = res else { continue };
+                    if from.ip() != remote_cand.ip() {
+                        continue;
+                    }
+                    let Some((mtype, rtid, _)) = decode_stun_with_integrity(&buf[..n], shared_secret.as_bytes()) else {
+                        continue;
+                    };
+                    if rtid != tx_id {
+                        continue;
+                    }
+                    if from != remote_cand {
+                        remote_cand = from;
+                    }
+                    match mtype {
+                        STUN_BINDING_REQUEST if !send_ack => {
+                            send_ack = true;
+                            retries += 3;
+                            let resp = encode_stun_binding_response(tx_id, Some(remote_cand), Some(shared_secret.as_bytes()));
+                            let _ = udp.send_to(&resp, remote_cand).await;
+                        }
+                        STUN_BINDING_RESPONSE if !got_remote_ack => {
+                            send_ack = true;
+                            got_remote_ack = true;
+                            retries = 2;
+                            let resp = encode_stun_binding_response(tx_id, Some(remote_cand), Some(shared_secret.as_bytes()));
+                            let _ = udp.send_to(&resp, remote_cand).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if got_remote_ack && retries == 0 {
+            break;
+        }
+    }
+
+    if !got_remote_ack {
+        tracing::debug!("Jumper NAT traversal failed for {} ({})", addr_for_key(&peer_key), remote_cand);
+        return Err(());
+    }
+
+    let std_sock = udp.into_std().map_err(|_| ())?;
+    let qs = if is_server {
+        let server_cfg = core.tls_server_config.read().await.clone();
+        quic::quic_accept_on_socket(std_sock, remote_cand.ip(), server_cfg)
+            .await
+            .map_err(|e| {
+                tracing::debug!("Jumper QUIC accept failed ({}): {}", remote_cand, e);
+            })?
+    } else {
+        let client_cfg = core.tls_client_config.read().await.clone();
+        quic::quic_connect_on_socket(std_sock, remote_cand, "localhost", client_cfg)
+            .await
+            .map_err(|e| {
+                tracing::debug!("Jumper QUIC connect failed ({}): {}", remote_cand, e);
+            })?
+    };
+
+    let bridge_cancel = manager_cancel.child_token();
+    {
+        let mut bridges = active_bridges.lock().await;
+        if bridges.contains_key(&peer_key) {
+            return Ok(());
+        }
+        bridges.insert(
+            peer_key,
+            ActiveBridge {
+                cancel: bridge_cancel.clone(),
+            },
+        );
+    }
+
+    let uri = format!("quic://{}?priority={}", remote_cand, config.priority);
+    tracing::info!(
+        "Jumper established direct P2P QUIC link to {} via {} ({})",
+        addr_for_key(&peer_key),
+        remote_cand,
+        if is_server { "server" } else { "client" }
+    );
+
+    let opts = LinkOptions {
+        pinned_keys: vec![peer_key],
+        priority: config.priority,
+        password: Vec::new(),
+        max_backoff: Duration::from_secs(5),
+        tls_sni: None,
+    };
+
+    let res = links::handle_connection_cancellable(
+        LinkType::Ephemeral,
+        opts,
+        Stream::Quic(qs),
+        core,
+        &core.active_links,
+        &uri,
+        Some(bridge_cancel),
+    )
+    .await;
+
+    active_bridges.lock().await.remove(&peer_key);
+    if let Err(e) = res {
+        tracing::debug!("Jumper P2P link to {} ended: {}", addr_for_key(&peer_key), e);
+    }
+    Ok(())
+}
+
+// ── Minimal RFC 5389 STUN + HMAC-SHA1 ────────────────────────────────────
+
+fn encode_stun_binding_request(tx_id: [u8; 12], integrity_key: Option<&[u8]>) -> Vec<u8> {
+    encode_stun_message(STUN_BINDING_REQUEST, tx_id, &[], integrity_key)
+}
+
+fn encode_stun_binding_response(
+    tx_id: [u8; 12],
+    mapped: Option<SocketAddr>,
+    integrity_key: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut attrs = Vec::new();
+    if let Some(addr) = mapped {
+        encode_xor_mapped_address(&mut attrs, addr, &tx_id);
+    }
+    encode_stun_message(STUN_BINDING_RESPONSE, tx_id, &attrs, integrity_key)
+}
+
+fn encode_xor_mapped_address(out: &mut Vec<u8>, addr: SocketAddr, tx_id: &[u8; 12]) {
+    let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+    let xport = addr.port() ^ (STUN_MAGIC_COOKIE >> 16) as u16;
+    match addr {
+        SocketAddr::V4(v4) => {
+            out.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            out.extend_from_slice(&8u16.to_be_bytes());
+            out.push(0);
+            out.push(0x01);
+            out.extend_from_slice(&xport.to_be_bytes());
+            let ip = v4.ip().octets();
+            for i in 0..4 {
+                out.push(ip[i] ^ cookie[i]);
+            }
+        }
+        SocketAddr::V6(v6) => {
+            out.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            out.extend_from_slice(&20u16.to_be_bytes());
+            out.push(0);
+            out.push(0x02);
+            out.extend_from_slice(&xport.to_be_bytes());
+            let ip = v6.ip().octets();
+            let mut pad = [0u8; 16];
+            pad[..4].copy_from_slice(&cookie);
+            pad[4..16].copy_from_slice(tx_id);
+            for i in 0..16 {
+                out.push(ip[i] ^ pad[i]);
+            }
+        }
+    }
+}
+
+fn encode_stun_message(
+    msg_type: u16,
+    tx_id: [u8; 12],
+    attrs: &[u8],
+    integrity_key: Option<&[u8]>,
+) -> Vec<u8> {
+    let extra_integrity = if integrity_key.is_some() { 24 } else { 0 };
+    let mut pkt = Vec::with_capacity(20 + attrs.len() + extra_integrity);
+    pkt.extend_from_slice(&msg_type.to_be_bytes());
+    pkt.extend_from_slice(&((attrs.len() + extra_integrity) as u16).to_be_bytes());
+    pkt.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt.extend_from_slice(&tx_id);
+    pkt.extend_from_slice(attrs);
+
+    if let Some(key) = integrity_key {
+        let mac = hmac_sha1(key, &pkt);
+        pkt.extend_from_slice(&STUN_ATTR_MESSAGE_INTEGRITY.to_be_bytes());
+        pkt.extend_from_slice(&20u16.to_be_bytes());
+        pkt.extend_from_slice(&mac);
+    }
+    pkt
+}
+
+fn decode_stun_basic(buf: &[u8]) -> Option<(u16, [u8; 12], Option<SocketAddr>)> {
+    decode_stun_inner(buf, None)
+}
+
+fn decode_stun_with_integrity(buf: &[u8], key: &[u8]) -> Option<(u16, [u8; 12], Option<SocketAddr>)> {
+    decode_stun_inner(buf, Some(key))
+}
+
+fn decode_stun_inner(buf: &[u8], verify_key: Option<&[u8]>) -> Option<(u16, [u8; 12], Option<SocketAddr>)> {
+    if buf.len() < 20 {
+        return None;
+    }
+    // RFC 5389: top 2 bits of STUN message must be 00, magic cookie must match.
+    if (buf[0] & 0b1100_0000) != 0 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if cookie != STUN_MAGIC_COOKIE || 20 + msg_len > buf.len() {
+        return None;
+    }
+
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&buf[8..20]);
+
+    let mut mapped: Option<SocketAddr> = None;
+    let mut xor_mapped: Option<SocketAddr> = None;
+    let mut integrity_ok = verify_key.is_none();
+
+    let mut off = 20usize;
+    let end = 20 + msg_len;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        let attr_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        let val_start = off + 4;
+        if val_start + attr_len > end {
+            return None;
+        }
+        let val = &buf[val_start..val_start + attr_len];
+
+        match attr_type {
+            STUN_ATTR_MAPPED_ADDRESS => {
+                mapped = parse_mapped_addr(val, None);
+            }
+            STUN_ATTR_XOR_MAPPED_ADDRESS | STUN_ATTR_XOR_MAPPED_ADDRESS2 => {
+                xor_mapped = parse_mapped_addr(val, Some(&tx_id));
+            }
+            STUN_ATTR_MESSAGE_INTEGRITY => {
+                if let Some(key) = verify_key {
+                    if attr_len != 20 {
+                        return None;
+                    }
+                    // RFC 5389 Section 15.4: length in header includes up to end of MESSAGE-INTEGRITY.
+                    let adjusted_len = ((off + 24) - 20) as u16;
+                    let mut signed_buf = Vec::with_capacity(off);
+                    signed_buf.extend_from_slice(&buf[..2]);
+                    signed_buf.extend_from_slice(&adjusted_len.to_be_bytes());
+                    signed_buf.extend_from_slice(&buf[4..off]);
+                    let expected = hmac_sha1(key, &signed_buf);
+                    integrity_ok = constant_time_eq(&expected, val);
+                }
+            }
+            _ => {}
+        }
+
+        let padded = (attr_len + 3) & !3;
+        off = val_start + padded;
+    }
+
+    if !integrity_ok {
+        return None;
+    }
+
+    Some((msg_type, tx_id, xor_mapped.or(mapped)))
+}
+
+fn parse_mapped_addr(val: &[u8], xor_tx_id: Option<&[u8; 12]>) -> Option<SocketAddr> {
+    if val.len() < 4 {
+        return None;
+    }
+    let family = val[1];
+    let raw_port = u16::from_be_bytes([val[2], val[3]]);
+    let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
+    let port = match xor_tx_id {
+        Some(_) => raw_port ^ ((STUN_MAGIC_COOKIE >> 16) as u16),
+        None => raw_port,
+    };
+
+    match family {
+        0x01 if val.len() >= 8 => {
+            let mut ip = [val[4], val[5], val[6], val[7]];
+            if xor_tx_id.is_some() {
+                for i in 0..4 {
+                    ip[i] ^= cookie[i];
+                }
+            }
+            Some(SocketAddr::V4(std::net::SocketAddrV4::new(
+                Ipv4Addr::from(ip),
+                port,
+            )))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&val[4..20]);
+            if let Some(tx_id) = xor_tx_id {
+                let mut pad = [0u8; 16];
+                pad[..4].copy_from_slice(&cookie);
+                pad[4..16].copy_from_slice(tx_id);
+                for i in 0..16 {
+                    ip[i] ^= pad[i];
+                }
+            }
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(ip),
+                port,
+                0,
+                0,
+            )))
+        }
+        _ => None,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Pure-Rust HMAC-SHA1 (RFC 2104) for STUN MESSAGE-INTEGRITY (zero extra crates).
+fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 64 + 20];
+    for (i, &b) in key_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+/// Pure-Rust SHA-1 (FIPS 180-4) used exclusively for STUN MESSAGE-INTEGRITY HMAC.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, val) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&val.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_sha1_matches_rfc2202_vector() {
+        // RFC 2202 Test Case 1: key = 0x0b * 20, data = "Hi There"
+        let key = [0x0bu8; 20];
+        let mac = hmac_sha1(&key, b"Hi There");
+        assert_eq!(hex::encode(mac), "b617318655057264e28bc0b6fb378c8ef146be00");
+
+        // RFC 2202 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac2 = hmac_sha1(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(hex::encode(mac2), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+    }
+
+    #[test]
+    fn stun_roundtrip_v4_v6_with_integrity() {
+        let tx_id: [u8; 12] = *b"jmpr12345678";
+        let key = b"0011223344556677";
+
+        let addr4: SocketAddr = "203.0.113.5:54321".parse().unwrap();
+        let pkt4 = encode_stun_binding_response(tx_id, Some(addr4), Some(key));
+        let (mtype, rtid, mapped) = decode_stun_with_integrity(&pkt4, key).unwrap();
+        assert_eq!(mtype, STUN_BINDING_RESPONSE);
+        assert_eq!(rtid, tx_id);
+        assert_eq!(mapped, Some(addr4));
+        assert!(decode_stun_with_integrity(&pkt4, b"wrongkey00000000").is_none());
+
+        let addr6: SocketAddr = "[2001:db8::42]:12345".parse().unwrap();
+        let pkt6 = encode_stun_binding_response(tx_id, Some(addr6), Some(key));
+        let (_, _, mapped6) = decode_stun_with_integrity(&pkt6, key).unwrap();
+        assert_eq!(mapped6, Some(addr6));
+    }
+
+    #[test]
+    fn legacy_header_json_compat() {
+        let raw = r#"{
+            "version": 4,
+            "rand": 12345,
+            "secret_rand": 67890,
+            "supported_protocols": ["tcp", "quic"],
+            "server_available": [],
+            "candidates": ["198.51.100.1:40000"]
+        }"#;
+        let h: LegacyHeader = serde_json::from_str(raw).unwrap();
+        assert_eq!(h.version, 4);
+        assert!(h.supported_protocols.contains(&"quic".to_string()));
+        assert_eq!(h.candidates.len(), 1);
+    }
+
+    #[test]
+    fn whitelist_matches_exact_and_subnet() {
+        let wl = Whitelist::from_config(&[
+            "200:1111::1".to_string(),
+            "300:abcd::/64".to_string(),
+        ])
+        .unwrap();
+        assert!(wl.contains(&"200:1111::1".parse().unwrap()));
+        assert!(!wl.contains(&"200:1111::2".parse().unwrap()));
+        assert!(wl.contains(&"300:abcd::42".parse().unwrap()));
+        assert!(!wl.contains(&"300:abce::42".parse().unwrap()));
+    }
+}
+
+

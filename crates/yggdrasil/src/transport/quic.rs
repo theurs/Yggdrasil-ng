@@ -430,6 +430,142 @@ pub(crate) async fn quic_listen(
     })
 }
 
+/// Run a QUIC client handshake over an already-bound (and NAT-punched) UDP socket.
+pub(crate) async fn quic_connect_on_socket(
+    socket: std::net::UdpSocket,
+    remote_addr: SocketAddr,
+    server_name: &str,
+    client_config: Arc<rustls::ClientConfig>,
+) -> Result<QuicStream, String> {
+    let sock_ref = socket2::SockRef::from(&socket);
+    let _ = sock_ref.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
+    let _ = sock_ref.set_send_buffer_size(QUIC_SOCKET_BUFFER);
+
+    let quic_client_config = Arc::new(
+        QuicClientConfig::try_from(client_config)
+            .map_err(|e| format!("QUIC client config: {}", e))?,
+    );
+    let mut cfg = quinn::ClientConfig::new(quic_client_config);
+    cfg.transport_config(Arc::new(quic_transport_config()));
+
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| format!("QUIC socket nonblocking: {}", e))?;
+    let runtime = quinn::default_runtime().ok_or("no async runtime for QUIC")?;
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )
+    .map_err(|e| format!("QUIC endpoint: {}", e))?;
+    endpoint.set_default_client_config(cfg);
+
+    let connecting = endpoint
+        .connect(remote_addr, server_name)
+        .map_err(|e| format!("QUIC connect: {}", e))?;
+
+    let connection = tokio::time::timeout(Duration::from_secs(10), connecting)
+        .await
+        .map_err(|_| "QUIC connection timed out".to_string())?
+        .map_err(|e| format!("QUIC connection failed: {}", e))?;
+
+    let (send, recv) = connection
+        .open_bi()
+        .await
+        .map_err(|e| format!("QUIC open stream: {}", e))?;
+
+    let peer_cert = peer_cert_of(&connection);
+    Ok(QuicStream {
+        send,
+        recv,
+        remote_addr,
+        peer_cert,
+        _connection: connection,
+        _endpoint: Some(endpoint),
+        _permit: None,
+    })
+}
+
+/// Run a QUIC server handshake over an already-bound (and NAT-punched) UDP socket,
+/// accepting a single bidirectional stream from `expected_remote_ip`.
+pub(crate) async fn quic_accept_on_socket(
+    socket: std::net::UdpSocket,
+    expected_remote_ip: std::net::IpAddr,
+    server_config: Arc<rustls::ServerConfig>,
+) -> Result<QuicStream, String> {
+    let sock_ref = socket2::SockRef::from(&socket);
+    let _ = sock_ref.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
+    let _ = sock_ref.set_send_buffer_size(QUIC_SOCKET_BUFFER);
+
+    let quic_server_config = QuicServerConfig::try_from(server_config)
+        .map_err(|e| format!("QUIC server config: {}", e))?;
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server_config));
+    cfg.transport_config(Arc::new(quic_transport_config()));
+
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| format!("QUIC socket nonblocking: {}", e))?;
+    let runtime = quinn::default_runtime().ok_or("no async runtime for QUIC")?;
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(cfg),
+        socket,
+        runtime,
+    )
+    .map_err(|e| format!("QUIC endpoint: {}", e))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let connection = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            endpoint.close(0u32.into(), b"timeout");
+            return Err("QUIC accept timed out".to_string());
+        }
+        let incoming = match tokio::time::timeout(remaining, endpoint.accept()).await {
+            Ok(Some(inc)) => inc,
+            Ok(None) => return Err("QUIC endpoint closed".to_string()),
+            Err(_) => {
+                endpoint.close(0u32.into(), b"timeout");
+                return Err("QUIC accept timed out".to_string());
+            }
+        };
+        if incoming.remote_address().ip() != expected_remote_ip {
+            incoming.refuse();
+            continue;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, incoming).await {
+            Ok(Ok(conn)) => break conn,
+            Ok(Err(e)) => {
+                endpoint.close(0u32.into(), b"handshake failed");
+                return Err(format!("QUIC handshake failed: {}", e));
+            }
+            Err(_) => {
+                endpoint.close(0u32.into(), b"timeout");
+                return Err("QUIC handshake timed out".to_string());
+            }
+        }
+    };
+
+    let (send, recv) = tokio::time::timeout(QUIC_STREAM_ACCEPT_TIMEOUT, connection.accept_bi())
+        .await
+        .map_err(|_| "QUIC accept stream timed out".to_string())?
+        .map_err(|e| format!("QUIC accept stream: {}", e))?;
+
+    let remote_addr = connection.remote_address();
+    let peer_cert = peer_cert_of(&connection);
+    Ok(QuicStream {
+        send,
+        recv,
+        remote_addr,
+        peer_cert,
+        _connection: connection,
+        _endpoint: Some(endpoint),
+        _permit: None,
+    })
+}
+
 /// A QUIC listener. Dropping it (or calling `close`) shuts down the endpoint
 /// and all of its connections.
 pub(crate) struct QuicListener {
@@ -621,5 +757,35 @@ mod tests {
         assert_eq!(limiter.available_permits(), 4, "permit released");
 
         listener.close();
+    }
+
+    #[tokio::test]
+    async fn test_quic_direct_on_unconnected_sockets() {
+        let (server_config, client_config) = test_configs();
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let client_ip = client_sock.local_addr().unwrap().ip();
+
+        let (srv_res, cli_res) = tokio::join!(
+            quic_accept_on_socket(server_sock, client_ip, server_config),
+            async {
+                let mut c = quic_connect_on_socket(client_sock, server_addr, "localhost", client_config).await?;
+                c.write_all(b"ping").await.map_err(|e| e.to_string())?;
+                c.flush().await.map_err(|e| e.to_string())?;
+                Ok::<_, String>(c)
+            }
+        );
+        let mut srv = srv_res.expect("accept");
+        let mut cli = cli_res.expect("connect");
+
+        let mut buf = [0u8; 4];
+        srv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        srv.write_all(b"pong").await.unwrap();
+        srv.flush().await.unwrap();
+        cli.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
     }
 }

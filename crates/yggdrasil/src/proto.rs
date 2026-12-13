@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 const TYPE_PROTO_DUMMY: u8 = 0;
 const TYPE_PROTO_NODEINFO_REQUEST: u8 = 1;
 const TYPE_PROTO_NODEINFO_RESPONSE: u8 = 2;
+pub(crate) const TYPE_PROTO_JUMPER: u8 = 3;
 const TYPE_PROTO_DEBUG: u8 = 255;
 
 /// Debug message subtypes (third byte after TYPE_PROTO_DEBUG).
@@ -76,6 +77,8 @@ pub struct ProtoHandler {
     tree_callbacks: Arc<Mutex<HashMap<[u8; 32], (Callback, Instant)>>>,
     /// Callbacks for NodeInfo requests.
     nodeinfo_callbacks: Arc<Mutex<HashMap<[u8; 32], (Callback, Instant)>>>,
+    /// Optional listener for built-in jumper signaling (`TYPE_PROTO_JUMPER`).
+    jumper_tx: std::sync::Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
     /// Channel to send outgoing protocol messages.
     proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
 }
@@ -88,6 +91,7 @@ impl ProtoHandler {
             peers_callbacks: Arc::new(Mutex::new(HashMap::new())),
             tree_callbacks: Arc::new(Mutex::new(HashMap::new())),
             nodeinfo_callbacks: Arc::new(Mutex::new(HashMap::new())),
+            jumper_tx: std::sync::Mutex::new(None),
             proto_tx,
         });
 
@@ -137,8 +141,31 @@ impl ProtoHandler {
                 self.handle_nodeinfo_response(from_key, rest).await;
                 None
             }
+            TYPE_PROTO_JUMPER => {
+                let tx = self.jumper_tx.lock().unwrap().clone();
+                if let Some(tx) = tx {
+                    let _ = tx.try_send((from_key, rest.to_vec()));
+                }
+                None
+            }
             _ => None,
         }
+    }
+
+    /// Register or clear the receiver for inbound `TYPE_PROTO_JUMPER` messages.
+    pub fn set_jumper_tx(&self, tx: Option<mpsc::Sender<([u8; 32], Vec<u8>)>>) {
+        *self.jumper_tx.lock().unwrap() = tx;
+    }
+
+    /// Send an application-level `TYPE_PROTO_JUMPER` message to `target_key`.
+    pub async fn send_jumper_message(&self, target_key: [u8; 32], payload: &[u8]) -> Result<(), String> {
+        let mut msg = Vec::with_capacity(1 + payload.len());
+        msg.push(TYPE_PROTO_JUMPER);
+        msg.extend_from_slice(payload);
+        self.proto_tx
+            .send((Addr(target_key), msg))
+            .await
+            .map_err(|_| "Failed to send jumper proto message".to_string())
     }
 
     /// Handle debug protocol message.

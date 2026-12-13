@@ -55,6 +55,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     opts.optopt("l", "loglevel", "Log level: error, warn, info, debug, trace (default: info)", "LEVEL");
     opts.optflag("n", "no-replace", "With --genconf FILE, skip if the file already exists");
     opts.optopt("", "logto", "Log to a file instead of stderr", "FILE");
+    opts.optopt("", "peers-cache", "Path to auto-peers cache file (overrides config/default)", "FILE");
     opts.optmulti("p", "peer", "Peer URI to connect to on startup (repeatable)", "URI");
     #[cfg(feature = "ctl")]
     opts.optopt("e", "endpoint", "Admin socket address (default: tcp://localhost:9001)", "URI");
@@ -165,13 +166,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
     init_logging(&loglevel, logto.as_deref());
 
-    // Load config
+    // Load config (auto-generate default yggdrasil.toml when -c was not passed,
+    // except for read-only inspection flags like --address / --subnet).
+    let explicit_config = matches.opt_present("config");
+    let create_if_missing = !explicit_config && !address && !subnet;
     let config = if autoconf {
         Config::default()
     } else if !config_path.is_empty() {
-        let file = File::open(&config_path)?;
-        let config = std::io::read_to_string(file)?;
-        toml::from_str::<Config>(&config)?
+        load_config(&config_path, create_if_missing)?
     } else {
         tracing::error!("Please specify --genconf, --config, or --autoconf");
         std::process::exit(1);
@@ -226,6 +228,166 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     run_node(watch_rx).await
 }
 
+const CONFIG_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const CONFIG_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn resolve_signing_key(
+    config: &Config,
+    ephemeral_key: &mut Option<SigningKey>,
+) -> Result<SigningKey, Box<dyn std::error::Error>> {
+    if !config.private_key.is_empty() {
+        Ok(config
+            .signing_key()
+            .map_err(|e| format!("invalid private key: {}", e))?)
+    } else if let Ok(env_key) = std::env::var("YGGDRASIL_PRIVATE_KEY") {
+        tracing::info!("Using private key from YGGDRASIL_PRIVATE_KEY environment variable");
+        let bytes = hex::decode(&env_key)
+            .map_err(|e| format!("invalid YGGDRASIL_PRIVATE_KEY hex: {}", e))?;
+        let key_bytes: [u8; 64] = bytes.try_into()
+            .map_err(|v: Vec<u8>| format!("YGGDRASIL_PRIVATE_KEY should be 64 bytes, got {}", v.len()))?;
+        let key = SigningKey::from_keypair_bytes(&key_bytes)
+            .map_err(|e| format!("invalid YGGDRASIL_PRIVATE_KEY: {}", e))?;
+        if !ironwood::is_public_key_valid(&key.verifying_key().to_bytes()) {
+            return Err("invalid YGGDRASIL_PRIVATE_KEY: public key is a low-order point".into());
+        }
+        Ok(key)
+    } else {
+        if let Some(k) = ephemeral_key {
+            return Ok(k.clone());
+        }
+        tracing::warn!("No private key configured, generating ephemeral key");
+        let k = SigningKey::generate(&mut rand::rngs::OsRng);
+        *ephemeral_key = Some(k.clone());
+        Ok(k)
+    }
+}
+
+fn effective_config(file_cfg: &Config, cli_peers: &[String]) -> Config {
+    let mut cfg = file_cfg.clone();
+    for uri in cli_peers {
+        if !cfg.peers.contains(uri) {
+            cfg.peers.push(uri.clone());
+        }
+    }
+    cfg
+}
+
+fn build_firewall(
+    cfg: &yggdrasil::config::FirewallConfig,
+) -> Result<Option<std::sync::Arc<yggdrasil::firewall::Firewall>>, String> {
+    if !cfg.enable {
+        return Ok(None);
+    }
+    let fw = std::sync::Arc::new(yggdrasil::firewall::Firewall::new(cfg)?);
+    fw.spawn_gc();
+    tracing::info!(
+        "Firewall enabled: {} TCP open, {} UDP open, {} bypass subnets, icmp_echo={}",
+        cfg.open_tcp.len(),
+        cfg.open_udp.len(),
+        cfg.open_all_for.len(),
+        cfg.allow_icmp_echo
+    );
+    Ok(Some(fw))
+}
+
+fn requires_restart(old: &Config, new: &Config) -> Option<&'static str> {
+    if old.private_key != new.private_key {
+        return Some("private_key changed");
+    }
+    if old.if_name != new.if_name {
+        return Some("if_name changed");
+    }
+    if old.if_mtu != new.if_mtu {
+        return Some("if_mtu changed");
+    }
+    if old.if_dns_servers != new.if_dns_servers {
+        return Some("if_dns_servers changed");
+    }
+    if old.group_password != new.group_password {
+        return Some("group_password changed");
+    }
+    #[cfg(feature = "ckr")]
+    {
+        if old.tunnel_routing.enable != new.tunnel_routing.enable {
+            return Some("tunnel_routing.enable changed");
+        }
+        if old.tunnel_routing.install_system_routes != new.tunnel_routing.install_system_routes {
+            return Some("tunnel_routing.install_system_routes changed");
+        }
+        if old.tunnel_routing.ipv4_address != new.tunnel_routing.ipv4_address
+            || old.tunnel_routing.ip_addresses != new.tunnel_routing.ip_addresses
+        {
+            return Some("tunnel_routing IP addresses changed");
+        }
+    }
+    None
+}
+
+async fn apply_hot_reload(
+    core: &std::sync::Arc<Core>,
+    rwc: &std::sync::Arc<ReadWriteCloser>,
+    admin: &mut Option<AdminSocket>,
+    #[cfg(all(feature = "ckr", feature = "tun"))] tun_name: Option<&str>,
+    old_file_cfg: &Config,
+    new_file_cfg: &Config,
+    cli_peers: &[String],
+) {
+    if old_file_cfg.firewall != new_file_cfg.firewall {
+        match build_firewall(&new_file_cfg.firewall) {
+            Ok(fw) => {
+                if fw.is_none() {
+                    tracing::info!("Firewall disabled by config reload");
+                }
+                rwc.set_firewall(fw);
+            }
+            Err(e) => {
+                tracing::error!("Failed to reload firewall: {}", e);
+            }
+        }
+    }
+
+    #[cfg(feature = "ckr")]
+    if old_file_cfg.tunnel_routing != new_file_cfg.tunnel_routing {
+        #[cfg(feature = "tun")]
+        if let Some(name) = tun_name {
+            if old_file_cfg.tunnel_routing.enable && old_file_cfg.tunnel_routing.install_system_routes {
+                yggdrasil::ckr::remove_routes(&old_file_cfg.tunnel_routing, name, core.public_key());
+            }
+        }
+        if let Err(e) = rwc.update_ckr(&new_file_cfg.tunnel_routing) {
+            tracing::error!("Failed to reload CKR table: {}", e);
+        } else {
+            tracing::info!("Reloaded CKR tunnel_routing config");
+        }
+        #[cfg(feature = "tun")]
+        if let Some(name) = tun_name {
+            if new_file_cfg.tunnel_routing.enable && new_file_cfg.tunnel_routing.install_system_routes {
+                if let Err(e) = yggdrasil::ckr::install_routes(
+                    &new_file_cfg.tunnel_routing,
+                    name,
+                    core.public_key(),
+                ) {
+                    tracing::error!("Failed to install CKR routes on reload: {}", e);
+                }
+            }
+        }
+    }
+
+    if old_file_cfg.admin_listen != new_file_cfg.admin_listen {
+        if let Some(mut old_admin) = admin.take() {
+            old_admin.close_wait().await;
+        }
+        match AdminSocket::new(&new_file_cfg.admin_listen, core.clone()).await {
+            Ok(new_admin) => *admin = Some(new_admin),
+            Err(e) => tracing::warn!("Failed to reload admin socket: {}", e),
+        }
+    }
+
+    let old_eff = effective_config(old_file_cfg, cli_peers);
+    let new_eff = effective_config(new_file_cfg, cli_peers);
+    core.apply_config(&old_eff, new_eff).await;
+}
+
 /// Run the Yggdrasil node, blocking until the shutdown signal fires.
 /// Called from both console mode (Ctrl+C) and Windows service mode (SCM stop).
 async fn run_node(
@@ -239,10 +401,12 @@ async fn run_node(
     opts.optflag("", "autoconf", "");
     opts.optopt("l", "loglevel", "", "LEVEL");
     opts.optopt("", "logto", "", "FILE");
+    opts.optopt("", "peers-cache", "", "FILE");
     // Accept (and collect) -p/--peer so startup peers can be merged into config.peers.
     opts.optmulti("p", "peer", "", "URI");
     // Accept (and ignore) the rest so parsing doesn't fail
     opts.optflagopt("g", "genconf", "", "FILE");
+    opts.optflagopt("", "normalize", "", "FILE");
     opts.optflag("a", "address", "");
     opts.optflag("s", "subnet", "");
     opts.optflag("n", "no-replace", "");
@@ -261,101 +425,73 @@ async fn run_node(
     });
 
     let config_path = matches.opt_str("config").unwrap_or_else(|| "yggdrasil.toml".to_string());
+    let explicit_config = matches.opt_present("config");
+    #[cfg(windows)]
+    let is_service = matches.opt_present("service");
+    #[cfg(not(windows))]
+    let is_service = false;
     let autoconf = matches.opt_present("autoconf");
     let loglevel = matches.opt_str("loglevel").unwrap_or_else(|| "info".to_string());
     let logto = matches.opt_str("logto");
+    let peers_cache_cli = matches.opt_str("peers-cache");
+    let cli_peers = matches.opt_strs("p");
 
     // Initialize logging (idempotent — if already initialized in console mode, this is a no-op)
     init_logging(&loglevel, logto.as_deref());
 
-    // Load config
-    let config = if autoconf {
+    // Load config (auto-generate when running as a Windows service or using default path)
+    let mut current_config = if autoconf {
         Config::default()
     } else if !config_path.is_empty() {
-        let file = File::open(&config_path)?;
-        let text = std::io::read_to_string(file)?;
-        toml::from_str::<Config>(&text)?
+        load_config(&config_path, is_service || !explicit_config)?
     } else {
         return Err("No configuration: specify --config or --autoconf".into());
     };
 
-    // Parse or generate signing key
-    let signing_key = if !config.private_key.is_empty() {
-        config
-            .signing_key()
-            .map_err(|e| format!("invalid private key: {}", e))?
-    } else if let Ok(env_key) = std::env::var("YGGDRASIL_PRIVATE_KEY") {
-        tracing::info!("Using private key from YGGDRASIL_PRIVATE_KEY environment variable");
-        let bytes = hex::decode(&env_key)
-            .map_err(|e| format!("invalid YGGDRASIL_PRIVATE_KEY hex: {}", e))?;
-        let key_bytes: [u8; 64] = bytes.try_into()
-            .map_err(|v: Vec<u8>| format!("YGGDRASIL_PRIVATE_KEY should be 64 bytes, got {}", v.len()))?;
-        let key = SigningKey::from_keypair_bytes(&key_bytes)
-            .map_err(|e| format!("invalid YGGDRASIL_PRIVATE_KEY: {}", e))?;
-        if !ironwood::is_public_key_valid(&key.verifying_key().to_bytes()) {
-            return Err("invalid YGGDRASIL_PRIVATE_KEY: public key is a low-order point".into());
-        }
-        key
-    } else {
-        tracing::warn!("No private key configured, generating ephemeral key");
-        SigningKey::generate(&mut rand::rngs::OsRng)
-    };
-
-
-    // Merge CLI-provided peers (-p/--peer) into a clone of config so the node connects
-    // to them on startup (deduped against configured entries).
-    let mut cfg = config.clone();
-    for uri in matches.opt_strs("p") {
-        if !cfg.peers.contains(&uri) {
-            cfg.peers.push(uri);
-        }
-    }
-
-    let core = Core::new(signing_key, cfg);
-    tracing::info!("Your IPv6 address is {}", core.address());
-    tracing::info!("Your IPv6 subnet is {}", core.subnet());
-    tracing::info!("Your public key is {}", hex::encode(core.public_key()));
-    tracing::info!("Salsa20 backend: {}", salsa20::active_backend());
-
-    // Initialize links with core reference
-    core.init_links().await;
-
-    // Start listeners and connect to peers
-    core.start().await;
-
-    // Construct firewall (if enabled). Default-off; existing setups are untouched.
-    let firewall = if config.firewall.enable {
-        match yggdrasil::firewall::Firewall::new(&config.firewall) {
-            Ok(fw) => {
-                let fw = std::sync::Arc::new(fw);
-                fw.spawn_gc();
-                tracing::info!(
-                    "Firewall enabled: {} TCP open, {} UDP open, {} bypass subnets, icmp_echo={}",
-                    config.firewall.open_tcp.len(),
-                    config.firewall.open_udp.len(),
-                    config.firewall.open_all_for.len(),
-                    config.firewall.allow_icmp_echo
-                );
-                Some(fw)
-            }
-            Err(e) => {
-                tracing::error!("Firewall configuration error: {}", e);
-                return Err(e.into());
-            }
-        }
+    let mut last_raw_bytes: Option<Vec<u8>> = if !autoconf {
+        std::fs::read(&config_path).ok()
     } else {
         None
     };
+    let mut last_failed_bytes: Option<Vec<u8>> = None;
+    let mut ephemeral_key: Option<SigningKey> = None;
+    let mut notified_systemd = false;
 
-    // Create IPv6 RWC bridge
-    let mtu = core.mtu();
-    let rwc = ReadWriteCloser::new(
-        core.clone(),
-        mtu,
-        #[cfg(feature = "ckr")]
-        Some(&config.tunnel_routing),
-        firewall,
-    );
+    loop {
+        let signing_key = resolve_signing_key(&current_config, &mut ephemeral_key)?;
+        let cfg = effective_config(&current_config, &cli_peers);
+
+        let core = Core::new(signing_key, cfg);
+        tracing::info!("Your IPv6 address is {}", core.address());
+        tracing::info!("Your IPv6 subnet is {}", core.subnet());
+        tracing::info!("Your public key is {}", hex::encode(core.public_key()));
+        tracing::info!("Salsa20 backend: {}", salsa20::active_backend());
+
+        // Initialize links with core reference
+        core.init_links().await;
+
+        // Start listeners and connect to peers
+        core.start().await;
+
+        // Construct firewall (if enabled). Default-on with all ports closed.
+        let firewall = match build_firewall(&current_config.firewall) {
+            Ok(fw) => fw,
+            Err(e) => {
+                tracing::error!("Firewall configuration error: {}", e);
+                core.close().await.ok();
+                return Err(e.into());
+            }
+        };
+
+        // Create IPv6 RWC bridge
+        let mtu = core.mtu();
+        let rwc = ReadWriteCloser::new(
+            core.clone(),
+            mtu,
+            #[cfg(feature = "ckr")]
+            Some(&current_config.tunnel_routing),
+            firewall,
+        );
 
     // Wire up path_notify: when ironwood discovers a new path, update the key store
     core.set_path_notify(rwc.clone());
@@ -373,7 +509,7 @@ async fn run_node(
     // fresh, so a tick over an unchanged peer set is a couple of hashmap lookups.
     let seed_core = core.clone();
     let seed_rwc = rwc.clone();
-    tokio::spawn(async move {
+    let seed_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             ticker.tick().await;
@@ -385,21 +521,21 @@ async fn run_node(
 
     // Create TUN adapter
     #[cfg(feature = "tun")]
-    let mut tun = if config.if_name != "none" {
+    let mut tun = if current_config.if_name != "none" {
         let addr_str = core.address().to_string();
         let subnet_str = core.subnet().to_string();
-        let tun_mtu = config.if_mtu.min(mtu).min(65535) as u16;
+        let tun_mtu = current_config.if_mtu.min(mtu).min(65535) as u16;
 
         match TunAdapter::new(
-            &config.if_name,
+            &current_config.if_name,
             rwc.clone(),
             &addr_str,
             &subnet_str,
             tun_mtu,
             #[cfg(windows)]
-            &config.if_dns_servers,
+            &current_config.if_dns_servers,
             #[cfg(feature = "ckr")]
-            Some(&config.tunnel_routing),
+            Some(&current_config.tunnel_routing),
             #[cfg(feature = "ckr")]
             core.public_key(),
         ).await {
@@ -415,6 +551,8 @@ async fn run_node(
                 // failed start (then Restart=always retries) instead of a
                 // silently broken node that still reports "ready".
                 tracing::error!("Failed to create TUN adapter: {}", e);
+                seed_handle.abort();
+                core.close().await.ok();
                 return Err(e.into());
             }
         }
@@ -424,7 +562,7 @@ async fn run_node(
     };
 
     // Start admin socket
-    let admin = match AdminSocket::new(&config.admin_listen, core.clone()).await {
+    let mut admin = match AdminSocket::new(&current_config.admin_listen, core.clone()).await {
         Ok(admin) => Some(admin),
         Err(e) => {
             tracing::warn!("Failed to start admin socket: {}", e);
@@ -437,61 +575,387 @@ async fn run_node(
         tracing::warn!("Multicast peer discovery disabled: {}", e);
     }
 
-    // Wait for shutdown signal
+        // Start automatic public peer manager (if enabled)
+        let mut auto_peers_mgr = if current_config.auto_peers.enable {
+            let cache_path = yggdrasil::auto_peers::resolve_cache_path(
+                peers_cache_cli.as_deref(),
+                &current_config.auto_peers.cache_file,
+                logto.as_deref(),
+                if autoconf { None } else { Some(config_path.as_str()) },
+            );
+            Some(yggdrasil::auto_peers::AutoPeersManager::spawn(
+                core.clone(),
+                current_config.auto_peers.clone(),
+                cache_path,
+            ))
+        } else {
+            None
+        };
+
+        // Start built-in NAT traversal (yggdrasil-jumper)
+        #[cfg(feature = "jumper")]
+        let mut jumper_mgr = if current_config.jumper.enable {
+            #[cfg(feature = "tun")]
+            let tun_enabled = tun.is_some();
+            #[cfg(not(feature = "tun"))]
+            let tun_enabled = false;
+            Some(yggdrasil::jumper::JumperManager::spawn(
+                core.clone(),
+                current_config.jumper.clone(),
+                tun_enabled,
+            ))
+        } else {
+            None
+        };
+
     tracing::info!("Yggdrasil NG started");
 
-    // Tell systemd we're ready (Type=notify). By this point the TUN interface
-    // (if any) has been created and the admin socket/multicast started, so
-    // ExecStartPost hooks that touch the interface can rely on it existing.
-    // This is a no-op when not running under systemd (NOTIFY_SOCKET unset).
-    #[cfg(all(feature = "systemd", target_os = "linux"))]
-    {
-        if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
-            tracing::warn!("Failed to notify systemd of readiness: {}", e);
+    // Tell systemd we're ready (Type=notify) once on initial startup.
+    if !notified_systemd {
+        notified_systemd = true;
+        #[cfg(all(feature = "systemd", target_os = "linux"))]
+        {
+            if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+                tracing::warn!("Failed to notify systemd of readiness: {}", e);
+            }
         }
     }
 
-    shutdown_rx.changed().await.ok();
-    tracing::info!("Shutting down...");
+        let mut poll_interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
+        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        poll_interval.tick().await; // skip immediate first tick
 
-    // Cleanup
-    // Remove CKR routes before TUN is destroyed (critical on Windows where
-    // routes don't auto-dissolve when the interface goes away).
-    // Use the name the adapter got, not a second derivation of if_name.
-    #[cfg(all(feature = "ckr", feature = "tun"))]
-    if config.tunnel_routing.enable {
-        if let Some(adapter) = tun.as_ref() {
-            yggdrasil::ckr::remove_routes(
-                &config.tunnel_routing,
-                adapter.name(),
-                core.public_key(),
-            );
+        let mut next_config_on_restart: Option<Config> = None;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+                _ = poll_interval.tick(), if !autoconf => {
+                    let bytes = match tokio::fs::read(&config_path).await {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+
+                    if last_raw_bytes.as_ref() == Some(&bytes) {
+                        continue;
+                    }
+                    if last_failed_bytes.as_ref() == Some(&bytes) {
+                        continue;
+                    }
+
+                    // Debounce briefly in case an editor writes the file in multiple steps.
+                    tokio::time::sleep(CONFIG_DEBOUNCE).await;
+                    let bytes = match tokio::fs::read(&config_path).await {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    };
+
+                    let text = match std::str::from_utf8(&bytes) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::error!("Config reload ignored (invalid UTF-8): {}", e);
+                            last_failed_bytes = Some(bytes);
+                            continue;
+                        }
+                    };
+
+                    let new_cfg = match toml::from_str::<Config>(text) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::error!("Config reload ignored (TOML parse error): {}", e);
+                            last_failed_bytes = Some(bytes);
+                            continue;
+                        }
+                    };
+
+                    if let Err(e) = new_cfg.validate(core.public_key()) {
+                        tracing::error!("Config reload ignored (validation failed): {}", e);
+                        last_failed_bytes = Some(bytes);
+                        continue;
+                    }
+
+                    last_failed_bytes = None;
+                    last_raw_bytes = Some(bytes);
+
+                    if new_cfg == current_config {
+                        tracing::debug!("Config file updated (formatting/comments only), nothing to apply");
+                        continue;
+                    }
+
+                    if let Some(reason) = requires_restart(&current_config, &new_cfg) {
+                        tracing::warn!(
+                            "Configuration changed ({}), performing internal node restart...",
+                            reason
+                        );
+                        next_config_on_restart = Some(new_cfg);
+                        break;
+                    }
+
+                    tracing::info!("Applying configuration changes...");
+                    #[cfg(all(feature = "ckr", feature = "tun"))]
+                    let tun_name = tun.as_ref().map(|t| t.name());
+                    apply_hot_reload(
+                        &core,
+                        &rwc,
+                        &mut admin,
+                        #[cfg(all(feature = "ckr", feature = "tun"))]
+                        tun_name,
+                        &current_config,
+                        &new_cfg,
+                        &cli_peers,
+                    )
+                    .await;
+
+                    if current_config.auto_peers != new_cfg.auto_peers {
+                        if let Some(mgr) = auto_peers_mgr.take() {
+                            mgr.stop().await;
+                        }
+                        if new_cfg.auto_peers.enable {
+                            let cache_path = yggdrasil::auto_peers::resolve_cache_path(
+                                peers_cache_cli.as_deref(),
+                                &new_cfg.auto_peers.cache_file,
+                                logto.as_deref(),
+                                if autoconf { None } else { Some(config_path.as_str()) },
+                            );
+                            auto_peers_mgr = Some(yggdrasil::auto_peers::AutoPeersManager::spawn(
+                                core.clone(),
+                                new_cfg.auto_peers.clone(),
+                                cache_path,
+                            ));
+                        } else {
+                            core.remove_auto_peers().await;
+                            tracing::info!("AutoPeers disabled by config reload");
+                        }
+                    }
+
+                    #[cfg(feature = "jumper")]
+                    if current_config.jumper != new_cfg.jumper {
+                        if let Some(mgr) = jumper_mgr.take() {
+                            mgr.stop().await;
+                        }
+                        if new_cfg.jumper.enable {
+                            #[cfg(feature = "tun")]
+                            let tun_enabled = tun.is_some();
+                            #[cfg(not(feature = "tun"))]
+                            let tun_enabled = false;
+                            jumper_mgr = Some(yggdrasil::jumper::JumperManager::spawn(
+                                core.clone(),
+                                new_cfg.jumper.clone(),
+                                tun_enabled,
+                            ));
+                        } else {
+                            tracing::info!("Jumper disabled by config reload");
+                        }
+                    }
+
+                    current_config = new_cfg;
+                    tracing::info!("Configuration reloaded");
+                }
+            }
+        }
+
+        if next_config_on_restart.is_some() {
+            tracing::info!("Restarting node with updated configuration...");
+        } else {
+            tracing::info!("Shutting down...");
+        }
+
+        #[cfg(feature = "jumper")]
+        if let Some(mgr) = jumper_mgr.take() {
+            mgr.stop().await;
+        }
+
+        if let Some(mgr) = auto_peers_mgr.take() {
+            mgr.stop().await;
+        }
+
+        seed_handle.abort();
+        let _ = seed_handle.await;
+
+        // NOTE: current_config still holds the *old* config here when a restart
+        // was requested — the next config is applied only after cleanup below,
+        // so remove_routes() tears down routes of the old config, not the new one.
+        #[cfg(all(feature = "ckr", feature = "tun"))]
+        if current_config.tunnel_routing.enable {
+            if let Some(adapter) = tun.as_ref() {
+                yggdrasil::ckr::remove_routes(
+                    &current_config.tunnel_routing,
+                    adapter.name(),
+                    core.public_key(),
+                );
+            }
+        }
+
+        #[cfg(feature = "tun")]
+        if let Some(t) = tun.take() {
+            t.close().await;
+        }
+
+        core.close_multicast().await;
+        if let Some(mut a) = admin.take() {
+            a.close_wait().await;
+        }
+        core.close().await.ok();
+
+        if let Some(next) = next_config_on_restart {
+            current_config = next;
+        } else {
+            break;
         }
     }
-
-    // Tear down TUN explicitly so the OS interface is removed before this
-    // function returns. Dropping TunAdapter alone is not enough: its tokio
-    // tasks each hold an Arc<AsyncDevice>, and dropping a JoinHandle does
-    // not abort the task — it only detaches it. Without an explicit close
-    // we'd rely on the runtime drop to abort the tasks, which is too late
-    // in Windows service mode (the SCM may kill the process after we report
-    // Stopped, leaving an orphaned Wintun adapter).
-    //
-    // This happens before core.close() on purpose: the TUN write loop parks
-    // in rwc.read(), so closing the core first pulls the RWC out from under
-    // it and every clean shutdown logs a spurious "RWC read error".
-    #[cfg(feature = "tun")]
-    if let Some(t) = tun.take() {
-        t.close().await;
-    }
-
-    core.close_multicast().await;
-    if let Some(admin) = &admin {
-        admin.close();
-    }
-    core.close().await.ok();
 
     tracing::info!("Goodbye!");
+    Ok(())
+}
+
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
+const LOG_KEEP_BYTES: usize = 512 * 1024;
+
+#[derive(Clone)]
+struct RollingLogWriter {
+    state: std::sync::Arc<RollingLogState>,
+}
+
+struct RollingLogState {
+    path: std::path::PathBuf,
+    max_bytes: u64,
+    keep_bytes: usize,
+    lock: std::sync::Mutex<()>,
+}
+
+struct RollingLogGuard {
+    state: std::sync::Arc<RollingLogState>,
+    buf: Vec<u8>,
+}
+
+impl RollingLogWriter {
+    fn new(
+        path: std::path::PathBuf,
+        max_bytes: u64,
+        keep_bytes: usize,
+    ) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Verify writability at startup and close the handle immediately.
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
+        drop(file);
+        if len > max_bytes {
+            let _ = trim_log_file(&path, keep_bytes);
+        }
+        Ok(Self {
+            state: std::sync::Arc::new(RollingLogState {
+                path,
+                max_bytes,
+                keep_bytes,
+                lock: std::sync::Mutex::new(()),
+            }),
+        })
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RollingLogWriter {
+    type Writer = RollingLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RollingLogGuard {
+            state: self.state.clone(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl RollingLogGuard {
+    fn flush_to_file(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+
+        let _guard = self.state.lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut file = match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.state.path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = self
+                    .state
+                    .path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.state.path)?
+            }
+            Err(e) => return Err(e),
+        };
+
+        file.write_all(&self.buf)?;
+        self.buf.clear();
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        drop(file);
+
+        if len > self.state.max_bytes {
+            let _ = trim_log_file(&self.state.path, self.state.keep_bytes);
+        }
+
+        Ok(())
+    }
+}
+
+impl std::io::Write for RollingLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_to_file()
+    }
+}
+
+impl Drop for RollingLogGuard {
+    fn drop(&mut self) {
+        let _ = self.flush_to_file();
+    }
+}
+
+fn trim_log_file(path: &std::path::Path, keep_bytes: usize) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len <= keep_bytes as u64 {
+        return Ok(());
+    }
+
+    let start_offset = len - keep_bytes as u64;
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut tail = Vec::with_capacity(keep_bytes);
+    file.read_to_end(&mut tail)?;
+
+    // Align to the next full line so we don't leave a half-truncated entry at the top.
+    let slice = if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+        &tail[pos + 1..]
+    } else {
+        &tail[..]
+    };
+
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(slice)?;
+    file.set_len(slice.len() as u64)?;
+    file.flush()?;
     Ok(())
 }
 
@@ -509,21 +973,22 @@ fn init_logging(loglevel: &str, logto: Option<&str>) {
 
         if let Some(path) = logto {
             // Log files always get timestamps
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .unwrap_or_else(|e| {
-                    eprintln!("Failed to open log file {}: {}", path, e);
-                    std::process::exit(1);
-                });
+            let writer = RollingLogWriter::new(
+                std::path::PathBuf::from(path),
+                LOG_MAX_BYTES,
+                LOG_KEEP_BYTES,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to open log file {}: {}", path, e);
+                std::process::exit(1);
+            });
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
                 .with_ansi(false)
                 .with_target(true)
                 .with_level(true)
                 .with_timer(timer)
-                .with_writer(file)
+                .with_writer(writer)
                 .init();
         } else if under_systemd {
             // Under systemd: skip timestamps, journal adds them
@@ -553,6 +1018,40 @@ fn usage_string() -> String {
     return "Usage: yggdrasil [options]".to_string();
 }
 
+fn load_config(path: &str, create_if_missing: bool) -> Result<Config, Box<dyn std::error::Error>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(toml::from_str::<Config>(&text)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
+            let p = std::path::Path::new(path);
+            if let Some(parent) = p.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let text = Config::generate_config_text();
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            use std::io::Write;
+            match opts.open(p) {
+                Ok(mut file) => {
+                    file.write_all(text.as_bytes())?;
+                    tracing::info!("Configuration file {} not found, generated default config", path);
+                    Ok(toml::from_str::<Config>(&text)?)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let text = std::fs::read_to_string(path)?;
+                    Ok(toml::from_str::<Config>(&text)?)
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(feature = "ctl")]
 fn print_ctl_commands() {
     println!("Commands (control mode):");
@@ -567,4 +1066,110 @@ fn print_ctl_commands() {
     println!("    debug_remoteGetPeers key=<hex>, debug_remoteGetTree key=<hex>");
     println!("  Path diagnostics:");
     println!("    getLookup key=<hex>, forceLookup key=<hex>");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_config, requires_restart, RollingLogWriter};
+    use yggdrasil::config::Config;
+
+    #[test]
+    fn load_config_missing_errors_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("ygg_test_{}", rand::random::<u64>()));
+        let path = dir.join("missing.toml");
+        let err = load_config(path.to_str().unwrap(), false).unwrap_err();
+        let io_err = err.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn load_config_generates_default_with_parent_dirs() {
+        let dir = std::env::temp_dir().join(format!("ygg_test_{}", rand::random::<u64>()));
+        let path = dir.join("nested").join("yggdrasil.toml");
+
+        let cfg1 = load_config(path.to_str().unwrap(), true).unwrap();
+        assert!(path.exists());
+        assert!(!cfg1.private_key.is_empty());
+        assert!(cfg1.firewall.enable);
+
+        // Second call must read the existing file, not overwrite the key.
+        let cfg2 = load_config(path.to_str().unwrap(), true).unwrap();
+        assert_eq!(cfg1.private_key, cfg2.private_key);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requires_restart_distinguishes_hot_and_cold_changes() {
+        let base = Config::generate();
+
+        // Hot-reloadable fields must not trigger a restart.
+        let mut hot = base.clone();
+        hot.peers.push("tcp://127.0.0.1:1234".to_string());
+        hot.listen.push("tcp://[::]:4321".to_string());
+        hot.firewall.open_tcp.push(22);
+        hot.node_info_privacy = true;
+        hot.admin_listen = "tcp://127.0.0.1:9002".to_string();
+        assert_eq!(requires_restart(&base, &hot), None);
+
+        // Fundamental fields must trigger a restart.
+        let mut key_changed = base.clone();
+        key_changed.private_key = "00".repeat(64);
+        assert!(requires_restart(&base, &key_changed).is_some());
+
+        let mut mtu_changed = base.clone();
+        mtu_changed.if_mtu = 1400;
+        assert!(requires_restart(&base, &mtu_changed).is_some());
+
+        let mut gp_changed = base.clone();
+        gp_changed.group_password = "secret".to_string();
+        assert!(requires_restart(&base, &gp_changed).is_some());
+    }
+
+    #[test]
+    fn rolling_log_trims_and_recreates_deleted_file() {
+        use std::io::Write;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = std::env::temp_dir().join(format!("ygg_log_test_{}", rand::random::<u64>()));
+        let path = dir.join("logs").join("yggdrasil.log");
+        let writer = RollingLogWriter::new(path.clone(), 1024, 512).unwrap();
+
+        // Exceed 1024 bytes -> trim to the last ~512 bytes aligned to a full line.
+        // Between trims the file may grow back up towards the 1024-byte threshold,
+        // so only the post-trim bound (512 + one line) plus line alignment holds.
+        for i in 0..40 {
+            let mut g = writer.make_writer();
+            writeln!(g, "line {:02} payload padding 0123456789abcdef", i).unwrap();
+        }
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.len() <= 1024,
+            "expected log at/below the 1024-byte trim threshold, got {}",
+            content.len()
+        );
+        let first_line = content.lines().next().unwrap();
+        assert!(
+            first_line.starts_with("line "),
+            "first line was cut mid-line: {:?}",
+            first_line
+        );
+        assert!(content.contains("line 39 "));
+
+        // Deleting the file while the writer exists must succeed (not locked)
+        // and the next log entry must recreate the file automatically.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+
+        {
+            let mut g = writer.make_writer();
+            writeln!(g, "after delete").unwrap();
+        }
+        let recreated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(recreated, "after delete\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

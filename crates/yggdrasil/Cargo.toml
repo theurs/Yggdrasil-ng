@@ -37,6 +37,7 @@ url = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 rcgen = "0.14.7"
 glob-match = "0.2"
 x509-parser = "0.18"
@@ -59,7 +60,7 @@ futures-util = { version = "0.3", optional = true }
 quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 
 [features]
-default = ["ctl", "tun", "systemd", "ckr", "ws", "quic"]
+default = ["ctl", "tun", "systemd", "ckr", "ws", "quic", "jumper"]
 ctl = ["dep:terminal_size"]
 tun = ["dep:tun-rs"]
 ckr = ["dep:route_manager"]
@@ -68,6 +69,7 @@ systemd = ["dep:sd-notify"]
 # can drop either via --no-default-features with a hand-picked feature list.
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
 quic = ["dep:quinn"]
+jumper = ["quic"]
 
 [dependencies.ipnet]
 version = "2"
@@ -84,7 +86,7 @@ optional = true
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.0"
-windows = { version = "0.62.2", features = ["Win32_NetworkManagement_IpHelper", "Win32_System_LibraryLoader", "Win32_Foundation"] }
+windows = { version = "0.62.2", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_LibraryLoader", "Win32_Foundation"] }
 
 # Used only for portable ENOBUFS / EQFULL constants in tun write overflow detection.
 # Already present transitively via socket2/tun-rs; declaring it does not grow the graph.

@@ -2,9 +2,11 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
 use ironwood::{Addr, Config as IwConfig, EncryptedPacketConn, PacketConn};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::address::{addr_for_key, subnet_for_key, Address, Subnet};
 use crate::config::Config;
@@ -32,8 +34,9 @@ pub struct Core {
     pub(crate) public_key: [u8; 32],
     pub(crate) address: Address,
     pub(crate) subnet: Subnet,
-    pub(crate) allowed_keys: HashSet<[u8; 32]>,
-    pub(crate) config: Config,
+    pub(crate) allowed_keys: ArcSwap<HashSet<[u8; 32]>>,
+    pub(crate) config: ArcSwap<Config>,
+    cancel: CancellationToken,
     pub(crate) path_notify_slot: PathNotifySlot,
     pub(crate) proto_handler: Arc<ProtoHandler>,
     pub(crate) tls_server_config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
@@ -110,19 +113,28 @@ impl Core {
         // Create external interface watch channel (for Android multicast support)
         let (external_ifaces_tx, external_ifaces_rx) = watch::channel(Vec::new());
 
+        let cancel = CancellationToken::new();
+
         // Create protocol message channel
         let (proto_tx, mut proto_rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
         let proto_handler = ProtoHandler::new(proto_tx.clone());
 
         // Spawn proto sender task
         let inner_clone = inner.clone();
+        let cancel_proto_out = cancel.clone();
         tokio::spawn(async move {
-            while let Some((addr, msg)) = proto_rx.recv().await {
-                // Prepend TYPE_SESSION_PROTO byte
-                let mut full_msg = Vec::with_capacity(1 + msg.len());
-                full_msg.push(TYPE_SESSION_PROTO);
-                full_msg.extend_from_slice(&msg);
-                let _ = inner_clone.write_to(&full_msg, &addr).await;
+            loop {
+                tokio::select! {
+                    _ = cancel_proto_out.cancelled() => break,
+                    item = proto_rx.recv() => {
+                        let Some((addr, msg)) = item else { break };
+                        // Prepend TYPE_SESSION_PROTO byte
+                        let mut full_msg = Vec::with_capacity(1 + msg.len());
+                        full_msg.push(TYPE_SESSION_PROTO);
+                        full_msg.extend_from_slice(&msg);
+                        let _ = inner_clone.write_to(&full_msg, &addr).await;
+                    }
+                }
             }
         });
 
@@ -137,8 +149,9 @@ impl Core {
             public_key,
             address,
             subnet,
-            allowed_keys,
-            config,
+            allowed_keys: ArcSwap::from_pointee(allowed_keys),
+            config: ArcSwap::from_pointee(config),
+            cancel: cancel.clone(),
             path_notify_slot,
             proto_handler,
             tls_server_config,
@@ -154,9 +167,16 @@ impl Core {
 
         // Spawn inbound proto handler task
         let core_clone = core.clone();
+        let cancel_proto_in = cancel.clone();
         tokio::spawn(async move {
-            while let Some((from_key, payload)) = proto_in_rx.recv().await {
-                core_clone.handle_inbound_proto(from_key, &payload).await;
+            loop {
+                tokio::select! {
+                    _ = cancel_proto_in.cancelled() => break,
+                    item = proto_in_rx.recv() => {
+                        let Some((from_key, payload)) = item else { break };
+                        core_clone.handle_inbound_proto(from_key, &payload).await;
+                    }
+                }
             }
         });
 
@@ -243,7 +263,7 @@ impl Core {
             Vec::new()
         };
         let our_key = self.public_key;
-        let nodeinfo_json = self.config.node_info_json();
+        let nodeinfo_json = self.node_info_json();
 
         if let Some((target, response)) = self.proto_handler.handle_proto_message(
             from_key,
@@ -317,12 +337,18 @@ impl Core {
         self.inner.clone()
     }
 
+    /// Get node info JSON string from the current live config.
+    pub fn node_info_json(&self) -> String {
+        self.config.load().node_info_json()
+    }
+
     /// Check if a public key is allowed to connect.
     pub fn is_key_allowed(&self, key: &[u8; 32]) -> bool {
-        if self.allowed_keys.is_empty() {
+        let allowed = self.allowed_keys.load();
+        if allowed.is_empty() {
             return true;
         }
-        self.allowed_keys.contains(key)
+        allowed.contains(key)
     }
 
     /// Handle a new peer connection (delegate to ironwood).
@@ -338,6 +364,7 @@ impl Core {
 
     /// Close the core and all links.
     pub async fn close(&self) -> Result<(), ironwood::Error> {
+        self.cancel.cancel();
         {
             let mut links = self.links.lock().await;
             links.close().await;
@@ -347,7 +374,7 @@ impl Core {
 
     /// Start listeners and connect to configured peers.
     pub async fn start(self: &Arc<Self>) {
-        let config = self.config.clone();
+        let config = self.config.load_full();
 
         for addr in &config.listen {
             if let Err(e) = self.listen(addr).await {
@@ -362,11 +389,81 @@ impl Core {
         let core = self.clone();
         tokio::spawn(async move {
             for uri in &config.peers {
+                if core.cancel.is_cancelled() {
+                    break;
+                }
                 if let Err(e) = core.add_peer(uri).await {
                     tracing::error!("Failed to add peer {}: {}", uri, e);
                 }
             }
         });
+    }
+
+    /// Apply hot-reloadable configuration changes (node_info, allowed_public_keys,
+    /// listen, peers, multicast_interfaces).
+    pub async fn apply_config(self: &Arc<Self>, old: &Config, new: Config) {
+        self.config.store(Arc::new(new.clone()));
+
+        if old.allowed_public_keys != new.allowed_public_keys {
+            let new_allowed: HashSet<[u8; 32]> = new.allowed_keys().into_iter().collect();
+            self.allowed_keys.store(Arc::new(new_allowed.clone()));
+            self.active_links.disconnect_disallowed_inbound(&new_allowed).await;
+            tracing::info!(
+                "Reloaded allowed_public_keys ({} key(s))",
+                new_allowed.len()
+            );
+        }
+
+        if old.listen != new.listen {
+            let old_set: HashSet<&str> = old.listen.iter().map(|s| s.as_str()).collect();
+            let new_set: HashSet<&str> = new.listen.iter().map(|s| s.as_str()).collect();
+
+            for addr in &old.listen {
+                if !new_set.contains(addr.as_str()) {
+                    if let Err(e) = self.links.lock().await.remove_listener(addr).await {
+                        tracing::debug!("Failed to remove listener {}: {}", addr, e);
+                    }
+                }
+            }
+            for addr in &new.listen {
+                if !old_set.contains(addr.as_str()) {
+                    if let Err(e) = self.listen(addr).await {
+                        tracing::error!("Failed to listen on {}: {}", addr, e);
+                    }
+                }
+            }
+        }
+
+        if old.peers != new.peers {
+            let old_set: HashSet<&str> = old.peers.iter().map(|s| s.as_str()).collect();
+            let new_set: HashSet<&str> = new.peers.iter().map(|s| s.as_str()).collect();
+
+            for uri in &old.peers {
+                if !new_set.contains(uri.as_str()) {
+                    if let Err(e) = self.remove_peer(uri).await {
+                        tracing::debug!("Failed to remove peer {}: {}", uri, e);
+                    } else {
+                        tracing::info!("Removed peer {} from config", uri);
+                    }
+                }
+            }
+            for uri in &new.peers {
+                if !old_set.contains(uri.as_str()) {
+                    if let Err(e) = self.add_peer(uri).await {
+                        tracing::error!("Failed to add peer {}: {}", uri, e);
+                    } else {
+                        tracing::info!("Added peer {} from config", uri);
+                    }
+                }
+            }
+        }
+
+        if old.multicast_interfaces != new.multicast_interfaces {
+            self.close_multicast().await;
+            if let Err(e) = self.start_multicast().await {
+                tracing::info!("Multicast peer discovery disabled: {}", e);
+            }
+        }
     }
 
     /// Start listening on the given address.
@@ -379,6 +476,32 @@ impl Core {
     pub async fn add_peer(&self, uri: &str) -> Result<(), String> {
         let mut links = self.links.lock().await;
         links.add_peer(uri).await
+    }
+
+    /// Add an auto-managed public peer.
+    pub async fn add_auto_peer(&self, uri: &str) -> Result<(), String> {
+        let mut links = self.links.lock().await;
+        links.add_peer_with_kind(uri, true).await
+    }
+
+    /// Remove all auto-managed public peers.
+    pub async fn remove_auto_peers(&self) {
+        let mut links = self.links.lock().await;
+        links.remove_auto_peers().await;
+    }
+
+    /// Temporarily pause a peer's reconnect loop (e.g. flapping manual peer).
+    pub async fn pause_peer(&self, uri: &str, duration: std::time::Duration) -> Result<(), String> {
+        let mut links = self.links.lock().await;
+        links.pause_peer(uri, duration).await
+    }
+
+    /// Get per-URI peer health telemetry.
+    pub async fn get_peer_health_snapshot(
+        &self,
+    ) -> std::collections::HashMap<String, crate::links::PeerHealth> {
+        let links = self.links.lock().await;
+        links.get_peer_health_snapshot()
     }
 
     /// Remove a peer by URI.
@@ -512,7 +635,7 @@ impl Core {
     /// If external interfaces have been provided via `update_network_interfaces()`,
     /// they will be used instead of `getifaddrs()` (needed on Android).
     pub async fn start_multicast(self: &Arc<Self>) -> Result<(), String> {
-        let config = self.config.multicast_interfaces.clone();
+        let config = self.config.load().multicast_interfaces.clone();
         if config.is_empty() {
             return Err("no multicast interfaces configured".to_string());
         }
@@ -539,11 +662,14 @@ impl Core {
         let _ = self.external_ifaces_tx.send(ifaces);
     }
 
-    /// Stop multicast peer discovery (if running).
+    /// Stop multicast peer discovery (if running) and wait for its tasks to finish.
     pub async fn close_multicast(&self) {
-        let slot = self.multicast.lock().await;
-        if let Some(m) = slot.as_ref() {
-            m.close();
+        let m = {
+            let mut slot = self.multicast.lock().await;
+            slot.take()
+        };
+        if let Some(m) = m {
+            m.close_wait().await;
         }
     }
 
@@ -578,7 +704,10 @@ impl Core {
     async fn tls_renewal_task(self: Arc<Self>) {
         loop {
             // Check every 12 hours
-            tokio::time::sleep(std::time::Duration::from_secs(12 * 60 * 60)).await;
+            tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(12 * 60 * 60)) => {}
+            }
 
             let expiry = *self.tls_cert_expiry.read().await;
             let now = time::OffsetDateTime::now_utc();
