@@ -835,6 +835,81 @@ async fn monitor_and_announce_loop(
 
 // ── Receiver loop ────────────────────────────────────────────────────────
 
+const MULTICAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MULTICAST_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const MULTICAST_BACKOFF_MAX_SHIFT: u32 = 4; // max 480s (8 min)
+const MULTICAST_STABLE_RESET: Duration = Duration::from_secs(30);
+
+struct MulticastPeerState {
+    last_uri: String,
+    in_progress: bool,
+    failures: u32,
+    retry_after: Instant,
+}
+
+fn should_attempt_multicast_peer(
+    states: &mut HashMap<[u8; 32], MulticastPeerState>,
+    key: [u8; 32],
+    uri: &str,
+    now: Instant,
+) -> bool {
+    if states.len() > 256 {
+        states.retain(|_, st| {
+            st.in_progress
+                || st.retry_after.saturating_duration_since(now) > Duration::ZERO
+                || now.saturating_duration_since(st.retry_after) < Duration::from_secs(3600)
+        });
+    }
+
+    let st = states.entry(key).or_insert_with(|| MulticastPeerState {
+        last_uri: uri.to_string(),
+        in_progress: false,
+        failures: 0,
+        retry_after: now,
+    });
+
+    if st.in_progress {
+        return false;
+    }
+
+    // If the peer restarted on a new port/interface, reset backoff immediately.
+    if st.last_uri != uri {
+        st.last_uri = uri.to_string();
+        st.failures = 0;
+        st.retry_after = now;
+    }
+
+    if now < st.retry_after {
+        return false;
+    }
+
+    st.in_progress = true;
+    true
+}
+
+fn finish_multicast_attempt(
+    states: &mut HashMap<[u8; 32], MulticastPeerState>,
+    key: &[u8; 32],
+    result: &Result<(), String>,
+    elapsed: Duration,
+    now: Instant,
+) {
+    let Some(st) = states.get_mut(key) else {
+        return;
+    };
+    st.in_progress = false;
+
+    if result.is_ok() || elapsed >= MULTICAST_STABLE_RESET {
+        st.failures = 0;
+        st.retry_after = now;
+    } else {
+        st.failures = st.failures.saturating_add(1);
+        let shift = st.failures.saturating_sub(1).min(MULTICAST_BACKOFF_MAX_SHIFT);
+        let wait = MULTICAST_BACKOFF_BASE * (1u32 << shift);
+        st.retry_after = now + wait;
+    }
+}
+
 async fn receiver_loop(
     cancel: CancellationToken,
     core: Arc<Core>,
@@ -842,6 +917,8 @@ async fn receiver_loop(
     udp: Arc<UdpSocket>,
 ) {
     let mut buf = vec![0u8; RECV_BUF_SIZE];
+    let peer_states: Arc<Mutex<HashMap<[u8; 32], MulticastPeerState>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         let (n, from) = tokio::select! {
@@ -923,17 +1000,32 @@ async fn receiver_loop(
             adv.port,
         );
 
-        tracing::info!(
+        let should_try = {
+            let mut states = peer_states.lock().await;
+            should_attempt_multicast_peer(&mut states, adv.public_key, &uri, Instant::now())
+        };
+        if !should_try {
+            continue;
+        }
+
+        tracing::debug!(
             "Discovered multicast peer {} on {}",
             hex::encode(&adv.public_key[..8]),
             iface_name
         );
 
         let core = core.clone();
+        let peer_states_c = peer_states.clone();
+        let peer_key = adv.public_key;
         tokio::spawn(async move {
-            if let Err(e) = connect_to_peer(&core, peer_addr, &uri, priority, &password).await {
+            let start = Instant::now();
+            let res = connect_to_peer(&core, peer_addr, &uri, priority, &password).await;
+            let elapsed = start.elapsed();
+            if let Err(ref e) = res {
                 tracing::debug!("Failed to connect to multicast peer {}: {}", uri, e);
             }
+            let mut states = peer_states_c.lock().await;
+            finish_multicast_attempt(&mut states, &peer_key, &res, elapsed, Instant::now());
         });
     }
 }
@@ -948,8 +1040,9 @@ async fn connect_to_peer(
     password: &[u8],
 ) -> Result<(), String> {
     // TCP connect
-    let tcp = TcpStream::connect(addr)
+    let tcp = tokio::time::timeout(MULTICAST_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
+        .map_err(|_| "TCP connect timed out".to_string())?
         .map_err(|e| format!("TCP connect: {}", e))?;
     tcp.set_nodelay(true).ok();
 
@@ -959,10 +1052,13 @@ async fn connect_to_peer(
     let server_name = rustls::pki_types::ServerName::IpAddress(
         std::net::IpAddr::V6(*addr.ip()).into(),
     );
-    let tls_stream = connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("TLS handshake: {}", e))?;
+    let tls_stream = tokio::time::timeout(
+        MULTICAST_CONNECT_TIMEOUT,
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "TLS handshake timed out".to_string())?
+    .map_err(|e| format!("TLS handshake: {}", e))?;
 
     let stream = Stream::TlsClient(tls_stream);
     let options = LinkOptions {
@@ -1211,5 +1307,52 @@ mod tests {
             true,
         )];
         assert!(match_interface_rules("zt0", DetectedKind::Virtual, &allow_zt).is_some());
+    }
+
+    #[test]
+    fn multicast_peer_backoff_and_uri_reset() {
+        let mut states = HashMap::new();
+        let key = [0xAA; 32];
+        let uri1 = "tls://[fe80::1%eth0]:1000";
+        let t0 = Instant::now();
+
+        // First attempt allowed, duplicate while in_progress blocked
+        assert!(should_attempt_multicast_peer(&mut states, key, uri1, t0));
+        assert!(!should_attempt_multicast_peer(&mut states, key, uri1, t0));
+
+        // Quick failure puts peer on 30s backoff
+        let err = Err("TLS handshake timed out".to_string());
+        finish_multicast_attempt(&mut states, &key, &err, Duration::from_secs(1), t0);
+        assert!(!should_attempt_multicast_peer(
+            &mut states,
+            key,
+            uri1,
+            t0 + Duration::from_secs(15)
+        ));
+        assert!(should_attempt_multicast_peer(
+            &mut states,
+            key,
+            uri1,
+            t0 + Duration::from_secs(31)
+        ));
+
+        // Second failure -> 60s backoff
+        let t1 = t0 + Duration::from_secs(32);
+        finish_multicast_attempt(&mut states, &key, &err, Duration::from_secs(1), t1);
+        assert!(!should_attempt_multicast_peer(
+            &mut states,
+            key,
+            uri1,
+            t1 + Duration::from_secs(45)
+        ));
+
+        // Peer restarted with a new port -> backoff resets immediately
+        let uri2 = "tls://[fe80::1%eth0]:2000";
+        assert!(should_attempt_multicast_peer(
+            &mut states,
+            key,
+            uri2,
+            t1 + Duration::from_secs(45)
+        ));
     }
 }
