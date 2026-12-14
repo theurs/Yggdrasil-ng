@@ -564,16 +564,16 @@ async fn handle_router_msg(
 // Diagnostic counters
 // ---------------------------------------------------------------------------
 
-/// Portable 64-bit counter used only for diagnostics.
-///
-/// 32-bit MIPS targets do not provide a native `AtomicU64`, so the diagnostic
-/// counters use a mutex-backed implementation instead. The public interface
-/// intentionally mirrors the small part of `std::sync::atomic::AtomicU64` used
-/// here (`new`, `load`, and `fetch_add`) so call sites remain unchanged. This
-/// type is not intended for synchronization or lock-free publication.
+#[cfg(target_has_atomic = "64")]
+pub use std::sync::atomic::AtomicU64;
+
+/// Portable 64-bit counter used only for diagnostics on targets without
+/// native 64-bit atomics (e.g. 32-bit MIPS).
+#[cfg(not(target_has_atomic = "64"))]
 #[derive(Debug, Default)]
 pub struct AtomicU64(std::sync::Mutex<u64>);
 
+#[cfg(not(target_has_atomic = "64"))]
 impl AtomicU64 {
     pub const fn new(value: u64) -> Self {
         Self(std::sync::Mutex::new(value))
