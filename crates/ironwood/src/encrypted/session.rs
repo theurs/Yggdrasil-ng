@@ -4,6 +4,7 @@
 //! and forward secrecy using XSalsa20-Poly1305 (via RustCrypto's `crypto_box` crate).
 
 use rustc_hash::FxHashMap as HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -577,6 +578,27 @@ pub(crate) struct SessionBuffer {
 // ConcurrentSessionManager — per-session locking for concurrent crypto
 // ---------------------------------------------------------------------------
 
+/// Snapshot of encrypted session layer counters.
+#[derive(Clone, Debug, Default)]
+pub struct SessionCounterSnapshot {
+    pub session_init_in: u64,
+    pub session_ack_in: u64,
+    pub session_traffic_in: u64,
+    pub session_init_sent: u64,
+    pub session_decrypt_fail: u64,
+    pub session_count: usize,
+    pub buffer_count: usize,
+}
+
+#[derive(Default)]
+struct SessionCounters {
+    init_in: AtomicU64,
+    ack_in: AtomicU64,
+    traffic_in: AtomicU64,
+    init_sent: AtomicU64,
+    decrypt_fail: AtomicU64,
+}
+
 /// Concurrent session manager with per-session locks.
 ///
 /// Unlike `SessionManager` which requires a single global mutex, this
@@ -592,6 +614,7 @@ pub(crate) struct ConcurrentSessionManager {
     /// into every handshake signature so sessions only form between peers that
     /// share the same password.
     group_auth: GroupAuth,
+    counters: SessionCounters,
 }
 
 impl ConcurrentSessionManager {
@@ -600,6 +623,21 @@ impl ConcurrentSessionManager {
             sessions: std::sync::RwLock::new(HashMap::default()),
             buffers: std::sync::Mutex::new(HashMap::default()),
             group_auth,
+            counters: SessionCounters::default(),
+        }
+    }
+
+    pub fn counters_snapshot(&self) -> SessionCounterSnapshot {
+        let session_count = self.sessions.read().unwrap().len();
+        let buffer_count = self.buffers.lock().unwrap().len();
+        SessionCounterSnapshot {
+            session_init_in: self.counters.init_in.load(Ordering::Relaxed),
+            session_ack_in: self.counters.ack_in.load(Ordering::Relaxed),
+            session_traffic_in: self.counters.traffic_in.load(Ordering::Relaxed),
+            session_init_sent: self.counters.init_sent.load(Ordering::Relaxed),
+            session_decrypt_fail: self.counters.decrypt_fail.load(Ordering::Relaxed),
+            session_count,
+            buffer_count,
         }
     }
 
@@ -618,18 +656,27 @@ impl ConcurrentSessionManager {
         match data[0] {
             SESSION_TYPE_DUMMY => Vec::new(),
             SESSION_TYPE_INIT => {
+                self.counters.init_in.fetch_add(1, Ordering::Relaxed);
                 match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
                     Ok(init) => self.handle_init(from, &init, our_ed_priv),
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        self.counters.decrypt_fail.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    }
                 }
             }
             SESSION_TYPE_ACK => {
+                self.counters.ack_in.fetch_add(1, Ordering::Relaxed);
                 match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
                     Ok(ack) => self.handle_ack(from, &ack, our_ed_priv),
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        self.counters.decrypt_fail.fetch_add(1, Ordering::Relaxed);
+                        Vec::new()
+                    }
                 }
             }
             SESSION_TYPE_TRAFFIC => {
+                self.counters.traffic_in.fetch_add(1, Ordering::Relaxed);
                 self.handle_traffic(from, data, our_ed_priv)
             }
             _ => Vec::new(),
@@ -646,6 +693,7 @@ impl ConcurrentSessionManager {
 
         let Some(session_arc) = session_arc else {
             tracing::debug!("encrypted: no session for {:?}, sending throwaway Init", hex::encode(&from[..4]));
+            self.counters.init_sent.fetch_add(1, Ordering::Relaxed);
             let (current_pub, _) = new_box_keys();
             let (next_pub, _) = new_box_keys();
             let init = SessionInit::new(&current_pub, &next_pub, 0);
@@ -661,13 +709,17 @@ impl ConcurrentSessionManager {
             match info.recv_snapshot(data) {
                 Ok(snap) => snap,
                 Err(RecvSnapshotError::SendInit { send_pub, next_pub, local_key_seq }) => {
+                    self.counters.init_sent.fetch_add(1, Ordering::Relaxed);
                     let init = SessionInit::new(&send_pub, &next_pub, local_key_seq);
                     return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
                         Ok(data) => vec![OutAction::SendToInner { dest: *from, data }],
                         Err(_) => Vec::new(),
                     };
                 }
-                Err(RecvSnapshotError::Drop) => return Vec::new(),
+                Err(RecvSnapshotError::Drop) => {
+                    self.counters.decrypt_fail.fetch_add(1, Ordering::Relaxed);
+                    return Vec::new();
+                }
             }
         };
 
@@ -675,6 +727,8 @@ impl ConcurrentSessionManager {
         let (payload, inner_key) = match decrypt_outside_lock(&snap, data) {
             Ok(result) => result,
             Err(RecvAction::SendInit) => {
+                self.counters.decrypt_fail.fetch_add(1, Ordering::Relaxed);
+                self.counters.init_sent.fetch_add(1, Ordering::Relaxed);
                 let info = session_arc.lock().unwrap();
                 let init = SessionInit::new(&info.send_pub, &info.next_pub, info.local_key_seq);
                 return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
@@ -682,7 +736,10 @@ impl ConcurrentSessionManager {
                     Err(_) => Vec::new(),
                 };
             }
-            Err(RecvAction::Drop) => return Vec::new(),
+            Err(RecvAction::Drop) => {
+                self.counters.decrypt_fail.fetch_add(1, Ordering::Relaxed);
+                return Vec::new();
+            }
         };
 
         // Phase 3: finalize under lock
@@ -933,6 +990,7 @@ impl ConcurrentSessionManager {
         buf.data = Some(msg.to_vec());
 
         if let Ok(data) = buf.init.encrypt(our_ed_priv, dest, SESSION_TYPE_INIT, self.group_auth.preimage()) {
+            self.counters.init_sent.fetch_add(1, Ordering::Relaxed);
             actions.push(OutAction::SendToInner {
                 dest: *dest,
                 data,

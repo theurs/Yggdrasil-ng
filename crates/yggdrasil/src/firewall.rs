@@ -14,6 +14,7 @@ use ipnet::{IpNet, Ipv6Net};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::Ipv6Addr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,8 @@ pub struct Firewall {
     open_all_for: Vec<Ipv6Net>,
     allow_icmp_echo: bool,
     table: Mutex<FxHashMap<FlowKey, FlowEntry>>,
+    checked: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl Firewall {
@@ -124,12 +127,24 @@ impl Firewall {
             open_all_for: subnets,
             allow_icmp_echo: cfg.allow_icmp_echo,
             table: Mutex::new(FxHashMap::default()),
+            checked: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
         })
     }
 
     #[inline]
     pub fn enabled(&self) -> bool {
         self.enable
+    }
+
+    /// Return (packets_checked, packets_dropped, conntrack_entries).
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let len = self.table.lock().unwrap().len();
+        (
+            self.checked.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+            len,
+        )
     }
 
     /// Spawn a periodic background task that evicts stale conntrack entries.
@@ -192,10 +207,14 @@ impl Firewall {
     /// Decide whether an inbound packet should be delivered.
     /// Returns true if accepted, false if it should be dropped.
     pub fn check_inbound(&self, pkt: &[u8]) -> bool {
+        self.checked.fetch_add(1, Ordering::Relaxed);
         let p = match parse(pkt) {
             Some(p) => p,
             // Unparseable / non-first fragment / non-IPv6 → drop on inbound.
-            None => return false,
+            None => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
         };
 
         // 1. open_all_for bypass
@@ -277,6 +296,7 @@ impl Firewall {
             _ => {}
         }
 
+        self.dropped.fetch_add(1, Ordering::Relaxed);
         false
     }
 }
@@ -717,5 +737,20 @@ mod tests {
         fw.gc();
         let t = fw.table.lock().unwrap();
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn firewall_stats_track_checked_and_dropped() {
+        let fw = fw(enabled_cfg());
+        let drop_pkt = build_v6(PROTO_TCP, peer(), local(), &tcp(40000, 22, TCP_FLAG_SYN));
+        assert!(!fw.check_inbound(&drop_pkt));
+
+        let pass_pkt = build_v6(PROTO_ICMPV6, peer(), local(), &icmp_echo(ICMP_ECHO_REQUEST, 1));
+        assert!(fw.check_inbound(&pass_pkt));
+
+        let (checked, dropped, table_len) = fw.stats();
+        assert_eq!(checked, 2);
+        assert_eq!(dropped, 1);
+        assert_eq!(table_len, 0);
     }
 }

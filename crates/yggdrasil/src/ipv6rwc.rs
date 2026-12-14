@@ -34,6 +34,17 @@ struct BufferedPacket {
     time: Instant,
 }
 
+/// Diagnostic state snapshot of RWC + firewall.
+#[derive(Clone, Debug, Default)]
+pub struct RwcDiagStats {
+    pub key_store_len: usize,
+    pub addr_buffer_len: usize,
+    pub subnet_buffer_len: usize,
+    pub fw_checked: u64,
+    pub fw_dropped: u64,
+    pub fw_conntrack_len: usize,
+}
+
 /// Bridges IPv6 traffic (TUN) with the ironwood-based Core.
 /// When the `ckr` feature is enabled, also handles IPv4 and CKR-routed traffic.
 pub struct ReadWriteCloser {
@@ -476,6 +487,42 @@ impl ReadWriteCloser {
     pub fn set_mtu(&self, mtu: u64) {
         let mtu = clamp_overlay_mtu(self.mtu.load(Ordering::Relaxed) as u64, mtu);
         self.mtu.store(mtu as u32, Ordering::Relaxed);
+    }
+
+    pub fn record_tun_rx(&self) {
+        self.core.counters.tun_rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tun_rx_zero(&self) {
+        self.core.counters.tun_rx_zero.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tun_tx(&self) {
+        self.core.counters.tun_tx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tun_tx_overflow(&self) {
+        self.core.counters.tun_tx_overflow.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub async fn diag_stats(&self) -> RwcDiagStats {
+        let key_store_len = self.lookups.load().key_to_info.len();
+        let (addr_buffer_len, subnet_buffer_len) = {
+            let b = self.buffers.lock().await;
+            (b.addr_buffer.len(), b.subnet_buffer.len())
+        };
+        let (fw_checked, fw_dropped, fw_conntrack_len) = (**self.firewall.load())
+            .as_ref()
+            .map(|fw| fw.stats())
+            .unwrap_or((0, 0, 0));
+        RwcDiagStats {
+            key_store_len,
+            addr_buffer_len,
+            subnet_buffer_len,
+            fw_checked,
+            fw_dropped,
+            fw_conntrack_len,
+        }
     }
 
     // --- CKR helper methods ---

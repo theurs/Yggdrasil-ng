@@ -15,11 +15,21 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::core::PacketConnImpl;
+use crate::core::{IronwoodCounterSnapshot, PacketConnImpl};
+use crate::peers::PeerDiagInfo;
 use crate::types::{Addr, Error, Result};
 
 use self::crypto::{ed25519_private_to_curve25519, CurvePrivateKey, GroupAuth};
-use self::session::{ConcurrentSessionManager, OutAction, SESSION_TRAFFIC_OVERHEAD};
+use self::session::{
+    ConcurrentSessionManager, OutAction, SessionCounterSnapshot, SESSION_TRAFFIC_OVERHEAD,
+};
+
+/// Combined diagnostic snapshot for encrypted + routing layers.
+#[derive(Clone, Debug, Default)]
+pub struct EncryptedDiagSnapshot {
+    pub router: IronwoodCounterSnapshot,
+    pub session: SessionCounterSnapshot,
+}
 
 /// Channel capacity for delivering decrypted traffic to readers.
 /// Must be large enough to absorb bursts without blocking the decrypt loop,
@@ -181,6 +191,19 @@ impl EncryptedPacketConn {
     /// Force an immediate router refresh / re-announce (delegates to inner).
     pub fn force_refresh(&self) {
         self.inner.force_refresh();
+    }
+
+    /// Get combined router and session layer counters for diagnostics.
+    pub fn diag_counters(&self) -> EncryptedDiagSnapshot {
+        EncryptedDiagSnapshot {
+            router: self.inner.counters_snapshot(),
+            session: self.sessions.counters_snapshot(),
+        }
+    }
+
+    /// Get per-peer frame counts and queue depths (delegates to inner).
+    pub async fn get_peer_diag(&self) -> Vec<PeerDiagInfo> {
+        self.inner.get_peer_diag().await
     }
 }
 

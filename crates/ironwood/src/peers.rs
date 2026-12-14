@@ -7,6 +7,7 @@
 //!   writes them with buffered I/O, manages keepalive and deadlines.
 
 use rustc_hash::FxHashMap as HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::bloom::BloomFilter;
-use crate::core::{RouterHandle, RouterMsg};
+use crate::core::{IronwoodCounters, RouterHandle, RouterMsg};
 use crate::crypto::PublicKey;
 use crate::router::{PeerId, PeerEntry, Router, RouterAction, RouterAnnounce};
 use crate::traffic::{PacketQueue, TrafficPacket};
@@ -32,6 +33,19 @@ pub(crate) enum PeerMessage {
     ScheduleKeepalive,
 }
 
+/// Per-peer frame counters and queue depth for diagnostics.
+#[derive(Clone, Debug)]
+pub struct PeerDiagInfo {
+    pub peer_id: u64,
+    pub key: [u8; 32],
+    pub port: u64,
+    pub rx_frames: u64,
+    pub tx_frames: u64,
+    pub queue_bytes: u64,
+    pub queue_packets: usize,
+    pub codel_drops: u64,
+}
+
 /// Handle to a peer's writer task.
 pub(crate) struct PeerHandle {
     pub id: PeerId,
@@ -46,6 +60,8 @@ pub(crate) struct PeerHandle {
     pub traffic_queue: Arc<tokio::sync::Mutex<PacketQueue>>,
     /// Wakes the writer when new traffic is queued.
     pub traffic_notify: Arc<Notify>,
+    pub rx_frames: Arc<AtomicU64>,
+    pub tx_frames: Arc<AtomicU64>,
 }
 
 impl PeerHandle {
@@ -112,6 +128,8 @@ impl Peers {
         self.order += 1;
 
         let traffic_notify = Arc::new(Notify::new());
+        let rx_frames = Arc::new(AtomicU64::new(0));
+        let tx_frames = Arc::new(AtomicU64::new(0));
         let handle = PeerHandle {
             id,
             key,
@@ -122,6 +140,8 @@ impl Peers {
             cancel,
             traffic_queue: Arc::new(tokio::sync::Mutex::new(PacketQueue::new(pmtu))),
             traffic_notify: traffic_notify.clone(),
+            rx_frames: rx_frames.clone(),
+            tx_frames: tx_frames.clone(),
         };
 
         self.handles
@@ -137,6 +157,8 @@ impl Peers {
                 cancel: handle.cancel.clone(),
                 traffic_queue: handle.traffic_queue.clone(),
                 traffic_notify,
+                rx_frames,
+                tx_frames,
             });
 
         handle
@@ -199,6 +221,46 @@ impl Peers {
             }
         }
         None
+    }
+
+    /// Collect per-peer frame counts and queue depth without holding the peers lock across queue locks.
+    pub async fn get_peer_diag(peers_mutex: &Arc<tokio::sync::Mutex<Peers>>) -> Vec<PeerDiagInfo> {
+        let snap: Vec<_> = {
+            let guard = peers_mutex.lock().await;
+            guard
+                .handles
+                .values()
+                .flat_map(|m| m.values())
+                .map(|h| {
+                    (
+                        h.id,
+                        h.key,
+                        h.port,
+                        h.rx_frames.clone(),
+                        h.tx_frames.clone(),
+                        h.traffic_queue.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity(snap.len());
+        for (peer_id, key, port, rx_f, tx_f, q_arc) in snap {
+            let (queue_bytes, queue_packets, codel_drops) = {
+                let q = q_arc.lock().await;
+                (q.size(), q.len(), q.codel_drops())
+            };
+            out.push(PeerDiagInfo {
+                peer_id,
+                key,
+                port,
+                rx_frames: rx_f.load(Ordering::Relaxed),
+                tx_frames: tx_f.load(Ordering::Relaxed),
+                queue_bytes,
+                queue_packets,
+                codel_drops,
+            });
+        }
+        out
     }
 }
 
@@ -395,6 +457,8 @@ pub(crate) async fn peer_reader(
     read_deadline: ReadDeadline,
     last_write: LastWrite,
     sig_req_sent: SigReqSent,
+    counters: Arc<IronwoodCounters>,
+    rx_frames: Arc<AtomicU64>,
 ) -> Result<(), Error> {
     // Use a larger BufReader to reduce syscall count on high-throughput connections.
     let mut reader = BufReader::with_capacity(128 * 1024, conn_read);
@@ -514,8 +578,12 @@ pub(crate) async fn peer_reader(
         }
 
         if buf.is_empty() {
+            counters.empty_frames_in.fetch_add(1, Ordering::Relaxed);
             continue; // empty message, skip
         }
+
+        counters.frames_in.fetch_add(1, Ordering::Relaxed);
+        rx_frames.fetch_add(1, Ordering::Relaxed);
 
         let ptype_byte = buf[0];
         let payload = &buf[1..];
@@ -537,7 +605,7 @@ pub(crate) async fn peer_reader(
         // Dispatch based on message type
         match ptype {
             wire::PacketType::Dummy | wire::PacketType::KeepAlive => {
-                // No-op, just resets deadline
+                counters.keepalive_in.fetch_add(1, Ordering::Relaxed);
             }
             wire::PacketType::ProtoSigReq => {
                 let mut r = wire::WireReader::new(payload);
@@ -779,6 +847,7 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     queue: &Arc<tokio::sync::Mutex<PacketQueue>>,
     writer: &mut W,
     traffic_notify: &Notify,
+    tx_frames: &AtomicU64,
 ) -> DrainOutcome {
     use tokio::io::AsyncWriteExt;
 
@@ -821,6 +890,7 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
         match write_result {
             Ok(Ok(_)) => {
                 wrote = true;
+                tx_frames.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!("peer_writer[{}]: sent queued traffic", peer_id);
             }
             Ok(Err(e)) => {
@@ -882,6 +952,7 @@ pub(crate) async fn peer_writer(
     read_deadline: ReadDeadline,
     last_write: LastWrite,
     sig_req_sent: SigReqSent,
+    tx_frames: Arc<AtomicU64>,
     cancel: CancellationToken,
 ) {
     use crate::wire;
@@ -927,6 +998,7 @@ pub(crate) async fn peer_writer(
                 if !write_and_flush(peer_id, &mut conn_write, &keepalive_frame, &last_write).await {
                     break;
                 }
+                tx_frames.fetch_add(1, Ordering::Relaxed);
                 keepalive_owed = false;
                 continue;
             },
@@ -984,6 +1056,7 @@ pub(crate) async fn peer_writer(
                         }
                     }
                     mark_written(&last_write);
+                    tx_frames.fetch_add(1, Ordering::Relaxed);
                     if ptype == Some(wire::PacketType::ProtoSigReq) {
                         *sig_req_sent.lock().unwrap() = Some(std::time::Instant::now());
                     }
@@ -1007,6 +1080,7 @@ pub(crate) async fn peer_writer(
                                 if !write_and_flush(peer_id, &mut conn_write, &data, &last_write).await {
                                     break;
                                 }
+                                tx_frames.fetch_add(1, Ordering::Relaxed);
                                 mark_sig_req_sent(&data, &sig_req_sent);
                                 keepalive_owed = false;
                             }
@@ -1022,7 +1096,7 @@ pub(crate) async fn peer_writer(
         // Drain queued application traffic (only when no protocol messages pending).
         if rx.is_empty() {
             let drained = drain_traffic_queue(
-                peer_id, &traffic_queue, &mut conn_write, &traffic_notify,
+                peer_id, &traffic_queue, &mut conn_write, &traffic_notify, &tx_frames,
             ).await;
             if !drained.ok {
                 tracing::debug!("peer_writer[{}]: failed to drain traffic queue, disconnecting", peer_id);
@@ -1064,6 +1138,7 @@ pub(crate) async fn peer_writer(
             if !write_and_flush(peer_id, &mut conn_write, &keepalive_frame, &last_write).await {
                 break;
             }
+            tx_frames.fetch_add(1, Ordering::Relaxed);
             keepalive_owed = false;
         }
     }

@@ -10,9 +10,12 @@
 //! - Announcements: gossip ancestry info to peers
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bloom::Blooms;
+use crate::core::IronwoodCounters;
 use crate::crypto::{Crypto, PublicKey, Sig};
 use crate::pathfinder::Pathfinder;
 use crate::wire::{self, PeerPort};
@@ -268,6 +271,9 @@ pub(crate) struct Router {
     pub path_timeout: Duration,
     pub path_throttle: Duration,
     pub bloom_transform: Option<std::sync::Arc<dyn Fn(PublicKey) -> PublicKey + Send + Sync>>,
+
+    // Diagnostics
+    pub counters: Arc<IronwoodCounters>,
 }
 
 impl Router {
@@ -301,6 +307,7 @@ impl Router {
             path_timeout: config.path_timeout,
             path_throttle: config.path_throttle,
             bloom_transform: config.bloom_transform.clone(),
+            counters: Arc::new(IronwoodCounters::default()),
         }
     }
 
@@ -311,6 +318,7 @@ impl Router {
     /// Periodic maintenance (called every ~1 second).
     /// Returns a list of actions to execute.
     pub fn do_maintenance(&mut self) -> Vec<RouterAction> {
+        self.counters.maint_passes.fetch_add(1, Ordering::Relaxed);
         let mut actions = Vec::new();
 
         // Periodic status log (every 60 seconds)
@@ -526,6 +534,7 @@ impl Router {
     
     /// Handle an incoming signature request with explicit req data.
     pub fn handle_request_with_data(&self,peer: &PeerEntry, req: &wire::SigReq) -> RouterAction {
+        self.counters.sig_req_in.fetch_add(1, Ordering::Relaxed);
         let res_bytes = Self::sig_res_bytes_for_sig(&peer.key, &self.crypto.public_key, req.seq, req.nonce, peer.port);
         let psig = self.crypto.sign(&res_bytes);
 
@@ -563,6 +572,7 @@ impl Router {
     /// Handle a signature response from a peer.
     /// `rtt` is measured by the peer tasks from SigReq flush to SigRes arrival.
     pub fn handle_response(&mut self, peer_id: PeerId, key: &PublicKey, res: &wire::SigRes, rtt: Duration) {
+        self.counters.sig_res_in.fetch_add(1, Ordering::Relaxed);
         let req_match = self
             .requests
             .get(key)
@@ -649,12 +659,14 @@ impl Router {
         };
         self.infos.insert(ann.key, info);
         self.info_times.insert(ann.key, Instant::now());
+        self.counters.announce_accepted.fetch_add(1, Ordering::Relaxed);
 
         true
     }
 
     /// Handle an announcement from a peer.
     pub fn handle_announce(&mut self,peer_id: PeerId, peer_key: &PublicKey, ann: &RouterAnnounce) -> Vec<RouterAction> {
+        self.counters.announce_in.fetch_add(1, Ordering::Relaxed);
         let mut actions = Vec::new();
 
         if self.update(ann) {
@@ -821,6 +833,7 @@ impl Router {
         let mut actions = Vec::new();
 
         if self.refresh || self.do_root1 || self.do_root2 || self_info_parent != best_parent {
+            self.counters.fix_changes.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 "fix: entering change block: refresh={} do_root1={} do_root2={} parent_changed={} best_parent={:?} best_root={:?}",
                 self.refresh, self.do_root1, self.do_root2,
@@ -1158,6 +1171,7 @@ impl Router {
 
     /// Handle outbound traffic (from local application).
     pub fn send_traffic(&mut self, mut tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+        self.counters.traffic_out.fetch_add(1, Ordering::Relaxed);
         // Direct-peer shortcut: when the destination is a node we already have a
         // link to, hand the packet straight to that link instead of discovering a
         // path for it first. Saves a full lookup round trip on the first packet.
@@ -1253,6 +1267,7 @@ impl Router {
 
     /// Handle incoming traffic from a peer.
     pub fn handle_traffic(&mut self, tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+        self.counters.traffic_in.fetch_add(1, Ordering::Relaxed);
         self.route_traffic(tr)
     }
 
@@ -1355,6 +1370,7 @@ impl Router {
 
     /// Handle incoming lookup from a peer.
     pub fn handle_lookup(&mut self, peer_key: &PublicKey, lookup: &wire::PathLookup) -> Vec<RouterAction> {
+        self.counters.lookup_in.fetch_add(1, Ordering::Relaxed);
         tracing::debug!("Received lookup from {:?} for dest {:?} (source={:?})",
             hex::encode(&peer_key[..8]), hex::encode(&lookup.dest[..8]), hex::encode(&lookup.source[..8]));
         if !self.blooms.is_on_tree(peer_key) {
@@ -1431,6 +1447,7 @@ impl Router {
 
     /// Handle incoming path notify from a peer.
     pub fn handle_notify(&mut self,peer_key: &PublicKey, notify: &wire::PathNotify) -> Vec<RouterAction> {
+        self.counters.notify_in.fetch_add(1, Ordering::Relaxed);
         self.handle_notify_internal(peer_key, notify)
     }
 
@@ -1479,6 +1496,7 @@ impl Router {
 
     /// Handle incoming path broken from a peer.
     pub fn handle_broken(&mut self, broken: &wire::PathBroken) -> Vec<RouterAction> {
+        self.counters.broken_in.fetch_add(1, Ordering::Relaxed);
         tracing::debug!("PathBroken received: source={} dest={} path={:?}",
             hex::encode(&broken.source[..8]), hex::encode(&broken.dest[..8]), broken.path);
         self.handle_broken_internal(broken)
@@ -1560,6 +1578,7 @@ impl Router {
 
     /// Handle incoming bloom filter from a peer.
     pub fn handle_bloom(&mut self,peer_key: &PublicKey, filter: crate::bloom::BloomFilter) {
+        self.counters.bloom_in.fetch_add(1, Ordering::Relaxed);
         self.blooms.handle_bloom(peer_key, filter);
     }
 }

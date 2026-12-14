@@ -248,11 +248,15 @@ async fn tun_read_loop(device: Arc<AsyncDevice>, rwc: Arc<ReadWriteCloser>) {
     loop {
         match device.recv(&mut buf).await {
             Ok(n) if n > 0 => {
+                rwc.record_tun_rx();
                 if let Err(e) = rwc.write(&buf[..n]).await {
                     tracing::trace!("Unable to send packet to network: {}", e);
                 }
             }
-            Ok(_) => continue,
+            Ok(_) => {
+                rwc.record_tun_rx_zero();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             Err(e) => {
                 tracing::error!("TUN read error: {}", e);
                 return;
@@ -310,6 +314,7 @@ async fn tun_write_loop(device: Arc<AsyncDevice>, rwc: Arc<ReadWriteCloser>) {
                 tracing::debug!("TUN write {} bytes, version={:#x}", packet.len(), packet[0] >> 4);
                 if let Err(e) = device.send(packet).await {
                     if is_tun_write_overflow(&e) {
+                        rwc.record_tun_tx_overflow();
                         // Drop on overflow: better to lose some packets under load
                         // than to stop delivering traffic entirely.
                         dropped_since_log += 1;
@@ -328,6 +333,7 @@ async fn tun_write_loop(device: Arc<AsyncDevice>, rwc: Arc<ReadWriteCloser>) {
                     tracing::error!("TUN write error: {}", e);
                     return;
                 }
+                rwc.record_tun_tx();
             }
             Err(e) => {
                 tracing::error!("Exiting TUN write loop due to RWC read error: {}", e);

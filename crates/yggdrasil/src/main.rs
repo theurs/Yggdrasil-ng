@@ -1059,6 +1059,7 @@ fn print_ctl_commands() {
     println!("    list, getSelf, getPeers, getTree, getPaths, getSessions, getTUN, getMulticastInterfaces");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
+    println!("    getDump [seconds=1]  (1s CPU, thread, frame/s & router activity dump)");
     println!("  Peer management:");
     println!("    addPeer uri=<URI>, removePeer uri=<URI>");
     println!("  Remote queries:");

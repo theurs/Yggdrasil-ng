@@ -25,7 +25,7 @@ This project aims to provide a lightweight, self-arranging, and secure mesh netw
 - Automatic public peer manager (`[auto_peers]`, selects low-latency stable public peers with disk caching and anti-flapping cooldown)
 - Built-in P2P NAT traversal (`[jumper]`, native internal signaling + `yggdrasil-jumper` v0.4 QUIC compatibility)
 - Size-capped log writer (`--logto`, trims 1 MB → 512 KB, never keeps the file locked)
-- Admin socket API (getSelf, getPeers, getTree, getPaths, getSessions, addPeer, removePeer, etc.)
+- Admin socket API (getSelf, getPeers, getTree, getPaths, getSessions, getDump, addPeer, removePeer, etc.)
 - Single binary for daemon and control commands (no separate `yggdrasilctl`)
 - Windows service support (runs as `yggdrasil-ng` service via SCM)
 - UniFFI bindings for Android
@@ -163,6 +163,11 @@ yggdrasil getPeers
 
 # View routing table (spanning tree)
 yggdrasil getTree
+
+# 1-second diagnostic dump (CPU, frames/s, queue depth, CoDel drops)
+yggdrasil getDump
+# Longer sample, raw JSON:
+yggdrasil -j getDump seconds=3
 ```
 
 **Supported commands:**
@@ -174,6 +179,7 @@ yggdrasil getTree
 - `getPaths` - Show cached paths to remote destinations
 - `getSessions` - Show active encrypted sessions
 - `getTUN` - Show TUN adapter status
+- `getDump [seconds=N]` - Diagnostic dump: samples counters in ironwood and yggdrasil, per-peer queue depth, table sizes, tokio metrics, and process CPU (per-OS-thread on Linux) over N seconds (default `1`, clamped to 0.1–10s)
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
 *Remote queries:*

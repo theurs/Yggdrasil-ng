@@ -261,6 +261,122 @@ pub async fn run_ctl(
             }
         }
 
+        "getdump" => {
+            let sample_secs = response.get("sample_secs").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let cpu_pct = response
+                .pointer("/cpu/process_core_pct")
+                .and_then(|v| v.as_f64())
+                .map(|p| format!("{:.1}% of 1 core", p))
+                .unwrap_or_else(|| "n/a".into());
+            let workers = response.pointer("/tokio/workers").and_then(|v| v.as_u64()).unwrap_or(0);
+            let tasks = response.pointer("/tokio/alive_tasks").and_then(|v| v.as_u64()).unwrap_or(0);
+            let qdepth = response.pointer("/tokio/global_queue_depth").and_then(|v| v.as_u64()).unwrap_or(0);
+            println!("Diagnostic dump ({:.2}s sample):", sample_secs);
+            println!("  Process CPU: {}  |  Tokio: {} workers, {} alive tasks, global_queue={}",
+                cpu_pct, workers, tasks, qdepth);
+
+            if let Some(threads) = response.pointer("/cpu/threads").and_then(|v| v.as_array()) {
+                if !threads.is_empty() {
+                    let active: Vec<String> = threads
+                        .iter()
+                        .filter_map(|t| {
+                            let pct = t.get("cpu_pct")?.as_f64()?;
+                            if pct >= 0.2 {
+                                Some(format!("{}({})={:.1}%", json_str(t, "name"), json_u64(t, "tid"), pct))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !active.is_empty() {
+                        println!("  Busy threads: {}", active.join(", "));
+                    }
+                }
+            }
+
+            if let Some(st) = response.get("state") {
+                println!(
+                    "  State: tree={} peers={} paths={}(broken={}) lookups={} unresp={} sessions={} deliv_q={} fw_flows={} rwc_keys={}",
+                    json_u64(st, "tree_nodes"),
+                    json_u64(st, "routing_peers"),
+                    json_u64(st, "path_cache"),
+                    json_u64(st, "broken_paths"),
+                    json_u64(st, "pending_lookups"),
+                    json_u64(st, "unresponded_peers"),
+                    json_u64(st, "sessions"),
+                    format_bytes(st.get("delivery_queue_bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+                    json_u64(st, "fw_conntrack"),
+                    json_u64(st, "rwc_key_store"),
+                );
+            }
+
+            if let Some(r) = response.get("rates_per_sec").and_then(|v| v.as_object()) {
+                println!("\n  Rates (/sec):");
+                let rate_f = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                println!(
+                    "    Wire: frames_in={:.1} empty_frames={:.1} keepalive_in={:.1} traffic_in={:.1} traffic_out={:.1}",
+                    rate_f("frames_in"), rate_f("empty_frames_in"), rate_f("keepalive_in"),
+                    rate_f("traffic_in"), rate_f("traffic_out"),
+                );
+                println!(
+                    "    Router: announce={:.1}(acc={:.1}) bloom={:.1} lookup={:.1} notify={:.1} broken={:.1} maint={:.1} fix={:.1} codel_drop={:.1}",
+                    rate_f("announce_in"), rate_f("announce_accepted"), rate_f("bloom_in"),
+                    rate_f("lookup_in"), rate_f("notify_in"), rate_f("broken_in"),
+                    rate_f("maint_passes"), rate_f("fix_changes"), rate_f("codel_drops"),
+                );
+                println!(
+                    "    Session: init_in={:.1} ack_in={:.1} traffic_in={:.1} init_sent={:.1} decrypt_fail={:.1}",
+                    rate_f("session_init_in"), rate_f("session_ack_in"),
+                    rate_f("session_traffic_in"), rate_f("session_init_sent"),
+                    rate_f("session_decrypt_fail"),
+                );
+                println!(
+                    "    TUN/FW: tun_rx={:.1} tun_zero={:.1} tun_tx={:.1} tun_ovf={:.1} fw_chk={:.1} fw_drop={:.1} proto_in={:.1} proto_out={:.1}",
+                    rate_f("tun_rx_packets"), rate_f("tun_rx_zero"), rate_f("tun_tx_packets"),
+                    rate_f("tun_tx_overflow"), rate_f("fw_checked"), rate_f("fw_dropped"),
+                    rate_f("proto_in"), rate_f("proto_out"),
+                );
+            }
+
+            if let Some(peers) = response.get("peers").and_then(|v| v.as_array()) {
+                if !peers.is_empty() {
+                    println!("\n  Active peers:");
+                    let header = vec![
+                        "URI", "Dir", "Latency", "RX/s", "TX/s", "RX Fr/s", "TX Fr/s", "Q Pkts", "Q Bytes", "CoDel/s",
+                    ];
+                    let rows: Vec<Vec<String>> = peers
+                        .iter()
+                        .map(|p| {
+                            let dir = if p.get("inbound").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                "In"
+                            } else {
+                                "Out"
+                            };
+                            let lat = p.get("latency_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let rx_b = p.get("rx_rate_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let tx_b = p.get("tx_rate_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let rx_f = p.get("rx_frames_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let tx_f = p.get("tx_frames_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            let cd = p.get("codel_drops_sec").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            vec![
+                                json_str(p, "uri"),
+                                dir.into(),
+                                if lat > 0.0 { format!("{:.1}ms", lat) } else { "-".into() },
+                                format_bytes(rx_b),
+                                format_bytes(tx_b),
+                                format!("{:.1}", rx_f),
+                                format!("{:.1}", tx_f),
+                                json_u64(p, "queue_packets"),
+                                format_bytes(p.get("queue_bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+                                format!("{:.1}", cd),
+                            ]
+                        })
+                        .collect();
+                    print_table_flex(&header, &rows, 0);
+                }
+            }
+        }
+
         _ => {
             println!("{}", serde_json::to_string_pretty(response)?);
         }

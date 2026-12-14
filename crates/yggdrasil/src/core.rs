@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -24,10 +25,31 @@ const TYPE_SESSION_PROTO: u8 = 0x02;
 /// Filled in after Core and RWC are both created.
 pub type PathNotifySlot = Arc<std::sync::Mutex<Option<Arc<ReadWriteCloser>>>>;
 
+#[derive(Default)]
+pub(crate) struct CoreCounters {
+    pub tun_rx_packets: AtomicU64,
+    pub tun_rx_zero: AtomicU64,
+    pub tun_tx_packets: AtomicU64,
+    pub tun_tx_overflow: AtomicU64,
+    pub proto_in: AtomicU64,
+    pub proto_out: AtomicU64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CoreCounterSnapshot {
+    pub tun_rx_packets: u64,
+    pub tun_rx_zero: u64,
+    pub tun_tx_packets: u64,
+    pub tun_tx_overflow: u64,
+    pub proto_in: u64,
+    pub proto_out: u64,
+}
+
 /// Core wraps an ironwood EncryptedPacketConn with session type handling
 /// and TCP link management.
 pub struct Core {
     pub(crate) inner: Arc<EncryptedPacketConn>,
+    pub(crate) counters: Arc<CoreCounters>,
     pub(crate) links: Mutex<Links>,
     pub(crate) active_links: ActiveLinks,
     pub(crate) signing_key: SigningKey,
@@ -119,8 +141,11 @@ impl Core {
         let (proto_tx, mut proto_rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
         let proto_handler = ProtoHandler::new(proto_tx.clone());
 
+        let counters = Arc::new(CoreCounters::default());
+
         // Spawn proto sender task
         let inner_clone = inner.clone();
+        let counters_out = counters.clone();
         let cancel_proto_out = cancel.clone();
         tokio::spawn(async move {
             loop {
@@ -128,6 +153,7 @@ impl Core {
                     _ = cancel_proto_out.cancelled() => break,
                     item = proto_rx.recv() => {
                         let Some((addr, msg)) = item else { break };
+                        counters_out.proto_out.fetch_add(1, Ordering::Relaxed);
                         // Prepend TYPE_SESSION_PROTO byte
                         let mut full_msg = Vec::with_capacity(1 + msg.len());
                         full_msg.push(TYPE_SESSION_PROTO);
@@ -143,6 +169,7 @@ impl Core {
 
         let core = Arc::new(Self {
             inner,
+            counters,
             links: Mutex::new(Links::new(active_links.clone())),
             active_links,
             signing_key: signing_key.clone(),
@@ -218,6 +245,7 @@ impl Core {
                     return Ok((1..n, addr));
                 }
                 TYPE_SESSION_PROTO => {
+                    self.counters.proto_in.fetch_add(1, Ordering::Relaxed);
                     // Hand the message off to the proto task. This must never
                     // block: proto handling talks to the router actor and can
                     // wait on session setup, while this loop is the only source
@@ -593,6 +621,36 @@ impl Core {
     /// Get a diagnostic snapshot of internal routing state.
     pub async fn get_debug_snapshot(&self) -> ironwood::DebugSnapshot {
         self.inner.get_debug_snapshot().await
+    }
+
+    pub fn counters_snapshot(&self) -> CoreCounterSnapshot {
+        CoreCounterSnapshot {
+            tun_rx_packets: self.counters.tun_rx_packets.load(Ordering::Relaxed),
+            tun_rx_zero: self.counters.tun_rx_zero.load(Ordering::Relaxed),
+            tun_tx_packets: self.counters.tun_tx_packets.load(Ordering::Relaxed),
+            tun_tx_overflow: self.counters.tun_tx_overflow.load(Ordering::Relaxed),
+            proto_in: self.counters.proto_in.load(Ordering::Relaxed),
+            proto_out: self.counters.proto_out.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn diag_counters(&self) -> ironwood::EncryptedDiagSnapshot {
+        self.inner.diag_counters()
+    }
+
+    pub async fn get_peer_diag(&self) -> Vec<ironwood::PeerDiagInfo> {
+        self.inner.get_peer_diag().await
+    }
+
+    pub async fn rwc_diag_stats(&self) -> Option<crate::ipv6rwc::RwcDiagStats> {
+        let rwc = {
+            let slot = self.path_notify_slot.lock().unwrap();
+            slot.clone()
+        };
+        match rwc {
+            Some(rwc) => Some(rwc.diag_stats().await),
+            None => None,
+        }
     }
 
     /// Count how many on-tree peers' bloom filters cover the given destination key.

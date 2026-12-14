@@ -194,6 +194,8 @@ pub(crate) struct PacketQueue {
     quantum: u64,
     /// CoDel AQM state (evaluated at dequeue).
     codel: Codel,
+    /// Total packets dropped by CoDel AQM.
+    codel_drops: u64,
 }
 
 impl PacketQueue {
@@ -215,6 +217,7 @@ impl PacketQueue {
             max_bytes_per_flow: quantum * DEFAULT_PACKET_QUEUE_PER_FLOW_MULTIPLIER,
             quantum,
             codel: Codel::default(),
+            codel_drops: 0,
         }
     }
 
@@ -465,6 +468,7 @@ impl PacketQueue {
             } else {
                 while self.codel.dropping && self.codel.drop_next.map_or(false, |dn| now >= dn) {
                     self.codel.count += 1;
+                    self.codel_drops += 1;
                     info = self.pop_info(); // previous packet is dropped here
                     drop = self.codel_should_drop(&info, now);
                     if !drop {
@@ -485,6 +489,7 @@ impl PacketQueue {
                     .first_above_time
                     .map_or(false, |fat| signed_nanos(now, fat) >= interval_ns))
         {
+            self.codel_drops += 1;
             info = self.pop_info(); // current packet is dropped
             let _ = self.codel_should_drop(&info, now);
             self.codel.dropping = true;
@@ -547,6 +552,16 @@ impl PacketQueue {
     /// Get the total queued bytes.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Get the total queued packets.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Get the total packets dropped by CoDel AQM.
+    pub fn codel_drops(&self) -> u64 {
+        self.codel_drops
     }
 }
 
@@ -668,6 +683,7 @@ mod tests {
             "CoDel should drop under a persistent standing queue (returned {returned})"
         );
         assert!(q.codel.count > 0, "CoDel should have entered the dropping state");
+        assert!(q.codel_drops() > 0, "CoDel drop counter must increment");
     }
 
     /// A queue with a large (1 MB) quantum: byte caps are far out of reach, so

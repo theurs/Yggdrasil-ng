@@ -9,7 +9,7 @@
 //! - `read_from()` receives delivered traffic via an mpsc channel.
 //! - `write_to()` sends traffic to the router actor for routing.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +22,8 @@ use crate::bloom::BloomFilter;
 use crate::config::Config;
 use crate::crypto::{Crypto, PublicKey};
 use crate::peers::{
-    dispatch_actions, peer_reader, peer_writer, LastWrite, PeerMessage, Peers, ReadDeadline, SigReqSent,
+    dispatch_actions, peer_reader, peer_writer, LastWrite, PeerDiagInfo, PeerMessage, Peers,
+    ReadDeadline, SigReqSent,
 };
 use crate::router::{PeerEntry, PeerId, Router, RouterAction, RouterAnnounce};
 use crate::traffic::{DeliveryQueue, TrafficPacket};
@@ -560,6 +561,72 @@ async fn handle_router_msg(
 }
 
 // ---------------------------------------------------------------------------
+// Diagnostic counters
+// ---------------------------------------------------------------------------
+
+/// Atomic counters incremented on router/peer hot paths for diagnostics.
+#[derive(Default)]
+pub(crate) struct IronwoodCounters {
+    pub frames_in: AtomicU64,
+    pub empty_frames_in: AtomicU64,
+    pub keepalive_in: AtomicU64,
+    pub sig_req_in: AtomicU64,
+    pub sig_res_in: AtomicU64,
+    pub announce_in: AtomicU64,
+    pub announce_accepted: AtomicU64,
+    pub bloom_in: AtomicU64,
+    pub lookup_in: AtomicU64,
+    pub notify_in: AtomicU64,
+    pub broken_in: AtomicU64,
+    pub traffic_in: AtomicU64,
+    pub traffic_out: AtomicU64,
+    pub maint_passes: AtomicU64,
+    pub fix_changes: AtomicU64,
+}
+
+/// Snapshot of ironwood routing/wire counters.
+#[derive(Clone, Debug, Default)]
+pub struct IronwoodCounterSnapshot {
+    pub frames_in: u64,
+    pub empty_frames_in: u64,
+    pub keepalive_in: u64,
+    pub sig_req_in: u64,
+    pub sig_res_in: u64,
+    pub announce_in: u64,
+    pub announce_accepted: u64,
+    pub bloom_in: u64,
+    pub lookup_in: u64,
+    pub notify_in: u64,
+    pub broken_in: u64,
+    pub traffic_in: u64,
+    pub traffic_out: u64,
+    pub maint_passes: u64,
+    pub fix_changes: u64,
+}
+
+impl IronwoodCounters {
+    pub fn snapshot(&self) -> IronwoodCounterSnapshot {
+        IronwoodCounterSnapshot {
+            frames_in: self.frames_in.load(Ordering::Relaxed),
+            empty_frames_in: self.empty_frames_in.load(Ordering::Relaxed),
+            keepalive_in: self.keepalive_in.load(Ordering::Relaxed),
+            sig_req_in: self.sig_req_in.load(Ordering::Relaxed),
+            sig_res_in: self.sig_res_in.load(Ordering::Relaxed),
+            announce_in: self.announce_in.load(Ordering::Relaxed),
+            announce_accepted: self.announce_accepted.load(Ordering::Relaxed),
+            bloom_in: self.bloom_in.load(Ordering::Relaxed),
+            lookup_in: self.lookup_in.load(Ordering::Relaxed),
+            notify_in: self.notify_in.load(Ordering::Relaxed),
+            broken_in: self.broken_in.load(Ordering::Relaxed),
+            traffic_in: self.traffic_in.load(Ordering::Relaxed),
+            traffic_out: self.traffic_out.load(Ordering::Relaxed),
+            maint_passes: self.maint_passes.load(Ordering::Relaxed),
+            fix_changes: self.fix_changes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PacketConnImpl
 // ---------------------------------------------------------------------------
 
@@ -575,6 +642,8 @@ pub struct PacketConnImpl {
     pub(crate) router_handle: RouterHandle,
     /// The peer manager (shared with peer tasks).
     peers: Arc<Mutex<Peers>>,
+    /// Diagnostic counters shared with router and peer tasks.
+    counters: Arc<IronwoodCounters>,
     /// Delivery queue for receive buffering with backpressure.
     delivery_queue: Arc<DeliveryQueue>,
     /// Inbound traffic channel (reader side).
@@ -593,6 +662,7 @@ impl PacketConnImpl {
         let crypto = Crypto::new(secret.clone());
         let pub_key = crypto.public_key;
         let router = Router::new(crypto, &config);
+        let counters = router.counters.clone();
         let peers = Arc::new(Mutex::new(Peers::new()));
         let delivery_queue = DeliveryQueue::new(config.peer_max_message_size);
         let (traffic_tx, traffic_rx) = mpsc::channel(RECV_CHANNEL_SIZE);
@@ -621,6 +691,7 @@ impl PacketConnImpl {
             config,
             router_handle,
             peers,
+            counters,
             delivery_queue,
             traffic_rx: Mutex::new(traffic_rx),
             closed: AtomicBool::new(false),
@@ -718,6 +789,8 @@ impl crate::types::PacketConn for PacketConnImpl {
         let port = handle.port;
         let traffic_queue = handle.traffic_queue.clone();
         let traffic_notify = handle.traffic_notify.clone();
+        let rx_frames = handle.rx_frames.clone();
+        let tx_frames = handle.tx_frames.clone();
 
         // Register with router actor and wait for completion.
         // This ensures the peer is in the router before the reader starts.
@@ -765,6 +838,7 @@ impl crate::types::PacketConn for PacketConnImpl {
             read_deadline.clone(),
             last_write.clone(),
             sig_req_sent.clone(),
+            tx_frames,
             writer_cancel,
         ));
 
@@ -785,6 +859,8 @@ impl crate::types::PacketConn for PacketConnImpl {
             read_deadline,
             last_write,
             sig_req_sent,
+            self.counters.clone(),
+            rx_frames,
         )
         .await;
 
@@ -957,6 +1033,16 @@ impl PacketConnImpl {
         self.router_handle
             .query_debug_snapshot(delivery_queue_bytes)
             .await
+    }
+
+    /// Snapshot of ironwood atomic counters.
+    pub fn counters_snapshot(&self) -> IronwoodCounterSnapshot {
+        self.counters.snapshot()
+    }
+
+    /// Per-peer frame counters and queue depth.
+    pub async fn get_peer_diag(&self) -> Vec<PeerDiagInfo> {
+        Peers::get_peer_diag(&self.peers).await
     }
 
     /// Get routing peer keys (direct neighbors in spanning tree).
