@@ -1,0 +1,198 @@
+#!/bin/sh
+set -eu
+
+REPO="${YGG_REPO:-theurs/Yggdrasil-ng}"
+ACTION="${1:-latest}"
+
+BIN_PATH="/usr/bin/yggdrasil"
+INIT_PATH="/etc/init.d/yggdrasil"
+CONF_DIR="/etc/yggdrasil"
+CONF_PATH="$CONF_DIR/yggdrasil.toml"
+CACHE_RAM="/tmp/yggdrasil-auto-peers.json"
+CACHE_FLASH="$CONF_DIR/auto_peers.json"
+
+log() {
+    echo "[yggdrasil-openwrt] $*"
+}
+
+die() {
+    echo "[yggdrasil-openwrt] ERROR: $*" >&2
+    exit 1
+}
+
+if [ "$(id -u)" -ne 0 ]; then
+    die "run as root"
+fi
+
+if [ "$ACTION" = "uninstall" ]; then
+    if [ -x "$INIT_PATH" ]; then
+        "$INIT_PATH" stop >/dev/null 2>&1 || true
+        "$INIT_PATH" disable >/dev/null 2>&1 || true
+    fi
+    rm -f "$INIT_PATH" "$BIN_PATH" "$CACHE_RAM"
+    log "Removed binary and init script. Config kept in $CONF_DIR"
+    exit 0
+fi
+
+detect_arch() {
+    if [ -f /etc/openwrt_release ]; then
+        dist_arch=$(sed -n "s/^DISTRIB_ARCH=['\"]\([^'\"]*\)['\"].*/\1/p" /etc/openwrt_release | head -n1)
+        case "$dist_arch" in
+            x86_64*)                    echo "amd64"; return ;;
+            aarch64*|arm64*)            echo "arm64"; return ;;
+            arm_cortex*|arm_v7*|armv7*) echo "armhf"; return ;;
+            arm_*|armv6*)               echo "armv6"; return ;;
+            i386*|i686*)                echo "i686"; return ;;
+            mips64el*)                  echo "mips64el"; return ;;
+            mips64*)                    echo "mips64"; return ;;
+            mipsel*)                    echo "mipsel"; return ;;
+            mips*)                      echo "mips"; return ;;
+        esac
+    fi
+
+    mach=$(uname -m)
+    case "$mach" in
+        x86_64|amd64)       echo "amd64" ;;
+        aarch64|arm64)      echo "arm64" ;;
+        armv7*)             echo "armhf" ;;
+        armv6*|arm*)        echo "armv6" ;;
+        i386|i686)          echo "i686" ;;
+        mips64|mips)
+            endian=$(dd if=/bin/busybox bs=1 skip=5 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')
+            if [ "$mach" = "mips64" ]; then
+                [ "$endian" = "1" ] && echo "mips64el" || echo "mips64"
+            else
+                [ "$endian" = "1" ] && echo "mipsel" || echo "mips"
+            fi
+            ;;
+        *) die "unsupported architecture: $mach" ;;
+    esac
+}
+
+download_file() {
+    url="$1"
+    dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$dest" "$url"
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -O "$dest" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$dest" "$url"
+    else
+        die "no curl, uclient-fetch or wget found"
+    fi
+}
+
+ensure_tun() {
+    [ -c /dev/net/tun ] && return 0
+    modprobe tun 2>/dev/null || true
+    [ -c /dev/net/tun ] && return 0
+
+    log "Installing kmod-tun..."
+    if command -v apk >/dev/null 2>&1; then
+        apk update && apk add kmod-tun
+    elif command -v opkg >/dev/null 2>&1; then
+        opkg update && opkg install kmod-tun
+    else
+        die "/dev/net/tun missing and neither apk nor opkg found"
+    fi
+    modprobe tun 2>/dev/null || true
+    [ -c /dev/net/tun ] || die "/dev/net/tun still unavailable after kmod-tun install"
+}
+
+ARCH=$(detect_arch)
+if [ "$ACTION" = "latest" ]; then
+    URL="https://github.com/$REPO/releases/latest/download/yggdrasil-$ARCH"
+else
+    URL="https://github.com/$REPO/releases/download/$ACTION/yggdrasil-$ARCH"
+fi
+
+ensure_tun
+
+TMP_BIN="/tmp/yggdrasil.new.$$"
+trap 'rm -f "$TMP_BIN"' EXIT
+
+log "Downloading $URL..."
+download_file "$URL" "$TMP_BIN" || die "download failed: $URL"
+chmod 0755 "$TMP_BIN"
+VER_OUT=$("$TMP_BIN" -v 2>/dev/null) || die "downloaded binary failed to run (-v)"
+log "Verified binary: $VER_OUT ($ARCH)"
+
+if [ -x "$INIT_PATH" ]; then
+    "$INIT_PATH" stop >/dev/null 2>&1 || true
+fi
+
+mv "$TMP_BIN" "$BIN_PATH"
+trap - EXIT
+
+mkdir -p "$CONF_DIR"
+chmod 0750 "$CONF_DIR"
+if [ ! -f "$CONF_PATH" ]; then
+    (umask 077; "$BIN_PATH" --genconf="$CONF_PATH" --no-replace)
+    chmod 0600 "$CONF_PATH"
+    log "Generated config at $CONF_PATH"
+else
+    TMP_BAK="/tmp/yggdrasil.toml.bak.$$"
+    cp -p "$CONF_PATH" "$TMP_BAK"
+    if (umask 077; "$BIN_PATH" --normalize="$TMP_BAK" > "$CONF_PATH.new"); then
+        chmod 0600 "$CONF_PATH.new"
+        mv "$CONF_PATH.new" "$CONF_PATH"
+        log "Normalized existing config at $CONF_PATH"
+    else
+        rm -f "$CONF_PATH.new"
+        log "WARNING: failed to normalize config, kept existing $CONF_PATH"
+    fi
+    rm -f "$TMP_BAK"
+fi
+
+cat << 'EOF' > "$INIT_PATH"
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/yggdrasil
+CONF=/etc/yggdrasil/yggdrasil.toml
+CACHE_RAM=/tmp/yggdrasil-auto-peers.json
+CACHE_FLASH=/etc/yggdrasil/auto_peers.json
+
+start_service() {
+    mkdir -p /etc/yggdrasil
+    chmod 0750 /etc/yggdrasil
+
+    if [ ! -f "$CONF" ]; then
+        (umask 077; "$PROG" --genconf="$CONF" --no-replace)
+        chmod 0600 "$CONF"
+    fi
+
+    if [ -f "$CACHE_FLASH" ] && [ ! -f "$CACHE_RAM" ]; then
+        cp -p "$CACHE_FLASH" "$CACHE_RAM" 2>/dev/null || true
+    fi
+
+    procd_open_instance
+    procd_set_param command "$PROG" -c "$CONF" --peers-cache "$CACHE_RAM"
+    procd_set_param file "$CONF"
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+stop_service() {
+    if [ -f "$CACHE_RAM" ]; then
+        if [ ! -f "$CACHE_FLASH" ] || ! cmp -s "$CACHE_RAM" "$CACHE_FLASH" 2>/dev/null; then
+            (umask 077; cp "$CACHE_RAM" "$CACHE_FLASH.tmp" && mv "$CACHE_FLASH.tmp" "$CACHE_FLASH") 2>/dev/null || true
+        fi
+    fi
+}
+EOF
+chmod 0755 "$INIT_PATH"
+
+"$INIT_PATH" enable
+"$INIT_PATH" start
+
+sleep 2
+log "Status:"
+"$BIN_PATH" getSelf || true
+log "Done. Logs: logread -e yggdrasil | Peers: yggdrasil getPeers"

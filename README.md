@@ -86,6 +86,31 @@ sudo cp target/release/yggdrasil /usr/local/bin/
 cargo install --path crates/yggdrasil
 ```
 
+## OpenWrt (routers)
+
+Prebuilt binaries are published for `amd64`, `arm64`, `armhf`, `armv6`, `i686`, and MIPS (`mips`, `mipsel`, `mips64`, `mips64el`). On the router (as root) run:
+
+```sh
+uclient-fetch -qO- https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh
+```
+
+The installer auto-detects the router architecture (including `aarch64` → `arm64` and MIPS endianness), installs `kmod-tun` if needed (`apk` or `opkg`), downloads and verifies the binary, generates or normalizes `/etc/yggdrasil/yggdrasil.toml`, and installs a `procd` service (`/etc/init.d/yggdrasil`). The auto-peers cache lives in RAM (`/tmp/yggdrasil-auto-peers.json`) and is saved to flash only on a clean stop/reboot, sparing the flash from constant writes.
+
+Updates and removal:
+
+```sh
+# update to the latest release
+uclient-fetch -qO- https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh
+
+# install a specific version
+uclient-fetch -qO- https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh -s -- v0.3.4
+
+# uninstall (config in /etc/yggdrasil is kept)
+uclient-fetch -qO- https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh -s -- uninstall
+```
+
+After installation edit `/etc/yggdrasil/yggdrasil.toml` to add peers, then check status with `yggdrasil getSelf`, `yggdrasil getPeers`, and `logread -e yggdrasil`.
+
 ## Container Image
 
 Release container images are available from GitHub Container Registry.
