@@ -1495,10 +1495,10 @@ async fn wrap_incoming(
     }
 }
 
-/// Dial a TCP-based peer (tcp/tls/ws/wss): TCP connect, then an optional TLS
-/// handshake (tls/wss) and an optional WebSocket handshake (ws/wss), producing
-/// a ready `Stream`.
-async fn dial_stream(
+/// Dial a TCP-based peer (tcp/tls/ws/wss): resolves DNS first, times only the
+/// winning TCP connect (1-RTT, excluding DNS and TLS/WS upgrades), then runs
+/// any TLS/WebSocket handshake.
+async fn dial_stream_measured(
     target: &str,
     host: &str,
     port: u16,
@@ -1506,14 +1506,50 @@ async fn dial_stream(
     sni: Option<&str>,
     tls_connector: Option<&TlsConnector>,
     use_ws: bool,
-) -> Result<Stream, String> {
+) -> Result<(Stream, u64), String> {
     #[cfg(not(feature = "ws"))]
     let _ = (port, path, use_ws); // ws:// and wss:// are rejected at add_peer() time
 
-    let stream = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(target))
-        .await
-        .map_err(|_| "Connection timed out".to_string())?
-        .map_err(|e| format!("Failed to connect: {}", e))?;
+    let addrs: Vec<SocketAddr> = if let Ok(sa) = target.parse::<SocketAddr>() {
+        vec![sa]
+    } else {
+        tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host(target))
+            .await
+            .map_err(|_| "Connection timed out".to_string())?
+            .map_err(|e| format!("Failed to connect: {}", e))?
+            .collect()
+    };
+    if addrs.is_empty() {
+        return Err("Failed to connect: no address resolved".to_string());
+    }
+
+    let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT;
+    let mut connected: Option<(TcpStream, u64)> = None;
+    let mut last_err = "Connection timed out".to_string();
+
+    for addr in &addrs {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let per_addr = if addrs.len() > 1 {
+            remaining.min(Duration::from_millis(2500))
+        } else {
+            remaining
+        };
+        let rtt_start = Instant::now();
+        match tokio::time::timeout(per_addr, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                let rtt_ms = rtt_start.elapsed().as_millis().max(1) as u64;
+                connected = Some((s, rtt_ms));
+                break;
+            }
+            Ok(Err(e)) => last_err = format!("Failed to connect: {}", e),
+            Err(_) => last_err = "Connection timed out".to_string(),
+        }
+    }
+
+    let (stream, connect_rtt_ms) = connected.ok_or(last_err)?;
     stream.set_nodelay(true).ok();
     #[cfg(feature = "ws")]
     let remote_addr = stream
@@ -1548,9 +1584,9 @@ async fn dial_stream(
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
-            return Ok(Stream::Ws(ws));
+            return Ok((Stream::Ws(ws), connect_rtt_ms));
         }
-        Ok(Stream::TlsClient(tls_stream))
+        Ok((Stream::TlsClient(tls_stream), connect_rtt_ms))
     } else {
         #[cfg(feature = "ws")]
         if use_ws {
@@ -1560,9 +1596,9 @@ async fn dial_stream(
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
-            return Ok(Stream::Ws(ws));
+            return Ok((Stream::Ws(ws), connect_rtt_ms));
         }
-        Ok(Stream::Tcp(stream))
+        Ok((Stream::Tcp(stream), connect_rtt_ms))
     }
 }
 
@@ -1741,8 +1777,12 @@ pub(crate) fn validate_listen_uri(addr: &str) -> Result<(), String> {
     parse_listen_target(addr).map(|_| ())
 }
 
-/// Dial an outbound peer URI (tcp/tls/ws/wss/quic) using the core's current TLS config.
-pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, String> {
+/// Dial an outbound peer URI (tcp/tls/ws/wss/quic) and also return a clean 1-RTT
+/// network latency measurement in milliseconds (TCP connect or QUIC RTT).
+pub(crate) async fn dial_uri_stream_measured(
+    uri: &str,
+    core: &Core,
+) -> Result<(Stream, u64), String> {
     #[cfg_attr(not(feature = "quic"), allow(unused_variables))]
     let (url, use_tls, use_ws, use_quic, host, port, options) = parse_peer_target(uri)?;
     let target = format!("{}:{}", host, port);
@@ -1750,9 +1790,9 @@ pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, St
     #[cfg(feature = "quic")]
     if use_quic {
         let quic_client_config = core.tls_client_config.read().await.clone();
-        return quic::quic_connect(&url, options.tls_sni.as_deref(), quic_client_config)
-            .await
-            .map(Stream::Quic);
+        let qs = quic::quic_connect(&url, options.tls_sni.as_deref(), quic_client_config).await?;
+        let rtt_ms = qs.rtt().as_millis().max(1) as u64;
+        return Ok((Stream::Quic(qs), rtt_ms));
     }
 
     let tls_connector = if use_tls {
@@ -1762,7 +1802,7 @@ pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, St
         None
     };
 
-    dial_stream(
+    dial_stream_measured(
         &target,
         &host,
         port,
@@ -1772,6 +1812,11 @@ pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, St
         use_ws,
     )
     .await
+}
+
+/// Dial an outbound peer URI (tcp/tls/ws/wss/quic) using the core's current TLS config.
+pub(crate) async fn dial_uri_stream(uri: &str, core: &Core) -> Result<Stream, String> {
+    dial_uri_stream_measured(uri, core).await.map(|(s, _)| s)
 }
 
 pub(crate) fn parse_uri_options(uri: &str) -> Result<LinkOptions, String> {

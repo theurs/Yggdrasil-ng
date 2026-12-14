@@ -52,6 +52,7 @@ const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
 const OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_PROBE_LIMIT: usize = 6;
 const CACHE_FILENAME: &str = "auto_peers.json";
+const CACHE_VERSION: u32 = 2;
 
 /// Built-in fallback list of public peers (diverse regions and schemes).
 /// Used on cold start or when all remote peer list URLs are unreachable.
@@ -151,6 +152,8 @@ const SEED_PEERS: &[&str] = &[
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PeerCache {
+    #[serde(default)]
+    cache_version: u32,
     #[serde(default)]
     last_fetch_unix: u64,
     #[serde(default)]
@@ -292,9 +295,21 @@ fn scheme_priority(uri: &str, allowed_schemes: &[String]) -> usize {
 }
 
 fn load_cache(path: &Path) -> PeerCache {
-    match std::fs::read_to_string(path) {
+    let mut cache: PeerCache = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => PeerCache::default(),
+    };
+    migrate_cache(&mut cache);
+    cache
+}
+
+fn migrate_cache(cache: &mut PeerCache) {
+    // v2 switches from inflated DNS+TLS+meta probe timing to clean 1-RTT connect timing.
+    if cache.cache_version < CACHE_VERSION {
+        for p in cache.peers.values_mut() {
+            p.rtt_ms = None;
+        }
+        cache.cache_version = CACHE_VERSION;
     }
 }
 
@@ -825,13 +840,10 @@ fn merge_fetched_peers(cache: &mut PeerCache, fetched: Vec<String>) -> usize {
 }
 
 fn effective_peer_rtt(cached: Option<&CachedPeer>, live_latency_ms: f64) -> u64 {
-    let cache_rtt = cached.and_then(|c| c.rtt_ms);
-    let live_rtt = (live_latency_ms > 0.0).then(|| (live_latency_ms * 2.5).round().max(1.0) as u64);
-    match (cache_rtt, live_rtt) {
-        (Some(c), Some(l)) => c.max(l),
-        (Some(c), None) => c,
-        (None, Some(l)) => l,
-        (None, None) => u64::MAX,
+    if live_latency_ms > 0.0 {
+        live_latency_ms.round().max(1.0) as u64
+    } else {
+        cached.and_then(|c| c.rtt_ms).unwrap_or(u64::MAX)
     }
 }
 
@@ -855,7 +867,8 @@ fn pick_slowest_mature_auto_peer(
 }
 
 fn is_significantly_faster(candidate_rtt_ms: u64, current_worst_rtt_ms: u64) -> bool {
-    candidate_rtt_ms.saturating_mul(2).saturating_add(25) <= current_worst_rtt_ms
+    candidate_rtt_ms.saturating_add(20) <= current_worst_rtt_ms
+        && candidate_rtt_ms.saturating_mul(3) <= current_worst_rtt_ms.saturating_mul(2)
 }
 
 fn collect_fast_cached(
@@ -1042,10 +1055,10 @@ async fn probe_candidates(
 
 async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]>), String> {
     let options = links::parse_uri_options(uri)?;
-    let start = Instant::now();
-    let mut stream = tokio::time::timeout(PROBE_TIMEOUT, links::dial_uri_stream(uri, core))
-        .await
-        .map_err(|_| "probe connect timed out".to_string())??;
+    let (mut stream, rtt_ms) =
+        tokio::time::timeout(PROBE_TIMEOUT, links::dial_uri_stream_measured(uri, core))
+            .await
+            .map_err(|_| "probe connect timed out".to_string())??;
 
     let handshake_res = tokio::time::timeout(PROBE_TIMEOUT, async {
         let meta = Metadata::new(core.public_key, 0);
@@ -1101,7 +1114,6 @@ async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]
     .map_err(|_| "probe handshake timed out".to_string())?;
 
     let _ = stream.shutdown().await;
-    let rtt_ms = start.elapsed().as_millis().max(1) as u64;
     handshake_res.map(|pk| (rtt_ms, Some(pk)))
 }
 
@@ -1641,8 +1653,8 @@ mod tests {
     #[test]
     fn upgrade_and_slowest_peer_selection_work_with_hysteresis() {
         assert!(is_significantly_faster(5, 250));
-        assert!(is_significantly_faster(40, 120));
-        assert!(!is_significantly_faster(20, 45)); // 20*2+25 = 65 > 45: avoid churn
+        assert!(is_significantly_faster(60, 106)); // 60+20<=106 and 180<=212
+        assert!(!is_significantly_faster(20, 35)); // 20+20 = 40 > 35: avoid churn
 
         let peers = vec![
             ("tls://fast-new.example:443".to_string(), 5.0, 500),
@@ -1665,6 +1677,28 @@ mod tests {
         let txt = "tls://good.example:443\ntcp://hidden.onion:1234\ntcp://foo.loki:5000\ntls://bar.b32.i2p:1337\n";
         let uris = extract_peer_uris(txt);
         assert_eq!(uris, vec!["tls://good.example:443".to_string()]);
+    }
+
+    #[test]
+    fn cache_v1_migrates_to_v2_and_clears_inflated_rtts() {
+        let mut cache = PeerCache::default();
+        cache.peers.insert(
+            "tls://133.18.201.69:54232".to_string(),
+            CachedPeer {
+                rtt_ms: Some(276),
+                pub_key: Some("abcd".to_string()),
+                last_ok_unix: 100,
+                failures: 0,
+                cooldown_until_unix: 0,
+            },
+        );
+        migrate_cache(&mut cache);
+        assert_eq!(cache.cache_version, CACHE_VERSION);
+        assert_eq!(cache.peers["tls://133.18.201.69:54232"].rtt_ms, None);
+        assert_eq!(
+            cache.peers["tls://133.18.201.69:54232"].pub_key.as_deref(),
+            Some("abcd")
+        );
     }
 }
 

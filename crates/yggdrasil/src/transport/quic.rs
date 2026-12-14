@@ -649,6 +649,10 @@ impl QuicStream {
     pub(crate) fn peer_cert(&self) -> Option<&CertificateDer<'static>> {
         self.peer_cert.as_ref()
     }
+
+    pub(crate) fn rtt(&self) -> Duration {
+        self._connection.rtt()
+    }
 }
 
 impl AsyncRead for QuicStream {
