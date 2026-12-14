@@ -35,9 +35,15 @@ use crate::version::Metadata;
 
 const LOOP_INTERVAL: Duration = Duration::from_secs(10);
 const SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const INITIAL_FETCH_WAIT: Duration = Duration::from_secs(4);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
-const PROBE_CONCURRENCY: usize = 12;
-const PROBE_BATCH_SIZE: usize = 28;
+const PROBE_CONCURRENCY: usize = 24;
+const PROBE_BATCH_SIZE: usize = 48;
+const BG_PROBE_INTERVAL: Duration = Duration::from_secs(20);
+const STALE_PROBE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const STALE_RTT_SECS: u64 = 2 * 60 * 60;
+const UPGRADE_MIN_UPTIME_SECS: f64 = 30.0;
+const UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_COOLDOWN_BASE_SECS: u64 = 30 * 60;
@@ -50,11 +56,65 @@ const CACHE_FILENAME: &str = "auto_peers.json";
 /// Built-in fallback list of public peers (diverse regions and schemes).
 /// Used on cold start or when all remote peer list URLs are unreachable.
 const SEED_PEERS: &[&str] = &[
+    // Japan & East Asia
+    "tls://yg-tyo.magicum.net:32333",
+    "tcp://yg-tyo.magicum.net:32334",
+    "tls://133.18.201.69:54232",
+    "tls://153.120.42.137:54232",
+    "tls://longseason.1200bps.xyz:13122",
+    "tcp://longseason.1200bps.xyz:13121",
+    "tls://koishi.nadeko.net:44442",
+    "tls://marisa.nadeko.net:44442",
+    "tls://satori.nadeko.net:44442",
+    "tls://daiyousei.nadeko.net:44442",
+    "tls://ygg-tw.lxak.net:443",
+    "tcp://ygg-tw.lxak.net:80",
+    "tls://yg-vvo.magicum.net:29331",
+    "tcp://yg-vvo.magicum.net:29330",
+    // South / Southeast Asia & Oceania
+    "tls://asia.deinfra.org:15015",
+    "quic://asia.deinfra.org:15015",
+    "tls://supanadit.com:15021",
+    "quic://supanadit.com:15022",
+    "tls://103.109.234.106:443?key=000000035621c71b5610434589df051aed2688510f904ae79860668dc0fbf182",
+    "tls://159.195.4.143:9001",
+    "tls://yg-syd.magicum.net:23700",
+    "tcp://yg-syd.magicum.net:23701",
+    "tls://yg-mel.magicum.net:23800",
+    "tcp://yg-mel.magicum.net:23801",
+    "tls://syd.joel.net.au:8443",
+    // Americas
+    "tls://ygg-wa.incognet.io:8884",
+    "quic://ygg-wa.incognet.io:8885",
+    "tls://ygg-kcmo.incognet.io:8884",
+    "quic://ygg-kcmo.incognet.io:8885",
+    "tls://ygg-pa.incognet.io:8884",
+    "quic://ygg-pa.incognet.io:8885",
+    "tls://ca.us.ygg.informatics.coop:443?key=0000000023fc6ffb62afb79448aefb0943df2e4472cf08bd489f5407378300a2",
+    "tls://us.laerad.top:54001?key=c81bc11f522837d2def65768a2593e30cdfa65de856fa129f1aa18e55ba3a484",
+    "quic://us.laerad.top:54001?key=c81bc11f522837d2def65768a2593e30cdfa65de856fa129f1aa18e55ba3a484",
+    "tls://mn.us.ygg.triplebit.org:993",
+    "quic://mn.us.ygg.triplebit.org:443",
+    "tls://mo.us.ygg.triplebit.org:993",
+    "quic://mo.us.ygg.triplebit.org:443",
+    "tls://44.234.134.124:443",
+    "tls://192.3.13.16:8118",
+    "quic://yggdrasil-br.dynv6.net:64041",
+    "tcp://yggdrasil-br.dynv6.net:64040",
+    // Middle East & Armenia
+    "tls://jed-peer.ygg.sy.sa:8442",
+    "tls://ryd-peer.ygg.sy.sa:8442",
+    "tls://37.186.113.100:1515",
+    "quic://37.186.113.100:1515",
+    "tcp://37.186.113.100:1514",
+    "wss://ygg-evn-1.wgos.org:443",
     // Russia
     "tls://kursk.cleverfox.org:15015",
     "quic://kursk.cleverfox.org:15015",
     "ws://kursk.cleverfox.org:15016",
     "tcp://ygg-msk-1.averyan.ru:8363",
+    "tls://ygg-msk-1.averyan.ru:8362",
+    "quic://ygg-msk-1.averyan.ru:8364",
     "tls://kem.txlyre.website:14437",
     "quic://kem.txlyre.website:13337",
     "tcp://kem.txlyre.website:1337",
@@ -63,35 +123,28 @@ const SEED_PEERS: &[&str] = &[
     "tls://yg-ovb.magicum.net:32333",
     "tcp://yg-ovb.magicum.net:32332",
     "tcp://45.95.202.21:12403",
-    // Finland
+    "tls://45.95.202.21:443",
+    // Europe
     "tls://dc.txlyre.website:1337",
     "quic://dc.txlyre.website:13371",
     "tcp://dc.txlyre.website:13372",
     "ws://dc.txlyre.website:13370",
-    // Sweden
     "tls://se.laerad.top:54001?key=29512833cbca43f1f0bb1833d0edcb45791e66f7955c577b57fd0fc78892e2f8",
     "quic://ygg.ace.ctrl-c.liu.se:9997?key=5636b3af4738c3998284c4805d91209cab38921159c66a6f359f3f692af1c908",
     "tcp://ygg.ace.ctrl-c.liu.se:9998?key=5636b3af4738c3998284c4805d91209cab38921159c66a6f359f3f692af1c908",
-    // Armenia
-    "tls://37.186.113.100:1515",
-    "quic://37.186.113.100:1515",
-    "tcp://37.186.113.100:1514",
-    "wss://ygg-evn-1.wgos.org:443",
-    // Austria
+    "tls://sto01.yggdrasil.hosted-by.skhron.eu:8884?key=ce8cfa43b8c9e71c1fe31832b39403f23166f2bac12d52c755d9ac68f55da81c",
     "tls://109.176.250.101:65534",
     "tls://[2a02:1b8:10:147::1:1ea]:65534",
-    // Germany
     "quic://ip4.fvm.mywire.org:443?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
     "tcp://ip4.fvm.mywire.org:8080?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
     "tcp://ip6.fvm.mywire.org:8080?key=000000000143db657d1d6f80b5066dd109a4cb31f7dc6cb5d56050fffb014217",
-    // France & Poland
     "tls://[2001:470:1f13:e56::64]:39575",
     "tcp://[2001:470:1f13:e56::64]:39565",
     "ws://waw01.yggdrasil.hosted-by.skhron.eu:8886?key=030602cee88a761c68f5f14e1dad430f25238a703b69dc382321a38f833035b0",
-    // Global extra
+    "tls://ygg1.mk16.de:1338?key=0000000087ee9949eeab56bd430ee8f324cad55abf3993ed9b9be63ce693e18a",
+    "tls://uk-lon1.ygg-public-peers.h.wer.ee:17161",
+    "tls://yggdrasil.neilalexander.dev:64648?key=ecbbcb3298e7d3b4196103333c3e839cfe47a6ca47602b94a6d596683f6bb358",
     "tls://sirsegv.moe:7676",
-    "tls://yg-syd.magicum.net:23700",
-    "tls://koishi.nadeko.net:44442",
     "tcp://Yggdrasil.UnderEu.Net:37001",
     "quic://Yggdrasil.UnderEu.Net:37003",
 ];
@@ -216,6 +269,11 @@ fn is_link_local_uri(uri: &str) -> bool {
     uri.contains("[fe80:") || uri.contains("[FE80:") || uri.contains('%')
 }
 
+fn is_overlay_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h.ends_with(".onion") || h.ends_with(".i2p") || h.ends_with(".loki")
+}
+
 fn scheme_allowed(uri: &str, allowed_schemes: &[String]) -> bool {
     let Some(s) = uri_scheme(uri) else {
         return false;
@@ -273,6 +331,8 @@ async fn run_manager(
     let mut peer_events = core.subscribe_peer_events();
     let mut last_bg_fetch: Option<Instant> = None;
     let mut bg_fetch_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
+    let mut last_bg_probe: Option<Instant> = None;
+    let mut last_upgrade_at: Option<Instant> = None;
     let mut offline_until: Option<Instant> = None;
     let mut consecutive_offline_evictions: u32 = 0;
 
@@ -328,6 +388,38 @@ async fn run_manager(
             });
         }
 
+        // On a cold start (never fetched yet and no measured RTTs in cache), wait briefly
+        // for the initial HTTP fetch so regional peers from sources are in the pool on tick 1.
+        if cache.last_fetch_unix == 0 && cache.peers.values().all(|p| p.rtt_ms.is_none()) {
+            if let Some(mut rx) = bg_fetch_rx.take() {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(INITIAL_FETCH_WAIT, &mut rx) => {
+                        match res {
+                            Ok(Ok(fetched)) => {
+                                let has_any = !fetched.is_empty();
+                                let added = merge_fetched_peers(&mut cache, fetched);
+                                if has_any {
+                                    cache.last_fetch_unix = now_unix();
+                                }
+                                cache_dirty = true;
+                                tracing::debug!(
+                                    "AutoPeers: initial fetch merged {} new peer(s) (total={})",
+                                    added,
+                                    cache.peers.len()
+                                );
+                            }
+                            Ok(Err(_)) => {}
+                            Err(_) => {
+                                // Still running in background; collect on a later tick.
+                                bg_fetch_rx = Some(rx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Evaluate current peers & handle flapping / dead peers.
         let health_map = core.get_peer_health_snapshot().await;
         let active_peers = core.get_peers().await;
@@ -335,7 +427,7 @@ async fn run_manager(
         let mut active_hosts: HashSet<String> = HashSet::new();
         let mut active_keys: HashSet<[u8; 32]> = HashSet::new();
         let mut active_global_uris: HashSet<String> = HashSet::new();
-        let mut active_auto_peers: Vec<(String, f64)> = Vec::new();
+        let mut active_auto_peers: Vec<(String, f64, u64)> = Vec::new();
         let mut healthy_manual_stable = 0usize;
 
         for p in &active_peers {
@@ -347,7 +439,8 @@ async fn run_manager(
                 }
                 let is_auto = health_map.get(&p.uri).is_some_and(|h| h.is_auto);
                 if is_auto {
-                    active_auto_peers.push((p.uri.clone(), p.uptime_secs));
+                    let eff_rtt = effective_peer_rtt(cache.peers.get(&p.uri), p.latency_ms);
+                    active_auto_peers.push((p.uri.clone(), p.uptime_secs, eff_rtt));
                 } else if p.uptime_secs >= STABLE_SURPLUS_GRACE_SECS {
                     healthy_manual_stable += 1;
                 }
@@ -363,6 +456,7 @@ async fn run_manager(
             if h.is_auto {
                 let _ = core.remove_peer(uri).await;
                 active_global_uris.remove(uri);
+                active_auto_peers.retain(|(u, _, _)| u != uri);
                 evicted_auto_uris.insert(uri.clone());
                 let entry = cache.peers.entry(uri.clone()).or_default();
                 entry.failures = entry.failures.saturating_add(1);
@@ -390,7 +484,7 @@ async fn run_manager(
         }
 
         // Update cache `last_ok_unix` for currently healthy auto-peers (and clear failure penalty).
-        for (uri, uptime) in &active_auto_peers {
+        for (uri, uptime, _) in &active_auto_peers {
             if *uptime >= 30.0 {
                 if let Some(c) = cache.peers.get_mut(uri) {
                     c.last_ok_unix = now;
@@ -400,22 +494,6 @@ async fn run_manager(
             }
         }
 
-        // 2. If manual peers are healthy and we have surplus auto-peers, gently trim oldest/slowest surplus.
-        let total_global = active_global_uris.len();
-        if total_global > config.target_peers && healthy_manual_stable >= config.target_peers {
-            if let Some((uri, _)) = active_auto_peers.first() {
-                let _ = core.remove_peer(uri).await;
-                tracing::info!(
-                    "AutoPeers: disconnecting surplus public peer {} ({} healthy configured peers active)",
-                    uri,
-                    healthy_manual_stable
-                );
-            }
-        }
-
-        // 3. If below target_peers, connect from cached fast peers or probe new candidates.
-        // Include still-connecting/retrying auto-peers so wake-from-sleep or slow
-        // handshakes don't cause a burst of surplus additions.
         let pending_auto = collect_pending_auto_peers(
             &health_map,
             &active_global_uris,
@@ -423,6 +501,30 @@ async fn run_manager(
             &mut active_hosts,
         );
 
+        // 2. Trim the slowest surplus auto-peer when manual peers satisfy target_peers
+        // or after a faster upgrade peer finishes connecting.
+        let total_global = active_global_uris.len();
+        if total_global > config.target_peers
+            && pending_auto == 0
+            && (healthy_manual_stable >= config.target_peers || !active_auto_peers.is_empty())
+        {
+            if let Some(uri) = pick_slowest_auto_peer(&active_auto_peers) {
+                let _ = core.remove_peer(&uri).await;
+                active_global_uris.remove(&uri);
+                active_auto_peers.retain(|(u, _, _)| u != &uri);
+                evicted_auto_uris.insert(uri.clone());
+                tracing::info!(
+                    "AutoPeers: disconnected slower/surplus public peer {} (active={}, target={})",
+                    uri,
+                    active_global_uris.len(),
+                    config.target_peers
+                );
+            }
+        }
+
+        // 3. If below target_peers, connect from cached fast peers or probe new candidates.
+        // Include still-connecting/retrying auto-peers so wake-from-sleep or slow
+        // handshakes don't cause a burst of surplus additions.
         let now_inst = Instant::now();
         if !active_global_uris.is_empty() {
             if offline_until.take().is_some() {
@@ -449,24 +551,7 @@ async fn run_manager(
         let current_count = active_global_uris.len() + pending_auto;
         if !skip_additions && current_count < config.target_peers {
             let mut needed = config.target_peers - current_count;
-            let mut fast_cached: Vec<(String, u64, usize)> = cache
-                .peers
-                .iter()
-                .filter(|(uri, info)| {
-                    info.rtt_ms.is_some()
-                        && info.cooldown_until_unix <= now
-                        && !health_map.contains_key(*uri)
-                        && scheme_allowed(uri, &config.schemes)
-                })
-                .map(|(uri, info)| {
-                    (
-                        uri.clone(),
-                        info.rtt_ms.unwrap_or(u64::MAX),
-                        scheme_priority(uri, &config.schemes),
-                    )
-                })
-                .collect();
-            fast_cached.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+            let fast_cached = collect_fast_cached(&cache, &health_map, &config.schemes, now);
 
             // 3a. Fast path: try already-measured cached peers (skipped during offline recovery probe).
             if !offline_check_due {
@@ -501,11 +586,17 @@ async fn run_manager(
                         &active_hosts,
                         now,
                         PROBE_BATCH_SIZE,
+                        true,
+                        now.saturating_sub(STALE_RTT_SECS),
                     )
                 };
 
                 if !candidates.is_empty() {
-                    let results = probe_candidates(&core, candidates).await;
+                    last_bg_probe = Some(Instant::now());
+                    let results = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = probe_candidates(&core, candidates) => res,
+                    };
                     let (outcome, modified) = apply_probe_results(
                         &mut cache,
                         results,
@@ -544,6 +635,84 @@ async fn run_manager(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        } else if !skip_additions && pending_auto == 0 && !active_auto_peers.is_empty() {
+            // 4a. Background discovery: gradually probe remaining untested hosts in cache,
+            // then periodically refresh stale RTT measurements.
+            let has_untested =
+                has_untested_candidates(&cache, &health_map, &config.schemes, &active_hosts, now);
+            let probe_due = if has_untested {
+                last_bg_probe.is_none_or(|t| t.elapsed() >= BG_PROBE_INTERVAL)
+            } else {
+                last_bg_probe.is_none_or(|t| t.elapsed() >= STALE_PROBE_INTERVAL)
+            };
+
+            if probe_due {
+                let candidates = pick_probe_candidates(
+                    &cache,
+                    &health_map,
+                    &config.schemes,
+                    &active_hosts,
+                    now,
+                    PROBE_BATCH_SIZE,
+                    !has_untested,
+                    now.saturating_sub(STALE_RTT_SECS),
+                );
+                if !candidates.is_empty() {
+                    last_bg_probe = Some(Instant::now());
+                    let results = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = probe_candidates(&core, candidates) => res,
+                    };
+                    let (_, modified) = apply_probe_results(
+                        &mut cache,
+                        results,
+                        &config.schemes,
+                        now,
+                        false,
+                    );
+                    if modified {
+                        cache_dirty = true;
+                    }
+                } else {
+                    last_bg_probe = Some(Instant::now());
+                }
+            }
+
+            // 4b. Slow-peer replacement: if a cached candidate is significantly faster
+            // than our slowest mature auto-peer, connect it first; Step 2 trims the slow one.
+            if active_global_uris.len() == config.target_peers
+                && last_upgrade_at.is_none_or(|t| t.elapsed() >= UPGRADE_COOLDOWN)
+            {
+                if let Some((worst_uri, _, worst_rtt)) =
+                    pick_slowest_mature_auto_peer(&active_auto_peers)
+                {
+                    let fast_cached = collect_fast_cached(&cache, &health_map, &config.schemes, now);
+                    for (cand_uri, cand_rtt, _) in fast_cached {
+                        if !is_significantly_faster(cand_rtt, worst_rtt) {
+                            break;
+                        }
+                        if !can_use_candidate(
+                            &cand_uri,
+                            cache.peers.get(&cand_uri),
+                            &active_hosts,
+                            &active_keys,
+                        ) {
+                            continue;
+                        }
+                        if core.add_auto_peer(&cand_uri).await.is_ok() {
+                            last_upgrade_at = Some(Instant::now());
+                            tracing::info!(
+                                "AutoPeers: upgrading slow peer {} (probe ~{}ms) with faster {} (probe ~{}ms)",
+                                worst_uri,
+                                worst_rtt,
+                                cand_uri,
+                                cand_rtt
+                            );
+                        }
+                        break;
                     }
                 }
             }
@@ -644,6 +813,94 @@ fn collect_pending_auto_peers(
     pending
 }
 
+fn merge_fetched_peers(cache: &mut PeerCache, fetched: Vec<String>) -> usize {
+    let mut added = 0usize;
+    for uri in fetched {
+        if !cache.peers.contains_key(&uri) {
+            cache.peers.insert(uri, CachedPeer::default());
+            added += 1;
+        }
+    }
+    added
+}
+
+fn effective_peer_rtt(cached: Option<&CachedPeer>, live_latency_ms: f64) -> u64 {
+    let cache_rtt = cached.and_then(|c| c.rtt_ms);
+    let live_rtt = (live_latency_ms > 0.0).then(|| (live_latency_ms * 2.5).round().max(1.0) as u64);
+    match (cache_rtt, live_rtt) {
+        (Some(c), Some(l)) => c.max(l),
+        (Some(c), None) => c,
+        (None, Some(l)) => l,
+        (None, None) => u64::MAX,
+    }
+}
+
+fn pick_slowest_auto_peer(active_auto_peers: &[(String, f64, u64)]) -> Option<String> {
+    active_auto_peers
+        .iter()
+        .filter(|(_, up, _)| *up >= UPGRADE_MIN_UPTIME_SECS)
+        .max_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.total_cmp(&b.1)))
+        .or_else(|| active_auto_peers.iter().max_by_key(|a| a.2))
+        .map(|(uri, _, _)| uri.clone())
+}
+
+fn pick_slowest_mature_auto_peer(
+    active_auto_peers: &[(String, f64, u64)],
+) -> Option<(String, f64, u64)> {
+    active_auto_peers
+        .iter()
+        .filter(|(_, up, rtt)| *up >= UPGRADE_MIN_UPTIME_SECS && *rtt < u64::MAX)
+        .max_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.total_cmp(&b.1)))
+        .cloned()
+}
+
+fn is_significantly_faster(candidate_rtt_ms: u64, current_worst_rtt_ms: u64) -> bool {
+    candidate_rtt_ms.saturating_mul(2).saturating_add(25) <= current_worst_rtt_ms
+}
+
+fn collect_fast_cached(
+    cache: &PeerCache,
+    health_map: &HashMap<String, crate::links::PeerHealth>,
+    schemes: &[String],
+    now: u64,
+) -> Vec<(String, u64, usize)> {
+    let mut fast_cached: Vec<(String, u64, usize)> = cache
+        .peers
+        .iter()
+        .filter(|(uri, info)| {
+            info.rtt_ms.is_some()
+                && info.cooldown_until_unix <= now
+                && !health_map.contains_key(*uri)
+                && scheme_allowed(uri, schemes)
+        })
+        .map(|(uri, info)| {
+            (
+                uri.clone(),
+                info.rtt_ms.unwrap_or(u64::MAX),
+                scheme_priority(uri, schemes),
+            )
+        })
+        .collect();
+    fast_cached.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+    fast_cached
+}
+
+fn has_untested_candidates(
+    cache: &PeerCache,
+    health_map: &HashMap<String, crate::links::PeerHealth>,
+    schemes: &[String],
+    active_hosts: &HashSet<String>,
+    now: u64,
+) -> bool {
+    cache.peers.iter().any(|(uri, info)| {
+        info.rtt_ms.is_none()
+            && info.cooldown_until_unix <= now
+            && !health_map.contains_key(uri)
+            && scheme_allowed(uri, schemes)
+            && uri_host(uri).is_some_and(|h| !is_overlay_host(&h) && !active_hosts.contains(&h))
+    })
+}
+
 fn can_use_candidate(
     uri: &str,
     cached: Option<&CachedPeer>,
@@ -651,7 +908,7 @@ fn can_use_candidate(
     active_keys: &HashSet<[u8; 32]>,
 ) -> bool {
     if let Some(host) = uri_host(uri) {
-        if active_hosts.contains(&host) {
+        if is_overlay_host(&host) || active_hosts.contains(&host) {
             return false;
         }
     }
@@ -687,6 +944,7 @@ fn mark_candidate_used(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_probe_candidates(
     cache: &PeerCache,
     health_map: &HashMap<String, crate::links::PeerHealth>,
@@ -694,6 +952,8 @@ fn pick_probe_candidates(
     active_hosts: &HashSet<String>,
     now: u64,
     limit: usize,
+    include_stale: bool,
+    stale_before_unix: u64,
 ) -> Vec<String> {
     use rand::seq::SliceRandom;
 
@@ -710,12 +970,12 @@ fn pick_probe_candidates(
         if !scheme_allowed(uri, schemes) {
             continue;
         }
-        if uri_host(uri).is_some_and(|h| active_hosts.contains(&h)) {
+        if uri_host(uri).is_some_and(|h| is_overlay_host(&h) || active_hosts.contains(&h)) {
             continue;
         }
         if info.rtt_ms.is_none() {
             untested.push(uri.clone());
-        } else {
+        } else if include_stale && info.last_ok_unix < stale_before_unix {
             tested_stale.push((uri.clone(), info.last_ok_unix));
         }
     }
@@ -738,7 +998,7 @@ fn pick_probe_candidates(
         }
     }
 
-    if picked.len() < limit {
+    if include_stale && picked.len() < limit {
         tested_stale.sort_by_key(|(_, ts)| *ts);
         for (uri, _) in tested_stale {
             if picked.len() >= limit {
@@ -1161,7 +1421,10 @@ fn extract_uris_from_fragment(
             })
             .unwrap_or(tail.len());
         let candidate = tail[..end_rel].trim_end_matches('.');
-        if links::validate_peer_uri(candidate).is_ok() && seen.insert(candidate.to_string()) {
+        if !uri_host(candidate).is_some_and(|h| is_overlay_host(&h))
+            && links::validate_peer_uri(candidate).is_ok()
+            && seen.insert(candidate.to_string())
+        {
             out.push(candidate.to_string());
         }
         i = start + end_rel.max(1);
@@ -1373,6 +1636,35 @@ mod tests {
         assert_eq!(cache.peers["tls://a.example:1337"].rtt_ms, Some(25));
         assert_eq!(cache.peers["tls://b.example:1337"].rtt_ms, None);
         assert!(cache.peers["tls://b.example:1337"].cooldown_until_unix > 1000);
+    }
+
+    #[test]
+    fn upgrade_and_slowest_peer_selection_work_with_hysteresis() {
+        assert!(is_significantly_faster(5, 250));
+        assert!(is_significantly_faster(40, 120));
+        assert!(!is_significantly_faster(20, 45)); // 20*2+25 = 65 > 45: avoid churn
+
+        let peers = vec![
+            ("tls://fast-new.example:443".to_string(), 5.0, 500),
+            ("tls://fast-old.example:443".to_string(), 120.0, 20),
+            ("tls://slow-old.example:443".to_string(), 120.0, 260),
+        ];
+        // Prefer mature slow peer instead of a brand-new or alphabetically-first one.
+        assert_eq!(
+            pick_slowest_auto_peer(&peers).as_deref(),
+            Some("tls://slow-old.example:443")
+        );
+        assert_eq!(
+            pick_slowest_mature_auto_peer(&peers).map(|(u, _, _)| u),
+            Some("tls://slow-old.example:443".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_peer_uris_skips_overlay_domains() {
+        let txt = "tls://good.example:443\ntcp://hidden.onion:1234\ntcp://foo.loki:5000\ntls://bar.b32.i2p:1337\n";
+        let uris = extract_peer_uris(txt);
+        assert_eq!(uris, vec!["tls://good.example:443".to_string()]);
     }
 }
 
