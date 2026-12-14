@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
-use ironwood::{Addr, Config as IwConfig, EncryptedPacketConn, PacketConn};
+use ironwood::{Addr, AtomicU64, Config as IwConfig, EncryptedPacketConn, PacketConn};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 

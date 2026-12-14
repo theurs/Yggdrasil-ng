@@ -9,7 +9,7 @@
 //! - `read_from()` receives delivered traffic via an mpsc channel.
 //! - `write_to()` sends traffic to the router actor for routing.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -563,6 +563,33 @@ async fn handle_router_msg(
 // ---------------------------------------------------------------------------
 // Diagnostic counters
 // ---------------------------------------------------------------------------
+
+/// Portable 64-bit counter used only for diagnostics.
+///
+/// 32-bit MIPS targets do not provide a native `AtomicU64`, so the diagnostic
+/// counters use a mutex-backed implementation instead. The public interface
+/// intentionally mirrors the small part of `std::sync::atomic::AtomicU64` used
+/// here (`new`, `load`, and `fetch_add`) so call sites remain unchanged. This
+/// type is not intended for synchronization or lock-free publication.
+#[derive(Debug, Default)]
+pub struct AtomicU64(std::sync::Mutex<u64>);
+
+impl AtomicU64 {
+    pub const fn new(value: u64) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub fn load(&self, _order: Ordering) -> u64 {
+        *self.0.lock().unwrap()
+    }
+
+    pub fn fetch_add(&self, value: u64, _order: Ordering) -> u64 {
+        let mut current = self.0.lock().unwrap();
+        let previous = *current;
+        *current = previous.wrapping_add(value);
+        previous
+    }
+}
 
 /// Atomic counters incremented on router/peer hot paths for diagnostics.
 #[derive(Default)]

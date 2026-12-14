@@ -7,7 +7,7 @@
 //!   writes them with buffered I/O, manages keepalive and deadlines.
 
 use rustc_hash::FxHashMap as HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::bloom::BloomFilter;
-use crate::core::{IronwoodCounters, RouterHandle, RouterMsg};
+use crate::core::{AtomicU64, IronwoodCounters, RouterHandle, RouterMsg};
 use crate::crypto::PublicKey;
 use crate::router::{PeerId, PeerEntry, Router, RouterAction, RouterAnnounce};
 use crate::traffic::{PacketQueue, TrafficPacket};

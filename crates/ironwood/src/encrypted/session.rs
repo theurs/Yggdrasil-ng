@@ -4,12 +4,13 @@
 //! and forward secrecy using XSalsa20-Poly1305 (via RustCrypto's `crypto_box` crate).
 
 use rustc_hash::FxHashMap as HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crypto_box::SalsaBox;
 
+use crate::core::AtomicU64;
 use crate::crypto::{Crypto, PublicKey};
 use crate::types::Error;
 use crate::wire;

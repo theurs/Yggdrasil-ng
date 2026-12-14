@@ -14,11 +14,12 @@ use ipnet::{IpNet, Ipv6Net};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::Ipv6Addr;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::FirewallConfig;
+use ironwood::AtomicU64;
 
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;

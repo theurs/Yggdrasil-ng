@@ -14,8 +14,8 @@ pub mod signed;
 
 // Re-export primary public API
 pub use crate::core::{
-    new_packet_conn, DebugSnapshot, IronwoodCounterSnapshot, PacketConnImpl, PathEntry, PeerInfo,
-    TreeEntry,
+    new_packet_conn, AtomicU64, DebugSnapshot, IronwoodCounterSnapshot, PacketConnImpl, PathEntry,
+    PeerInfo, TreeEntry,
 };
 pub use crate::encrypted::{
     new_encrypted_packet_conn, EncryptedDiagSnapshot, EncryptedPacketConn, SessionEntry,
