@@ -38,6 +38,16 @@ else
     fi
 fi
 
+# Move auto-peers cache out of /etc into /var/cache/yggdrasil
+mkdir -p /var/cache/yggdrasil
+chmod 0750 /var/cache/yggdrasil
+chgrp yggdrasil /var/cache/yggdrasil
+if [ -f /etc/yggdrasil/auto_peers.json ] && [ ! -f /var/cache/yggdrasil/auto_peers.json ]; then
+    mv /etc/yggdrasil/auto_peers.json /var/cache/yggdrasil/auto_peers.json
+    chmod 0640 /var/cache/yggdrasil/auto_peers.json
+    chgrp yggdrasil /var/cache/yggdrasil/auto_peers.json
+fi
+
 # Reload systemd
 systemctl daemon-reload || true
 

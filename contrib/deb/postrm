@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = "purge" ]; then
-    rm -rf /etc/yggdrasil
+    rm -rf /etc/yggdrasil /var/cache/yggdrasil
 fi
 
 systemctl daemon-reload || true
