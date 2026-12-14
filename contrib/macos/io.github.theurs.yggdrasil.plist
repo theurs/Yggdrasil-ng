@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.theurs.yggdrasil</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/yggdrasil</string>
+    <string>-c</string>
+    <string>/etc/yggdrasil/yggdrasil.toml</string>
+    <string>--logto</string>
+    <string>/var/log/yggdrasil/yggdrasil.log</string>
+    <string>--peers-cache</string>
+    <string>/Library/Caches/Yggdrasil-ng/auto_peers.json</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardErrorPath</key>
+  <string>/var/log/yggdrasil/launchd-stderr.log</string>
+</dict>
+</plist>

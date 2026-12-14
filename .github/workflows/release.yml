@@ -222,3 +222,89 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: "*.msi"
+
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: amd64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} -p yggdrasil
+
+      - name: Get version from Cargo.toml
+        id: version
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/yggdrasil/Cargo.toml | head -n1)
+          echo "VERSION=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare bare binary and .pkg installer
+        run: |
+          BIN="target/${{ matrix.target }}/release/yggdrasil"
+          cp "$BIN" "yggdrasil-darwin-${{ matrix.arch }}"
+          chmod +x "yggdrasil-darwin-${{ matrix.arch }}"
+
+          rm -rf pkgroot
+          mkdir -p pkgroot/usr/local/bin pkgroot/Library/LaunchDaemons
+          cp "$BIN" pkgroot/usr/local/bin/yggdrasil
+          cp contrib/macos/io.github.theurs.yggdrasil.plist pkgroot/Library/LaunchDaemons/
+          chmod 0755 pkgroot/usr/local/bin/yggdrasil
+          chmod 0644 pkgroot/Library/LaunchDaemons/io.github.theurs.yggdrasil.plist
+          chmod +x contrib/macos/scripts/preinstall contrib/macos/scripts/postinstall
+
+          OUT_PKG="yggdrasil-ng-${{ steps.version.outputs.VERSION }}-darwin-${{ matrix.arch }}.pkg"
+          pkgbuild \
+            --root pkgroot \
+            --scripts contrib/macos/scripts \
+            --identifier io.github.theurs.yggdrasil \
+            --version "${{ steps.version.outputs.VERSION }}" \
+            --install-location / \
+            "$OUT_PKG"
+
+      - name: Smoke-test .pkg installation and launchd service (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          OUT_PKG="yggdrasil-ng-${{ steps.version.outputs.VERSION }}-darwin-${{ matrix.arch }}.pkg"
+          sudo installer -pkg "$OUT_PKG" -target /
+          sleep 3
+          sudo test -f /etc/yggdrasil/yggdrasil.toml
+          sudo launchctl print system/io.github.theurs.yggdrasil >/dev/null
+          /usr/local/bin/yggdrasil getSelf
+          sudo launchctl bootout system /Library/LaunchDaemons/io.github.theurs.yggdrasil.plist || true
+
+      - name: Dump macOS service log on failure
+        if: failure() && matrix.arch == 'arm64'
+        run: |
+          sudo cat /var/log/yggdrasil/yggdrasil.log || true
+          sudo cat /var/log/yggdrasil/launchd-stderr.log || true
+
+      - name: Upload macOS binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-ng-darwin-${{ matrix.arch }}
+          path: yggdrasil-darwin-${{ matrix.arch }}
+
+      - name: Upload .pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-ng-pkg-darwin-${{ matrix.arch }}
+          path: "*.pkg"
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            yggdrasil-darwin-${{ matrix.arch }}
+            *.pkg

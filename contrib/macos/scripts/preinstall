@@ -1,0 +1,6 @@
+#!/bin/sh
+PLIST="/Library/LaunchDaemons/io.github.theurs.yggdrasil.plist"
+if [ -f "$PLIST" ]; then
+    launchctl bootout system "$PLIST" 2>/dev/null || launchctl unload -w "$PLIST" 2>/dev/null || true
+fi
+exit 0

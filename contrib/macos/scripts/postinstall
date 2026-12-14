@@ -1,0 +1,35 @@
+#!/bin/sh
+set -e
+
+BIN="/usr/local/bin/yggdrasil"
+CONF_DIR="/etc/yggdrasil"
+CONF_FILE="$CONF_DIR/yggdrasil.toml"
+LOG_DIR="/var/log/yggdrasil"
+CACHE_DIR="/Library/Caches/Yggdrasil-ng"
+PLIST="/Library/LaunchDaemons/io.github.theurs.yggdrasil.plist"
+
+chown root:wheel "$BIN" "$PLIST"
+chmod 0755 "$BIN"
+chmod 0644 "$PLIST"
+
+mkdir -p "$CONF_DIR" "$LOG_DIR" "$CACHE_DIR"
+chmod 0750 "$CONF_DIR" "$CACHE_DIR"
+
+if [ ! -f "$CONF_FILE" ]; then
+    (umask 077; "$BIN" --genconf="$CONF_FILE" --no-replace)
+    chmod 0600 "$CONF_FILE"
+else
+    BACKUP="$CONF_DIR/yggdrasil.toml.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$CONF_FILE" "$BACKUP"
+    if (umask 077; "$BIN" --normalize="$BACKUP" > "$CONF_FILE.new"); then
+        chmod 0600 "$CONF_FILE.new"
+        mv "$CONF_FILE.new" "$CONF_FILE"
+    else
+        rm -f "$CONF_FILE.new"
+    fi
+fi
+
+launchctl bootout system "$PLIST" 2>/dev/null || true
+launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl load -w "$PLIST" 2>/dev/null || true
+launchctl kickstart -k system/io.github.theurs.yggdrasil 2>/dev/null || true
+exit 0
