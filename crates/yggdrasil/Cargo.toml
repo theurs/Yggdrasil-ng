@@ -102,7 +102,7 @@ optional = true
 
 [package.metadata.deb]
 name = "yggdrasil-ng"
-maintainer = "Revertron"
+maintainer = "theurs"
 section = "net"
 priority = "optional"
 depends = "$auto, systemd"

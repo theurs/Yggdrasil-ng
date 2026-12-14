@@ -41,7 +41,7 @@ This project aims to provide a lightweight, self-arranging, and secure mesh netw
 ### Clone the Repository
 
 ```bash
-git clone https://github.com/Revertron/Yggdrasil-ng.git
+git clone https://github.com/theurs/Yggdrasil-ng.git
 cd Yggdrasil-ng
 ```
 

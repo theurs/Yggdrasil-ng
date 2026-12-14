@@ -3,13 +3,13 @@
 Release container images are published to GitHub Container Registry:
 
 ```text
-ghcr.io/revertron/yggdrasil-ng
+ghcr.io/theurs/yggdrasil-ng
 ```
 
 When a release tag is pushed, for example `v0.2.1`, the CI publishes:
 
-- `ghcr.io/revertron/yggdrasil-ng:0.2.1`
-- `ghcr.io/revertron/yggdrasil-ng:latest`
+- `ghcr.io/theurs/yggdrasil-ng:0.2.1`
+- `ghcr.io/theurs/yggdrasil-ng:latest`
 
 Use version tags for pinned deployments. The `latest` tag follows the newest release tag.
 Images are built for `linux/amd64` and `linux/arm64`.
@@ -27,7 +27,7 @@ docker run -d \
   --cap-add NET_ADMIN \
   --device /dev/net/tun \
   -v "$PWD/yggdrasil-data:/data" \
-  ghcr.io/revertron/yggdrasil-ng:latest
+  ghcr.io/theurs/yggdrasil-ng:latest
 ```
 
 Use the same arguments with `podman run` if you prefer Podman.
@@ -41,7 +41,7 @@ docker restart yggdrasil-ng
 For a pinned release, replace `latest` with the release version:
 
 ```bash
-ghcr.io/revertron/yggdrasil-ng:0.2.1
+ghcr.io/theurs/yggdrasil-ng:0.2.1
 ```
 
 ## Networking Modes

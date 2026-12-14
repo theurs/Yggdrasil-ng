@@ -43,6 +43,8 @@ const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_COOLDOWN_BASE_SECS: u64 = 30 * 60;
 const AUTO_COOLDOWN_MAX_SECS: u64 = 6 * 60 * 60;
 const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
+const OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const OFFLINE_PROBE_LIMIT: usize = 6;
 const CACHE_FILENAME: &str = "auto_peers.json";
 
 /// Built-in fallback list of public peers (diverse regions and schemes).
@@ -271,6 +273,8 @@ async fn run_manager(
     let mut peer_events = core.subscribe_peer_events();
     let mut last_bg_fetch: Option<Instant> = None;
     let mut bg_fetch_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
+    let mut offline_until: Option<Instant> = None;
+    let mut consecutive_offline_evictions: u32 = 0;
 
     tracing::info!(
         "AutoPeers enabled (target={}, cache={}, cached_peers={})",
@@ -309,6 +313,7 @@ async fn run_manager(
         // Kick off source refresh in background if stale (>= 6h) or never fetched.
         let now = now_unix();
         let should_fetch = !config.sources.is_empty()
+            && offline_until.is_none()
             && bg_fetch_rx.is_none()
             && now.saturating_sub(cache.last_fetch_unix) >= SOURCE_REFRESH_INTERVAL.as_secs()
             && last_bg_fetch.map_or(true, |t| t.elapsed() >= Duration::from_secs(300));
@@ -349,6 +354,7 @@ async fn run_manager(
             }
         }
 
+        let mut evicted_auto_uris: HashSet<String> = HashSet::new();
         for (uri, h) in &health_map {
             let is_flapping_or_dead = h.consecutive_failures >= 3 || h.recent_flaps.len() >= 3;
             if !is_flapping_or_dead {
@@ -357,6 +363,7 @@ async fn run_manager(
             if h.is_auto {
                 let _ = core.remove_peer(uri).await;
                 active_global_uris.remove(uri);
+                evicted_auto_uris.insert(uri.clone());
                 let entry = cache.peers.entry(uri.clone()).or_default();
                 entry.failures = entry.failures.saturating_add(1);
                 let cd_secs = (AUTO_COOLDOWN_BASE_SECS
@@ -407,11 +414,41 @@ async fn run_manager(
         }
 
         // 3. If below target_peers, connect from cached fast peers or probe new candidates.
-        let current_count = active_global_uris.len();
-        if current_count < config.target_peers {
-            let mut needed = config.target_peers - current_count;
+        // Include still-connecting/retrying auto-peers so wake-from-sleep or slow
+        // handshakes don't cause a burst of surplus additions.
+        let pending_auto = collect_pending_auto_peers(
+            &health_map,
+            &active_global_uris,
+            &evicted_auto_uris,
+            &mut active_hosts,
+        );
 
-            // 3a. Fast path: try already-measured cached peers not on cooldown.
+        let now_inst = Instant::now();
+        if !active_global_uris.is_empty() {
+            if offline_until.take().is_some() {
+                core.retry_peers_now().await;
+            }
+            consecutive_offline_evictions = 0;
+        } else if evicted_auto_uris.len() >= 2 && pending_auto == 0 {
+            consecutive_offline_evictions = consecutive_offline_evictions.saturating_add(1);
+            if consecutive_offline_evictions >= 2 && offline_until.is_none() {
+                offline_until = Some(now_inst + OFFLINE_RETRY_INTERVAL);
+                tracing::info!(
+                    "AutoPeers: all peer attempts failing with no global links, pausing for {}s",
+                    OFFLINE_RETRY_INTERVAL.as_secs()
+                );
+            }
+        }
+
+        let (skip_additions, offline_check_due) = match offline_until {
+            Some(until) if now_inst < until && active_global_uris.is_empty() => (true, false),
+            Some(_) => (false, true),
+            None => (false, false),
+        };
+
+        let current_count = active_global_uris.len() + pending_auto;
+        if !skip_additions && current_count < config.target_peers {
+            let mut needed = config.target_peers - current_count;
             let mut fast_cached: Vec<(String, u64, usize)> = cache
                 .peers
                 .iter()
@@ -431,68 +468,81 @@ async fn run_manager(
                 .collect();
             fast_cached.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
 
-            for (uri, rtt, _) in fast_cached {
-                if needed == 0 || cancel.is_cancelled() {
-                    break;
-                }
-                if !can_use_candidate(&uri, cache.peers.get(&uri), &active_hosts, &active_keys) {
-                    continue;
-                }
-                if core.add_auto_peer(&uri).await.is_ok() {
-                    tracing::info!("AutoPeers: added cached peer {} (rtt ~{}ms)", uri, rtt);
-                    mark_candidate_used(&uri, cache.peers.get(&uri), &mut active_hosts, &mut active_keys);
-                    needed -= 1;
+            // 3a. Fast path: try already-measured cached peers (skipped during offline recovery probe).
+            if !offline_check_due {
+                for (uri, rtt, _) in &fast_cached {
+                    if needed == 0 || cancel.is_cancelled() {
+                        break;
+                    }
+                    if !can_use_candidate(uri, cache.peers.get(uri), &active_hosts, &active_keys) {
+                        continue;
+                    }
+                    if core.add_auto_peer(uri).await.is_ok() {
+                        tracing::info!("AutoPeers: added cached peer {} (rtt ~{}ms)", uri, rtt);
+                        mark_candidate_used(uri, cache.peers.get(uri), &mut active_hosts, &mut active_keys);
+                        needed -= 1;
+                    }
                 }
             }
 
-            // 3b. Still short: probe a batch of untested/stale candidates concurrently.
+            // 3b. Still short (or checking if internet returned): probe candidates concurrently.
             if needed > 0 && !cancel.is_cancelled() {
-                let candidates = pick_probe_candidates(
-                    &cache,
-                    &health_map,
-                    &config.schemes,
-                    &active_hosts,
-                    now,
-                    PROBE_BATCH_SIZE,
-                );
+                let candidates = if offline_check_due && !fast_cached.is_empty() {
+                    fast_cached
+                        .iter()
+                        .take(OFFLINE_PROBE_LIMIT)
+                        .map(|(u, _, _)| u.clone())
+                        .collect()
+                } else {
+                    pick_probe_candidates(
+                        &cache,
+                        &health_map,
+                        &config.schemes,
+                        &active_hosts,
+                        now,
+                        PROBE_BATCH_SIZE,
+                    )
+                };
+
                 if !candidates.is_empty() {
                     let results = probe_candidates(&core, candidates).await;
-                    let mut good: Vec<(String, u64, usize)> = Vec::new();
-                    for (uri, res) in results {
-                        let entry = cache.peers.entry(uri.clone()).or_default();
-                        match res {
-                            Ok((rtt_ms, pk)) => {
-                                entry.rtt_ms = Some(rtt_ms);
-                                entry.pub_key = pk.map(hex::encode);
-                                entry.last_ok_unix = now;
-                                entry.failures = 0;
-                                entry.cooldown_until_unix = 0;
-                                let sp = scheme_priority(&uri, &config.schemes);
-                                good.push((uri, rtt_ms, sp));
-                            }
-                            Err(_) => {
-                                entry.rtt_ms = None;
-                                entry.failures = entry.failures.saturating_add(1);
-                                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
-                                    << entry.failures.saturating_sub(1).min(4))
-                                .min(AUTO_COOLDOWN_MAX_SECS);
-                                entry.cooldown_until_unix = now + cd_secs;
-                            }
-                        }
+                    let (outcome, modified) = apply_probe_results(
+                        &mut cache,
+                        results,
+                        &config.schemes,
+                        now,
+                        active_global_uris.is_empty(),
+                    );
+                    if modified {
                         cache_dirty = true;
                     }
-                    good.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
-                    for (uri, rtt, _) in good {
-                        if needed == 0 || cancel.is_cancelled() {
-                            break;
+                    match outcome {
+                        ProbeBatchOutcome::Offline => {
+                            offline_until = Some(Instant::now() + OFFLINE_RETRY_INTERVAL);
+                            tracing::debug!(
+                                "AutoPeers: all probes failed (offline), preserving cache and retrying in {}s",
+                                OFFLINE_RETRY_INTERVAL.as_secs()
+                            );
                         }
-                        if !can_use_candidate(&uri, cache.peers.get(&uri), &active_hosts, &active_keys) {
-                            continue;
-                        }
-                        if core.add_auto_peer(&uri).await.is_ok() {
-                            tracing::info!("AutoPeers: selected public peer {} (rtt={}ms)", uri, rtt);
-                            mark_candidate_used(&uri, cache.peers.get(&uri), &mut active_hosts, &mut active_keys);
-                            needed -= 1;
+                        ProbeBatchOutcome::Online(good) => {
+                            let recovered = offline_until.take().is_some();
+                            consecutive_offline_evictions = 0;
+                            if recovered && !good.is_empty() {
+                                core.retry_peers_now().await;
+                            }
+                            for (uri, rtt, _) in good {
+                                if needed == 0 || cancel.is_cancelled() {
+                                    break;
+                                }
+                                if !can_use_candidate(&uri, cache.peers.get(&uri), &active_hosts, &active_keys) {
+                                    continue;
+                                }
+                                if core.add_auto_peer(&uri).await.is_ok() {
+                                    tracing::info!("AutoPeers: selected public peer {} (rtt={}ms)", uri, rtt);
+                                    mark_candidate_used(&uri, cache.peers.get(&uri), &mut active_hosts, &mut active_keys);
+                                    needed -= 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -513,11 +563,85 @@ async fn run_manager(
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
+                while !matches!(
+                    peer_events.try_recv(),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+                        | Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+                ) {}
             }
         }
     }
 
     save_cache(&cache_path, &cache);
+}
+
+enum ProbeBatchOutcome {
+    Offline,
+    Online(Vec<(String, u64, usize)>),
+}
+
+fn apply_probe_results(
+    cache: &mut PeerCache,
+    results: Vec<(String, Result<(u64, Option<[u8; 32]>), String>)>,
+    schemes: &[String],
+    now: u64,
+    no_active_global_peers: bool,
+) -> (ProbeBatchOutcome, bool) {
+    let any_ok = results.iter().any(|(_, res)| res.is_ok());
+    if results.len() >= 3 && !any_ok && no_active_global_peers {
+        return (ProbeBatchOutcome::Offline, false);
+    }
+
+    let mut good: Vec<(String, u64, usize)> = Vec::new();
+    let modified = !results.is_empty();
+    for (uri, res) in results {
+        let entry = cache.peers.entry(uri.clone()).or_default();
+        match res {
+            Ok((rtt_ms, pk)) => {
+                entry.rtt_ms = Some(rtt_ms);
+                entry.pub_key = pk.map(hex::encode);
+                entry.last_ok_unix = now;
+                entry.failures = 0;
+                entry.cooldown_until_unix = 0;
+                let sp = scheme_priority(&uri, schemes);
+                good.push((uri, rtt_ms, sp));
+            }
+            Err(_) => {
+                entry.rtt_ms = None;
+                entry.failures = entry.failures.saturating_add(1);
+                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
+                    << entry.failures.saturating_sub(1).min(4))
+                .min(AUTO_COOLDOWN_MAX_SECS);
+                entry.cooldown_until_unix = now + cd_secs;
+            }
+        }
+    }
+    good.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+    (ProbeBatchOutcome::Online(good), modified)
+}
+
+fn collect_pending_auto_peers(
+    health_map: &HashMap<String, crate::links::PeerHealth>,
+    active_global_uris: &HashSet<String>,
+    evicted_auto_uris: &HashSet<String>,
+    active_hosts: &mut HashSet<String>,
+) -> usize {
+    let mut pending = 0usize;
+    for (uri, h) in health_map {
+        if !h.is_auto
+            || h.paused_until.is_some()
+            || active_global_uris.contains(uri)
+            || evicted_auto_uris.contains(uri)
+            || is_link_local_uri(uri)
+        {
+            continue;
+        }
+        pending += 1;
+        if let Some(host) = uri_host(uri) {
+            active_hosts.insert(host);
+        }
+    }
+    pending
 }
 
 fn can_use_candidate(
@@ -1143,6 +1267,112 @@ mod tests {
     fn decode_chunked_handles_standard_chunks() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(raw), b"hello world");
+    }
+
+    #[test]
+    fn pending_auto_peers_prevent_duplicate_selection() {
+        let mut health_map = HashMap::new();
+        health_map.insert(
+            "tls://pending.example.com:1337".to_string(),
+            crate::links::PeerHealth {
+                is_auto: true,
+                ..Default::default()
+            },
+        );
+        health_map.insert(
+            "tls://evicted.example.com:1337".to_string(),
+            crate::links::PeerHealth {
+                is_auto: true,
+                consecutive_failures: 3,
+                ..Default::default()
+            },
+        );
+        health_map.insert(
+            "tcp://manual.example.com:1337".to_string(),
+            crate::links::PeerHealth {
+                is_auto: false,
+                ..Default::default()
+            },
+        );
+        health_map.insert(
+            "tls://up.example.com:1337".to_string(),
+            crate::links::PeerHealth {
+                is_auto: true,
+                ..Default::default()
+            },
+        );
+
+        let mut active_global_uris = HashSet::new();
+        active_global_uris.insert("tls://up.example.com:1337".to_string());
+
+        let mut evicted_auto_uris = HashSet::new();
+        evicted_auto_uris.insert("tls://evicted.example.com:1337".to_string());
+
+        let mut active_hosts = HashSet::new();
+        active_hosts.insert("up.example.com".to_string());
+
+        let pending = collect_pending_auto_peers(
+            &health_map,
+            &active_global_uris,
+            &evicted_auto_uris,
+            &mut active_hosts,
+        );
+
+        assert_eq!(pending, 1);
+        assert!(active_hosts.contains("pending.example.com"));
+        assert!(!active_hosts.contains("evicted.example.com"));
+        assert!(!active_hosts.contains("manual.example.com"));
+    }
+
+    #[test]
+    fn offline_probe_batch_preserves_cache_and_cooldowns() {
+        let schemes = vec!["tls".to_string(), "tcp".to_string()];
+        let mut cache = PeerCache::default();
+        for host in ["a.example", "b.example", "c.example"] {
+            cache.peers.insert(
+                format!("tls://{}:1337", host),
+                CachedPeer {
+                    rtt_ms: Some(42),
+                    pub_key: None,
+                    last_ok_unix: 100,
+                    failures: 0,
+                    cooldown_until_unix: 0,
+                },
+            );
+        }
+
+        let all_failed = vec![
+            ("tls://a.example:1337".to_string(), Err("NetworkUnreachable".into())),
+            ("tls://b.example:1337".to_string(), Err("NetworkUnreachable".into())),
+            ("tls://c.example:1337".to_string(), Err("NetworkUnreachable".into())),
+        ];
+
+        // When no global links are up and >=3 probes all fail, treat as offline:
+        // do not wipe rtt_ms and do not apply 30m cooldowns.
+        let (outcome, modified) = apply_probe_results(&mut cache, all_failed.clone(), &schemes, 1000, true);
+        assert!(matches!(outcome, ProbeBatchOutcome::Offline));
+        assert!(!modified);
+        for p in cache.peers.values() {
+            assert_eq!(p.rtt_ms, Some(42));
+            assert_eq!(p.cooldown_until_unix, 0);
+            assert_eq!(p.failures, 0);
+        }
+
+        // If at least one probe succeeds, failed peers are penalized normally.
+        let mixed = vec![
+            ("tls://a.example:1337".to_string(), Ok((25, None))),
+            ("tls://b.example:1337".to_string(), Err("refused".into())),
+            ("tls://c.example:1337".to_string(), Err("refused".into())),
+        ];
+        let (outcome2, modified2) = apply_probe_results(&mut cache, mixed, &schemes, 1000, true);
+        assert!(modified2);
+        match outcome2 {
+            ProbeBatchOutcome::Online(good) => assert_eq!(good.len(), 1),
+            ProbeBatchOutcome::Offline => panic!("expected Online"),
+        }
+        assert_eq!(cache.peers["tls://a.example:1337"].rtt_ms, Some(25));
+        assert_eq!(cache.peers["tls://b.example:1337"].rtt_ms, None);
+        assert!(cache.peers["tls://b.example:1337"].cooldown_until_unix > 1000);
     }
 }
 
