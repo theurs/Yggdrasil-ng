@@ -22,8 +22,7 @@ if [ ! -f /etc/yggdrasil/yggdrasil.toml ]; then
     chgrp yggdrasil /etc/yggdrasil/yggdrasil.toml
     echo ""
     echo "A fresh config has been generated at /etc/yggdrasil/yggdrasil.toml"
-    echo "Edit it to add peers (https://publicpeers.neilalexander.dev), then enable and start the service:"
-    echo "  sudo systemctl enable --now yggdrasil"
+    echo "The yggdrasil service will be enabled and started automatically (config changes hot-reload)."
     echo ""
 else
     BACKUP=/var/backups/yggdrasil.toml.$(date +%Y%m%d%H%M%S)
@@ -42,10 +41,14 @@ fi
 # Reload systemd
 systemctl daemon-reload || true
 
-# On upgrade, restart the service so unit/binary changes (e.g. Type=notify)
-# take effect immediately. Restart only if it is already running, so a fresh
-# install is not auto-started (the user is told to enable it manually above).
-if systemctl is-active --quiet yggdrasil 2>/dev/null; then
+if [ "$1" = "configure" ] && [ -z "$2" ]; then
+    # Fresh install: enable on boot and start immediately (when systemd is active).
+    systemctl enable yggdrasil || true
+    if [ -d /run/systemd/system ]; then
+        systemctl start yggdrasil || true
+    fi
+elif systemctl is-active --quiet yggdrasil 2>/dev/null; then
+    # Upgrade: restart if already running so unit/binary changes take effect immediately.
     systemctl try-restart yggdrasil || true
 fi
 
