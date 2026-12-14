@@ -963,8 +963,15 @@ fn init_logging(loglevel: &str, logto: Option<&str>) {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let filter = EnvFilter::try_new(loglevel)
+        let mut filter = EnvFilter::try_new(loglevel)
             .unwrap_or_else(|_| EnvFilter::new("info"));
+        if !loglevel.contains("quinn_udp")
+            && !matches!(loglevel.to_ascii_lowercase().as_str(), "debug" | "trace")
+        {
+            if let Ok(dir) = "quinn_udp=error".parse() {
+                filter = filter.add_directive(dir);
+            }
+        }
         let format = format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]");
         let timer = fmt::time::LocalTime::new(format);
 

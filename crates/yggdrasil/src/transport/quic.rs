@@ -152,6 +152,26 @@ fn is_unreachable_error(s: &str) -> bool {
         || lower.contains("network is unreachable")
 }
 
+/// Zero-packet kernel route check so unreachable IPv6 candidates don't trigger
+/// `quinn_udp` `sendmsg` warnings or wait on timeouts on IPv4-only hosts.
+fn udp_route_available(remote: SocketAddr) -> bool {
+    let bind_addr: SocketAddr = if remote.is_ipv6() {
+        ([0u16; 8], 0).into()
+    } else {
+        ([0u8; 4], 0).into()
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return true;
+    };
+    match sock.connect(remote) {
+        Ok(()) => true,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+        ),
+    }
+}
+
 /// Strip IPv6 brackets from a URL host for use as a QUIC/TLS server name.
 fn bare_host(url: &Url) -> Result<String, String> {
     let host = url.host_str().ok_or("missing host")?;
@@ -220,6 +240,20 @@ pub(crate) async fn quic_connect(
         let remote_addr = attempt_addrs[idx];
         idx += 1;
         tried.push(remote_addr);
+
+        if !udp_route_available(remote_addr) {
+            last_err = if remote_addr.is_ipv6() {
+                "Network unreachable (no IPv6 route)".to_string()
+            } else {
+                "Network unreachable (no IPv4 route)".to_string()
+            };
+            if remote_addr.is_ipv6() && !v4_addrs.is_empty() && !forced_v4_fallback {
+                forced_v4_fallback = true;
+                attempt_addrs = v4_addrs.clone();
+                idx = 0;
+            }
+            continue;
+        }
 
         let mut client_config = quinn::ClientConfig::new(quic_client_config.clone());
         client_config.transport_config(transport_config.clone());
@@ -713,6 +747,11 @@ mod tests {
         assert_eq!(&back, b"pong");
 
         listener.close();
+    }
+
+    #[test]
+    fn test_udp_route_available_loopback() {
+        assert!(udp_route_available("127.0.0.1:12345".parse().unwrap()));
     }
 
     /// With no permits available the listener must refuse before handshaking.
