@@ -10,6 +10,7 @@ CONF_DIR="/etc/yggdrasil"
 CONF_PATH="$CONF_DIR/yggdrasil.toml"
 CACHE_RAM="/tmp/yggdrasil-auto-peers.json"
 CACHE_FLASH="$CONF_DIR/auto_peers.json"
+KEEP_PATH="/lib/upgrade/keep.d/yggdrasil"
 
 log() {
     echo "[yggdrasil-openwrt] $*"
@@ -29,7 +30,7 @@ if [ "$ACTION" = "uninstall" ]; then
         "$INIT_PATH" stop >/dev/null 2>&1 || true
         "$INIT_PATH" disable >/dev/null 2>&1 || true
     fi
-    rm -f "$INIT_PATH" "$BIN_PATH" "$CACHE_RAM"
+    rm -f "$INIT_PATH" "$BIN_PATH" "$CACHE_RAM" "$KEEP_PATH"
     log "Removed binary and init script. Config kept in $CONF_DIR"
     exit 0
 fi
@@ -258,6 +259,9 @@ stop_service() {
 }
 EOF
 chmod 0755 "$INIT_PATH"
+
+mkdir -p "$(dirname "$KEEP_PATH")"
+printf '%s\n' "$CONF_PATH" > "$KEEP_PATH"
 
 "$INIT_PATH" enable
 "$INIT_PATH" start
