@@ -263,8 +263,13 @@ mkdir -p "$CONF_DIR"
 chmod 0750 "$CONF_DIR"
 if [ ! -f "$CONF_PATH" ]; then
     (umask 077; "$BIN_PATH" --genconf="$CONF_PATH" --no-replace)
+    lan_dev=$(uci -q get network.lan.device 2>/dev/null || true)
+    case "$lan_dev" in
+        ""|*[!A-Za-z0-9_.-]*) lan_dev="br-lan" ;;
+    esac
+    sed -i "s|^filter = \"\*\"\$|filter = \"$lan_dev\"|; s|^types = \[\"ethernet\", \"wifi\"\]\$|types = [\"all\"]|" "$CONF_PATH"
     chmod 0600 "$CONF_PATH"
-    log "Generated config at $CONF_PATH"
+    log "Generated config at $CONF_PATH (multicast: $lan_dev)"
 else
     TMP_BAK="/tmp/yggdrasil.toml.bak.$$"
     cp -p "$CONF_PATH" "$TMP_BAK"
