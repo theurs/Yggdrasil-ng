@@ -9,7 +9,10 @@ return baseclass.extend({
 		if (this._dict !== null)
 			return Promise.resolve(this._dict);
 
-		var raw = (L.env && L.env.lang) ? String(L.env.lang).toLowerCase().replace('_', '-') : 'en';
+		var envLang = (L.env && L.env.lang && L.env.lang !== 'auto')
+			? L.env.lang
+			: (document.documentElement.getAttribute('lang') || navigator.language || 'en');
+		var raw = String(envLang).toLowerCase().replace('_', '-');
 		if (raw === 'en' || raw === 'c') {
 			this._dict = {};
 			return Promise.resolve(this._dict);
