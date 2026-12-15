@@ -30,11 +30,47 @@ if [ "$(id -u)" -ne 0 ]; then
     die "run as root"
 fi
 
+get_tun_ifname() {
+    ifname=$(sed -n 's/^[[:space:]]*if_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF_PATH" 2>/dev/null | head -n1 || true)
+    case "$ifname" in
+        ""|"auto") echo "ygg0" ;;
+        "none")    echo "" ;;
+        *)         echo "$ifname" ;;
+    esac
+}
+
+cleanup_openwrt_network_and_firewall() {
+    command -v uci >/dev/null 2>&1 || return 0
+    tun_dev=$(get_tun_ifname)
+
+    if [ -n "$tun_dev" ]; then
+        proto=$(uci -q get "network.$tun_dev.proto" 2>/dev/null || true)
+        dev=$(uci -q get "network.$tun_dev.device" 2>/dev/null || true)
+        if [ "$proto" = "none" ] && [ "$dev" = "$tun_dev" ]; then
+            uci delete "network.$tun_dev" 2>/dev/null || true
+            uci commit network 2>/dev/null || true
+            /etc/init.d/network reload >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ -n "$(uci -q get firewall.ygg 2>/dev/null || true)" ]; then
+        other_refs=$(uci show firewall 2>/dev/null | grep -E "^firewall\..*\.(src|dest)='ygg'$" | grep -Ev "^firewall\.(lan_ygg|allow_ping_ygg)\." || true)
+        if [ -z "$other_refs" ]; then
+            uci delete firewall.allow_ping_ygg 2>/dev/null || true
+            uci delete firewall.lan_ygg 2>/dev/null || true
+            uci delete firewall.ygg 2>/dev/null || true
+            uci commit firewall 2>/dev/null || true
+            /etc/init.d/firewall reload >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 if [ "$ACTION" = "uninstall" ]; then
     if [ -x "$INIT_PATH" ]; then
         "$INIT_PATH" stop >/dev/null 2>&1 || true
         "$INIT_PATH" disable >/dev/null 2>&1 || true
     fi
+    cleanup_openwrt_network_and_firewall
     rm -f "$INIT_PATH" "$BIN_PATH" "$CACHE_RAM" "$KEEP_PATH"
     rm -rf "$LUCI_VIEW_DIR" "$LUCI_MENU" "$LUCI_ACL" "$LUCI_RPCD"
     rm -f /tmp/luci-indexcache* 2>/dev/null || true
@@ -287,6 +323,63 @@ if [ -d /www/luci-static/resources ]; then
     rm -rf /tmp/luci-modulecache 2>/dev/null || true
     /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 fi
+
+setup_openwrt_network_and_firewall() {
+    command -v uci >/dev/null 2>&1 || return 0
+    tun_dev=$(get_tun_ifname)
+    [ -n "$tun_dev" ] || return 0
+
+    net_changed=0
+    has_net=$(uci show network 2>/dev/null | grep -E "^network\.[^.]+\.(device|ifname)='$tun_dev'$" || true)
+    if [ -z "$has_net" ] && [ -z "$(uci -q get "network.$tun_dev" 2>/dev/null || true)" ]; then
+        log "Adding unmanaged network interface '$tun_dev' (proto=none)..."
+        uci set "network.$tun_dev=interface"
+        uci set "network.$tun_dev.proto=none"
+        uci set "network.$tun_dev.device=$tun_dev"
+        uci commit network
+        net_changed=1
+    fi
+
+    fw_changed=0
+    has_fw_zone=$(uci show firewall 2>/dev/null | grep -E "^firewall\.[^.]+\.(device|network)=.*'$tun_dev'" || true)
+    if [ -z "$has_fw_zone" ] && [ -z "$(uci -q get firewall.ygg 2>/dev/null || true)" ]; then
+        log "Configuring firewall zone 'ygg' for '$tun_dev'..."
+        uci set firewall.ygg=zone
+        uci set firewall.ygg.name='ygg'
+        uci add_list "firewall.ygg.device=$tun_dev"
+        uci add_list "firewall.ygg.network=$tun_dev"
+        uci set firewall.ygg.input='REJECT'
+        uci set firewall.ygg.output='ACCEPT'
+        uci set firewall.ygg.forward='REJECT'
+
+        if uci show firewall 2>/dev/null | grep -Eq "^firewall\.[^.]+\.name='lan'$"; then
+            uci set firewall.lan_ygg=forwarding
+            uci set firewall.lan_ygg.src='lan'
+            uci set firewall.lan_ygg.dest='ygg'
+        fi
+
+        uci set firewall.allow_ping_ygg=rule
+        uci set firewall.allow_ping_ygg.name='Allow-Ping-Ygg'
+        uci set firewall.allow_ping_ygg.src='ygg'
+        uci set firewall.allow_ping_ygg.proto='icmp'
+        uci set firewall.allow_ping_ygg.icmp_type='echo-request'
+        uci set firewall.allow_ping_ygg.family='ipv6'
+        uci set firewall.allow_ping_ygg.target='ACCEPT'
+        uci set firewall.allow_ping_ygg.enabled='1'
+
+        uci commit firewall
+        fw_changed=1
+    fi
+
+    if [ "$net_changed" -eq 1 ]; then
+        /etc/init.d/network reload >/dev/null 2>&1 || true
+    fi
+    if [ "$fw_changed" -eq 1 ]; then
+        /etc/init.d/firewall reload >/dev/null 2>&1 || true
+    fi
+}
+
+setup_openwrt_network_and_firewall
 
 "$INIT_PATH" enable
 "$INIT_PATH" start
