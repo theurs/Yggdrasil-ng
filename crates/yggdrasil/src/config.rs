@@ -527,6 +527,121 @@ impl Config {
         merge_missing(user_doc.as_table_mut(), template_doc.as_table());
         Ok(user_doc.to_string())
     }
+
+    /// Parse JSON config, validate it, and apply it onto `existing_toml`
+    /// (preserving comments and formatting on unchanged keys).
+    pub fn apply_json_to_toml(existing_toml: &str, json_str: &str) -> Result<String, String> {
+        let new_cfg: Config =
+            serde_json::from_str(json_str).map_err(|e| format!("invalid JSON config: {}", e))?;
+
+        let existing_cfg = if existing_toml.trim().is_empty() {
+            None
+        } else {
+            toml::from_str::<Config>(existing_toml).ok()
+        };
+
+        let self_key = if !new_cfg.private_key.is_empty() {
+            new_cfg
+                .signing_key()
+                .map_err(|e| format!("invalid private_key: {}", e))?
+                .verifying_key()
+                .to_bytes()
+        } else if let Some(ref old) = existing_cfg {
+            old.signing_key()
+                .map(|k| k.verifying_key().to_bytes())
+                .unwrap_or([0u8; 32])
+        } else {
+            [0u8; 32]
+        };
+
+        new_cfg.validate(&self_key)?;
+
+        let new_toml_val =
+            toml::Value::try_from(&new_cfg).map_err(|e| format!("TOML encode error: {}", e))?;
+        let new_table = new_toml_val
+            .as_table()
+            .ok_or_else(|| "internal: expected TOML table".to_string())?;
+
+        let base_text = if existing_toml.trim().is_empty() {
+            CONFIG_TEMPLATE.replace("{{PRIVATE_KEY}}", "")
+        } else {
+            existing_toml.to_string()
+        };
+        let mut doc: toml_edit::DocumentMut = base_text
+            .parse()
+            .map_err(|e| format!("invalid existing TOML: {}", e))?;
+
+        sync_toml_table(doc.as_table_mut(), new_table);
+        Ok(doc.to_string())
+    }
+}
+
+fn sync_toml_table(target: &mut toml_edit::Table, source: &toml::map::Map<String, toml::Value>) {
+    target.retain(|k, _| source.contains_key(k));
+
+    for (key, val) in source {
+        // `insert` replaces the item (and its key) with fresh default decor, which
+        // would drop leading comments. Save and restore the existing key decor.
+        let saved_decor = target.key(key).map(|k| k.leaf_decor().clone());
+        match val {
+            toml::Value::Table(sub) => {
+                let needs_new = !matches!(target.get(key), Some(toml_edit::Item::Table(_)));
+                if needs_new {
+                    target.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+                }
+                if let Some(toml_edit::Item::Table(tbl)) = target.get_mut(key) {
+                    sync_toml_table(tbl, sub);
+                }
+            }
+            toml::Value::Array(arr) if !arr.is_empty() && arr.iter().all(|v| v.is_table()) => {
+                let mut aot = toml_edit::ArrayOfTables::new();
+                for elem in arr {
+                    if let Some(src_tbl) = elem.as_table() {
+                        let mut t = toml_edit::Table::new();
+                        sync_toml_table(&mut t, src_tbl);
+                        aot.push(t);
+                    }
+                }
+                target.insert(key, toml_edit::Item::ArrayOfTables(aot));
+            }
+            _ => {
+                target.insert(key, toml_edit::Item::Value(toml_value_to_edit(val)));
+            }
+        }
+        if let Some(decor) = saved_decor {
+            if let Some(mut k) = target.key_mut(key) {
+                *k.leaf_decor_mut() = decor;
+            }
+        }
+    }
+}
+
+fn toml_value_to_edit(val: &toml::Value) -> toml_edit::Value {
+    match val {
+        toml::Value::String(s) => toml_edit::Value::from(s.as_str()),
+        toml::Value::Integer(i) => toml_edit::Value::from(*i),
+        toml::Value::Float(f) => toml_edit::Value::from(*f),
+        toml::Value::Boolean(b) => toml_edit::Value::from(*b),
+        toml::Value::Datetime(dt) => dt
+            .to_string()
+            .parse::<toml_edit::Datetime>()
+            .map(toml_edit::Value::from)
+            .unwrap_or_else(|_| toml_edit::Value::from(dt.to_string())),
+        toml::Value::Array(arr) => {
+            let mut out = toml_edit::Array::new();
+            for item in arr {
+                out.push(toml_value_to_edit(item));
+            }
+            toml_edit::Value::Array(out)
+        }
+        toml::Value::Table(tbl) => {
+            let mut out = toml_edit::InlineTable::new();
+            for (k, v) in tbl {
+                out.insert(k, toml_value_to_edit(v));
+            }
+            toml_edit::Value::InlineTable(out)
+        }
+    }
 }
 
 /// Errors returned by [`Config::normalize_config_text`].
@@ -957,6 +1072,27 @@ mod normalize_tests {
             out.contains("private_key = \"\""),
             "normalize must not mint a key:\n{out}"
         );
+    }
+
+    #[test]
+    fn apply_json_to_toml_preserves_comments_and_validates() {
+        let base = Config::generate_config_text();
+        let mut cfg: Config = toml::from_str(&base).unwrap();
+        cfg.if_name = "ygg".to_string();
+        cfg.firewall.open_tcp = vec![22, 80];
+        let json = serde_json::to_string(&cfg).unwrap();
+
+        let updated = Config::apply_json_to_toml(&base, &json).unwrap();
+        assert!(updated.contains("# Your private key."));
+        assert!(updated.contains("if_name = \"ygg\""));
+        let reparsed: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(reparsed.if_name, "ygg");
+        assert_eq!(reparsed.firewall.open_tcp, vec![22, 80]);
+
+        // Invalid peer URI must be rejected.
+        cfg.peers = vec!["ftp://bad:21".to_string()];
+        let bad_json = serde_json::to_string(&cfg).unwrap();
+        assert!(Config::apply_json_to_toml(&base, &bad_json).is_err());
     }
 
     #[test]

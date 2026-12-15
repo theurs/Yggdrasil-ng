@@ -1,0 +1,16 @@
+{
+	"luci-app-yggdrasil-ng": {
+		"description": "Grant access to Yggdrasil NG LuCI configuration and status",
+		"read": {
+			"ubus": {
+				"luci.yggdrasil-ng": [ "status", "get_dump", "get_config" ],
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.yggdrasil-ng": [ "save_config", "save_raw", "service_action", "peer_action" ]
+			}
+		}
+	}
+}

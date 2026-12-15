@@ -48,6 +48,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = Options::new();
     opts.optflagopt("g", "genconf", "Generate a new configuration (optionally save to FILE)", "FILE");
     opts.optflagopt("", "normalize", "Normalize a config: read from FILE (or stdin if absent), add any missing fields with defaults while preserving user values and comments, and print to stdout", "FILE");
+    opts.optflag("", "config-to-json", "Parse config file (-c) and print as JSON");
+    opts.optopt("", "apply-config-json", "Validate JSON from FILE (or '-') and update config file (-c)", "FILE");
+    opts.optflagopt("", "validate-config", "Validate TOML config from FILE (or -c if absent) and print JSON result", "FILE");
     opts.optopt("c", "config", "Config file path (default: yggdrasil.toml)", "FILE");
     opts.optflag("", "autoconf", "Run without a configuration file (use ephemeral keys)");
     opts.optflag("a", "address", "Print the IPv6 address for the given config and exit");
@@ -158,6 +161,87 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches.opt_present("config-to-json") {
+        let text = match std::fs::read_to_string(&config_path) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": format!("read {}: {}", config_path, e) }));
+                std::process::exit(1);
+            }
+        };
+        match toml::from_str::<Config>(&text) {
+            Ok(cfg) => {
+                println!("{}", serde_json::to_string(&cfg)?);
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": format!("parse TOML: {}", e) }));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(json_src) = matches.opt_str("apply-config-json") {
+        use std::io::Read;
+        let mut json_buf = String::new();
+        let read_res = if json_src == "-" {
+            std::io::stdin().read_to_string(&mut json_buf)
+        } else {
+            File::open(&json_src).and_then(|mut f| f.read_to_string(&mut json_buf))
+        };
+        if let Err(e) = read_res {
+            println!("{}", serde_json::json!({ "ok": false, "error": format!("read JSON: {}", e) }));
+            std::process::exit(1);
+        }
+        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+        match Config::apply_json_to_toml(&existing, &json_buf) {
+            Ok(updated) => {
+                if let Err(e) = write_config_atomic(&config_path, &updated) {
+                    println!("{}", serde_json::json!({ "ok": false, "error": format!("write {}: {}", config_path, e) }));
+                    std::process::exit(1);
+                }
+                println!("{}", serde_json::json!({ "ok": true }));
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if matches.opt_present("validate-config") {
+        use std::io::Read;
+        let mut buf = String::new();
+        let res = match matches.opt_str("validate-config") {
+            Some(path) if path == "-" => std::io::stdin().read_to_string(&mut buf),
+            Some(path) => File::open(&path).and_then(|mut f| f.read_to_string(&mut buf)),
+            None => File::open(&config_path).and_then(|mut f| f.read_to_string(&mut buf)),
+        };
+        if let Err(e) = res {
+            println!("{}", serde_json::json!({ "ok": false, "error": format!("read config: {}", e) }));
+            std::process::exit(1);
+        }
+        match toml::from_str::<Config>(&buf).map_err(|e| format!("TOML error: {}", e)).and_then(|cfg| {
+            let key = if !cfg.private_key.is_empty() {
+                let sk = cfg.signing_key().map_err(|e| format!("private_key: {}", e))?;
+                sk.verifying_key().to_bytes()
+            } else {
+                [0u8; 32]
+            };
+            cfg.validate(&key)
+        }) {
+            Ok(()) => {
+                println!("{}", serde_json::json!({ "ok": true }));
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
                 std::process::exit(1);
             }
         }
@@ -407,6 +491,9 @@ async fn run_node(
     // Accept (and ignore) the rest so parsing doesn't fail
     opts.optflagopt("g", "genconf", "", "FILE");
     opts.optflagopt("", "normalize", "", "FILE");
+    opts.optflag("", "config-to-json", "");
+    opts.optopt("", "apply-config-json", "", "FILE");
+    opts.optflagopt("", "validate-config", "", "FILE");
     opts.optflag("a", "address", "");
     opts.optflag("s", "subnet", "");
     opts.optflag("n", "no-replace", "");
@@ -1016,6 +1103,28 @@ fn init_logging(loglevel: &str, logto: Option<&str>) {
                 .init();
         }
     });
+}
+
+fn write_config_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let p = std::path::Path::new(path);
+    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = format!("{}.tmp.{}", path, std::process::id());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, p)?;
+    Ok(())
 }
 
 fn usage_string() -> String {

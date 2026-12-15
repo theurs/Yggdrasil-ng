@@ -11,6 +11,11 @@ CONF_PATH="$CONF_DIR/yggdrasil.toml"
 CACHE_RAM="/tmp/yggdrasil-auto-peers.json"
 CACHE_FLASH="$CONF_DIR/auto_peers.json"
 KEEP_PATH="/lib/upgrade/keep.d/yggdrasil"
+LUCI_VIEW_DIR="/www/luci-static/resources/view/yggdrasil-ng"
+LUCI_MENU="/usr/share/luci/menu.d/luci-app-yggdrasil-ng.json"
+LUCI_ACL="/usr/share/rpcd/acl.d/luci-app-yggdrasil-ng.json"
+LUCI_RPCD="/usr/share/rpcd/ucode/luci.yggdrasil-ng.uc"
+RAW_BASE="https://raw.githubusercontent.com/$REPO/master/contrib/openwrt/luci"
 
 log() {
     echo "[yggdrasil-openwrt] $*"
@@ -31,7 +36,11 @@ if [ "$ACTION" = "uninstall" ]; then
         "$INIT_PATH" disable >/dev/null 2>&1 || true
     fi
     rm -f "$INIT_PATH" "$BIN_PATH" "$CACHE_RAM" "$KEEP_PATH"
-    log "Removed binary and init script. Config kept in $CONF_DIR"
+    rm -rf "$LUCI_VIEW_DIR" "$LUCI_MENU" "$LUCI_ACL" "$LUCI_RPCD"
+    rm -f /tmp/luci-indexcache* 2>/dev/null || true
+    rm -rf /tmp/luci-modulecache 2>/dev/null || true
+    /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+    log "Removed binary, LuCI UI and init script. Config kept in $CONF_DIR"
     exit 0
 fi
 
@@ -262,6 +271,22 @@ chmod 0755 "$INIT_PATH"
 
 mkdir -p "$(dirname "$KEEP_PATH")"
 printf '%s\n' "$CONF_PATH" > "$KEEP_PATH"
+
+if [ -d /www/luci-static/resources ]; then
+    log "Installing LuCI Web UI (Services -> Yggdrasil NG)..."
+    mkdir -p "$LUCI_VIEW_DIR" "$(dirname "$LUCI_MENU")" "$(dirname "$LUCI_ACL")" "$(dirname "$LUCI_RPCD")"
+    download_file "$RAW_BASE/usr/share/rpcd/ucode/luci.yggdrasil-ng.uc" "$LUCI_RPCD"
+    download_file "$RAW_BASE/usr/share/rpcd/acl.d/luci-app-yggdrasil-ng.json" "$LUCI_ACL"
+    download_file "$RAW_BASE/usr/share/luci/menu.d/luci-app-yggdrasil-ng.json" "$LUCI_MENU"
+    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/i18n.js" "$LUCI_VIEW_DIR/i18n.js"
+    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/translations.json" "$LUCI_VIEW_DIR/translations.json"
+    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/status.js" "$LUCI_VIEW_DIR/status.js"
+    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/settings.js" "$LUCI_VIEW_DIR/settings.js"
+    chmod 0644 "$LUCI_RPCD" "$LUCI_ACL" "$LUCI_MENU" "$LUCI_VIEW_DIR/"*
+    rm -f /tmp/luci-indexcache* 2>/dev/null || true
+    rm -rf /tmp/luci-modulecache 2>/dev/null || true
+    /etc/init.d/rpcd restart >/dev/null 2>&1 || true
+fi
 
 "$INIT_PATH" enable
 "$INIT_PATH" start
