@@ -25,23 +25,30 @@ var callSaveRaw = rpc.declare({
 	expect: {}
 });
 
-function addBoolFlag(sec, name, title, desc) {
-	var o = sec.option(form.Flag, name, title, desc);
-	o.enabled = true;
-	o.disabled = false;
+function addOpt(sec, tab, type, name, title, desc) {
+	return tab
+		? sec.taboption(tab, type, name, title, desc)
+		: sec.option(type, name, title, desc);
+}
+
+function addBoolFlag(sec, name, title, desc, tab) {
+	var o = addOpt(sec, tab, form.Flag, name, title, desc);
+	o.enabled = '1';
+	o.disabled = '0';
+	o.default = '0';
 	o.rmempty = false;
 	o.cfgvalue = function(sid) {
 		var v = this.map.data.get(this.config, sid, this.option);
-		return (v === true || v === '1' || v === 1);
+		return (v === true || v === '1' || v === 1) ? '1' : '0';
 	};
 	o.write = function(sid, value) {
-		this.map.data.set(this.config, sid, this.option, (value === true || value === '1' || value === 1));
+		this.map.data.set(this.config, sid, this.option, (value === '1' || value === true || value === 1));
 	};
 	return o;
 }
 
-function addIntValue(sec, name, title, desc, datatype) {
-	var o = sec.option(form.Value, name, title, desc);
+function addIntValue(sec, name, title, desc, datatype, tab) {
+	var o = addOpt(sec, tab, form.Value, name, title, desc);
 	o.datatype = datatype || 'uinteger';
 	o.rmempty = false;
 	o.cfgvalue = function(sid) {
@@ -73,8 +80,8 @@ function addPortList(sec, name, title, desc) {
 	return o;
 }
 
-function addJsonValue(sec, name, title, desc) {
-	var o = sec.option(form.TextValue, name, title, desc);
+function addJsonValue(sec, name, title, desc, tab) {
+	var o = addOpt(sec, tab, form.TextValue, name, title, desc);
 	o.rows = 6;
 	o.monospace = true;
 	o.cfgvalue = function(sid) {
@@ -168,16 +175,14 @@ return view.extend({
 
 		// General
 		s.taboption('general', form.Value, 'if_name', tr('Interface name'), tr('"auto" (ygg0) or "none" to disable TUN'));
-		addIntValue(s.taboption_ref ? s : s, 'if_mtu', tr('Interface MTU'));
-		var oMtu = s.children.pop(); oMtu.tab = 'general'; s.tabs.general.children.push(oMtu);
+		addIntValue(s, 'if_mtu', tr('Interface MTU'), '', 'uinteger', 'general');
 
 		s.taboption('general', form.Value, 'admin_listen', tr('Admin socket'));
 		s.taboption('general', form.DynamicList, 'listen', tr('Listen addresses'));
 		var oGp = s.taboption('general', form.Value, 'group_password', tr('Group password'), tr('Private network password for encrypted sessions (empty = open mesh)'));
 		oGp.password = true;
 
-		var oPriv = addBoolFlag(s, 'node_info_privacy', tr('Hide node_info'));
-		oPriv.tab = 'general'; s.children.pop(); s.tabs.general.children.push(oPriv);
+		addBoolFlag(s, 'node_info_privacy', tr('Hide node_info'), '', 'general');
 
 		s.taboption('general', form.DynamicList, 'allowed_public_keys', tr('Allowed public keys'), tr('If non-empty, only these peer keys may connect'));
 		var oPk = s.taboption('general', form.Value, 'private_key', tr('Private key (hex)'), tr('Changing private key changes your Yggdrasil IPv6 address and restarts the node'));
@@ -217,8 +222,7 @@ return view.extend({
 		sj.option(form.DynamicList, 'stun_servers', tr('STUN servers'));
 		sj.option(form.DynamicList, 'whitelist', tr('Jumper whitelist'));
 
-		var omc = addJsonValue(s, 'multicast_interfaces', tr('Multicast interfaces (JSON)'));
-		omc.tab = 'jumper'; s.children.pop(); s.tabs.jumper.children.push(omc);
+		addJsonValue(s, 'multicast_interfaces', tr('Multicast interfaces (JSON)'), '', 'jumper');
 
 		// CKR
 		if (cfg.tunnel_routing) {
