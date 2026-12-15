@@ -100,6 +100,74 @@ ensure_tun() {
     [ -c /dev/net/tun ] || die "/dev/net/tun still unavailable after kmod-tun install"
 }
 
+kill_by_bin() {
+    target_bin="$1"
+    for p in /proc/[0-9]*; do
+        [ -d "$p" ] || continue
+        pid=${p#/proc/}
+        cmd=""
+        exe=""
+        if [ -r "$p/cmdline" ]; then
+            cmd=$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | head -n1 || true)
+        fi
+        exe=$(readlink "$p/exe" 2>/dev/null || true)
+        if [ "$cmd" = "$target_bin" ] || [ "$exe" = "$target_bin" ]; then
+            log "Stopping legacy process $target_bin (pid $pid)..."
+            kill "$pid" 2>/dev/null || true
+            sleep 1
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done
+}
+
+LEGACY_IFACES=""
+
+cleanup_legacy_yggdrasil() {
+    uci_dirty=0
+    if command -v uci >/dev/null 2>&1; then
+        ifaces=$(uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='yggdrasil'$/\1/p" || true)
+        for iface in $ifaces; do
+            LEGACY_IFACES="$LEGACY_IFACES $iface"
+            disabled=$(uci -q get "network.$iface.disabled" 2>/dev/null || true)
+            if [ "$disabled" != "1" ]; then
+                log "Disabling legacy netifd interface '$iface' (config kept in /etc/config/network)..."
+                ifdown "$iface" >/dev/null 2>&1 || true
+                uci set "network.$iface.disabled=1" 2>/dev/null || true
+                uci_dirty=1
+            fi
+        done
+        if [ "$uci_dirty" -eq 1 ]; then
+            uci commit network 2>/dev/null || true
+        fi
+    fi
+
+    if command -v apk >/dev/null 2>&1; then
+        pkgs=$(apk info 2>/dev/null | grep -E '^(luci-proto-yggdrasil|luci-i18n-yggdrasil.*|yggdrasil-jumper|yggdrasil)$' | tr '\n' ' ' || true)
+        if [ -n "${pkgs% }" ]; then
+            log "Removing legacy packages: $pkgs"
+            # shellcheck disable=SC2086
+            apk del $pkgs || true
+        fi
+    elif command -v opkg >/dev/null 2>&1; then
+        pkgs=$(opkg list-installed 2>/dev/null | cut -d' ' -f1 | grep -E '^(luci-proto-yggdrasil|luci-i18n-yggdrasil.*|yggdrasil-jumper|yggdrasil)$' | tr '\n' ' ' || true)
+        if [ -n "${pkgs% }" ]; then
+            log "Removing legacy packages: $pkgs"
+            # shellcheck disable=SC2086
+            opkg remove $pkgs || true
+        fi
+    fi
+
+    kill_by_bin "/usr/sbin/yggdrasil-jumper"
+    kill_by_bin "/usr/sbin/yggdrasil"
+
+    for iface in $LEGACY_IFACES; do
+        if ip link show dev "$iface" >/dev/null 2>&1; then
+            log "Removing leftover legacy interface '$iface'..."
+            ip link del "$iface" 2>/dev/null || true
+        fi
+    done
+}
+
 ARCH=$(detect_arch)
 if [ "$ACTION" = "latest" ]; then
     URL="https://github.com/$REPO/releases/latest/download/yggdrasil-$ARCH"
@@ -121,6 +189,8 @@ log "Verified binary: $VER_OUT ($ARCH)"
 if [ -x "$INIT_PATH" ]; then
     "$INIT_PATH" stop >/dev/null 2>&1 || true
 fi
+
+cleanup_legacy_yggdrasil
 
 mv "$TMP_BIN" "$BIN_PATH"
 trap - EXIT
@@ -195,4 +265,9 @@ chmod 0755 "$INIT_PATH"
 sleep 2
 log "Status:"
 "$BIN_PATH" getSelf || true
+for iface in $LEGACY_IFACES; do
+    if [ "$iface" != "ygg0" ]; then
+        log "NOTE: legacy interface '$iface' was found; if /etc/config/firewall references '$iface', set if_name = \"$iface\" in $CONF_PATH or update firewall rules to 'ygg0'."
+    fi
+done
 log "Done. Logs: logread -e yggdrasil | Peers: yggdrasil getPeers"
