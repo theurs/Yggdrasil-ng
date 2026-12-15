@@ -1,0 +1,79 @@
+name: Publish Mirror (GitHub Pages)
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to mirror (leave blank for latest)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Prepare site from release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          fi
+          echo "Mirroring release tag: $TAG"
+
+          mkdir -p "_site/releases/latest" "_site/releases/${TAG}" "_site/openwrt"
+          gh release download "$TAG" --repo "${GITHUB_REPOSITORY}" -D dl \
+            -p 'yggdrasil-amd64' -p 'yggdrasil-arm64' -p 'yggdrasil-armhf' \
+            -p 'yggdrasil-armv6' -p 'yggdrasil-i686' -p 'yggdrasil-mips' \
+            -p 'yggdrasil-mipsel' -p 'yggdrasil-mips64' -p 'yggdrasil-mips64el'
+
+          for f in dl/yggdrasil-*; do
+            base=$(basename "$f")
+            cp "$f" "_site/releases/latest/$base"
+            cp "$f" "_site/releases/${TAG}/$base"
+          done
+
+          cp -r contrib/openwrt/* _site/openwrt/
+
+          cat <<EOF > _site/index.html
+          <!doctype html>
+          <meta charset="utf-8">
+          <title>Yggdrasil-ng Mirror</title>
+          <h1>Yggdrasil-ng OpenWrt Mirror</h1>
+          <p>Mirrored tag: <code>${TAG}</code></p>
+          <pre>uclient-fetch -qO- https://theurs.github.io/Yggdrasil-ng/openwrt/install.sh | sh</pre>
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

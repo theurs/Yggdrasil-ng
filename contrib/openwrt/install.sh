@@ -2,6 +2,7 @@
 set -eu
 
 REPO="${YGG_REPO:-theurs/Yggdrasil-ng}"
+MIRROR_BASE="${YGG_MIRROR:-https://theurs.github.io/Yggdrasil-ng}"
 ACTION="${1:-latest}"
 
 BIN_PATH="/usr/bin/yggdrasil"
@@ -16,6 +17,7 @@ LUCI_MENU="/usr/share/luci/menu.d/luci-app-yggdrasil-ng.json"
 LUCI_ACL="/usr/share/rpcd/acl.d/luci-app-yggdrasil-ng.json"
 LUCI_RPCD="/usr/share/rpcd/ucode/luci.yggdrasil-ng.uc"
 RAW_BASE="https://raw.githubusercontent.com/$REPO/master/contrib/openwrt/luci"
+MIRROR_LUCI_BASE="$MIRROR_BASE/openwrt/luci"
 
 log() {
     echo "[yggdrasil-openwrt] $*"
@@ -119,14 +121,28 @@ download_file() {
     url="$1"
     dest="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL -o "$dest" "$url"
+        curl -fsSL --connect-timeout 10 --max-time 120 -o "$dest" "$url"
     elif command -v uclient-fetch >/dev/null 2>&1; then
-        uclient-fetch -q -O "$dest" "$url"
+        uclient-fetch -T 10 -q -O "$dest" "$url"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$dest" "$url"
+        wget -T 10 -q -O "$dest" "$url"
     else
         die "no curl, uclient-fetch or wget found"
     fi
+}
+
+download_with_mirror() {
+    primary="$1"
+    fallback="$2"
+    dest="$3"
+    if download_file "$primary" "$dest" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$fallback" ]; then
+        log "Primary download failed, trying mirror ($fallback)..."
+        download_file "$fallback" "$dest" && return 0
+    fi
+    return 1
 }
 
 ensure_tun() {
@@ -217,8 +233,10 @@ cleanup_legacy_yggdrasil() {
 ARCH=$(detect_arch)
 if [ "$ACTION" = "latest" ]; then
     URL="https://github.com/$REPO/releases/latest/download/yggdrasil-$ARCH"
+    MIRROR_URL="$MIRROR_BASE/releases/latest/yggdrasil-$ARCH"
 else
     URL="https://github.com/$REPO/releases/download/$ACTION/yggdrasil-$ARCH"
+    MIRROR_URL="$MIRROR_BASE/releases/$ACTION/yggdrasil-$ARCH"
 fi
 
 ensure_tun
@@ -227,7 +245,7 @@ TMP_BIN="/tmp/yggdrasil.new.$$"
 trap 'rm -f "$TMP_BIN"' EXIT
 
 log "Downloading $URL..."
-download_file "$URL" "$TMP_BIN" || die "download failed: $URL"
+download_with_mirror "$URL" "$MIRROR_URL" "$TMP_BIN" || die "download failed: $URL"
 chmod 0755 "$TMP_BIN"
 VER_OUT=$("$TMP_BIN" -v 2>/dev/null) || die "downloaded binary failed to run (-v)"
 log "Verified binary: $VER_OUT ($ARCH)"
@@ -308,16 +326,23 @@ chmod 0755 "$INIT_PATH"
 mkdir -p "$(dirname "$KEEP_PATH")"
 printf '%s\n' "$CONF_PATH" > "$KEEP_PATH"
 
+download_luci() {
+    rel="$1"
+    dest="$2"
+    download_with_mirror "$RAW_BASE/$rel" "$MIRROR_LUCI_BASE/$rel" "$dest" \
+        || die "failed to download LuCI file: $rel"
+}
+
 if [ -d /www/luci-static/resources ]; then
     log "Installing LuCI Web UI (Services -> Yggdrasil NG)..."
     mkdir -p "$LUCI_VIEW_DIR" "$(dirname "$LUCI_MENU")" "$(dirname "$LUCI_ACL")" "$(dirname "$LUCI_RPCD")"
-    download_file "$RAW_BASE/usr/share/rpcd/ucode/luci.yggdrasil-ng.uc" "$LUCI_RPCD"
-    download_file "$RAW_BASE/usr/share/rpcd/acl.d/luci-app-yggdrasil-ng.json" "$LUCI_ACL"
-    download_file "$RAW_BASE/usr/share/luci/menu.d/luci-app-yggdrasil-ng.json" "$LUCI_MENU"
-    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/i18n.js" "$LUCI_VIEW_DIR/i18n.js"
-    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/translations.json" "$LUCI_VIEW_DIR/translations.json"
-    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/status.js" "$LUCI_VIEW_DIR/status.js"
-    download_file "$RAW_BASE/www/luci-static/resources/view/yggdrasil-ng/settings.js" "$LUCI_VIEW_DIR/settings.js"
+    download_luci "usr/share/rpcd/ucode/luci.yggdrasil-ng.uc" "$LUCI_RPCD"
+    download_luci "usr/share/rpcd/acl.d/luci-app-yggdrasil-ng.json" "$LUCI_ACL"
+    download_luci "usr/share/luci/menu.d/luci-app-yggdrasil-ng.json" "$LUCI_MENU"
+    download_luci "www/luci-static/resources/view/yggdrasil-ng/i18n.js" "$LUCI_VIEW_DIR/i18n.js"
+    download_luci "www/luci-static/resources/view/yggdrasil-ng/translations.json" "$LUCI_VIEW_DIR/translations.json"
+    download_luci "www/luci-static/resources/view/yggdrasil-ng/status.js" "$LUCI_VIEW_DIR/status.js"
+    download_luci "www/luci-static/resources/view/yggdrasil-ng/settings.js" "$LUCI_VIEW_DIR/settings.js"
     chmod 0644 "$LUCI_RPCD" "$LUCI_ACL" "$LUCI_MENU" "$LUCI_VIEW_DIR/"*
     rm -f /tmp/luci-indexcache* 2>/dev/null || true
     rm -rf /tmp/luci-modulecache 2>/dev/null || true

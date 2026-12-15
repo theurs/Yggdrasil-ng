@@ -94,6 +94,12 @@ Prebuilt binaries are published for `amd64`, `arm64`, `armhf`, `armv6`, `i686`, 
 uclient-fetch -qO- https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh
 ```
 
+If `github.com` or `raw.githubusercontent.com` is blocked on the router, run via the GitHub Pages mirror (`install.sh` also falls back to this mirror automatically):
+
+```sh
+uclient-fetch -qO- https://theurs.github.io/Yggdrasil-ng/openwrt/install.sh | sh
+```
+
 The installer auto-detects the router architecture (including `aarch64` → `arm64` and MIPS endianness), installs `kmod-tun` if needed (`apk` or `opkg`), downloads and verifies the binary, generates or normalizes `/etc/yggdrasil/yggdrasil.toml`, and installs a `procd` service (`/etc/init.d/yggdrasil`). The auto-peers cache lives in RAM (`/tmp/yggdrasil-auto-peers.json`) and is saved to flash only on a clean stop/reboot, sparing the flash from constant writes.
 
 Updates and removal:
