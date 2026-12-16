@@ -138,7 +138,7 @@ fn quic_transport_config() -> quinn::TransportConfig {
     transport.max_idle_timeout(Some(
         Duration::from_secs(60).try_into().expect("valid idle timeout"),
     ));
-    transport.keep_alive_interval(Some(Duration::from_secs(20)));
+    transport.keep_alive_interval(Some(Duration::from_secs(8)));
     transport.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW));
     transport.max_concurrent_bidi_streams(1u32.into());
     transport.max_concurrent_uni_streams(0u32.into());

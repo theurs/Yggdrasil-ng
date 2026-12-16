@@ -32,9 +32,12 @@ use crate::core::Core;
 use crate::links::{self, LinkOptions, LinkType, Stream};
 use crate::transport::quic;
 
-const MONITOR_INTERVAL: Duration = Duration::from_secs(3);
-const MIN_SESSION_UPTIME_SECS: f64 = 4.0;
-const STUN_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+const MONITOR_INTERVAL: Duration = Duration::from_secs(2);
+const MIN_SESSION_UPTIME_SECS: f64 = 1.5;
+const SECONDARY_INITIATE_UPTIME_SECS: f64 = 6.0;
+const OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_NATIVE_NO_ANSWER: u32 = 3;
+const STUN_QUERY_TIMEOUT: Duration = Duration::from_millis(900);
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_RESPONSE: u16 = 0x0101;
@@ -112,6 +115,7 @@ struct PeerJumperState {
     in_progress: bool,
     cooldown_until: Option<Instant>,
     consecutive_failures: u32,
+    consecutive_no_answer: u32,
     advertises_jumper: Option<bool>,
     native_unsupported: bool,
 }
@@ -346,6 +350,7 @@ async fn run_manager(
                             }
                             st.in_progress = true;
                             st.native_unsupported = false;
+                            st.consecutive_no_answer = 0;
                         }
 
                         let core = core.clone();
@@ -399,10 +404,17 @@ async fn run_manager(
 
                 // Initiate traversal for eligible active sessions.
                 for sess in sessions {
-                    if sess.uptime_seconds < MIN_SESSION_UPTIME_SECS {
+                    let key = sess.key;
+                    // Stagger initiation so both sides don't send Offers simultaneously
+                    // and decline each other into cooldown.
+                    let min_uptime = if core.public_key < key {
+                        MIN_SESSION_UPTIME_SECS
+                    } else {
+                        SECONDARY_INITIATE_UPTIME_SECS
+                    };
+                    if sess.uptime_seconds < min_uptime {
                         continue;
                     }
-                    let key = sess.key;
                     let peer_ip = addr_to_ipv6(&key);
 
                     if let Some(ref wl) = *whitelist {
@@ -484,14 +496,21 @@ async fn run_manager(
                             )
                             .await
                             {
-                                Ok(o) => outcome = Some(o),
+                                Ok(o) => {
+                                    let mut states = peer_states.lock().await;
+                                    let st = states.entry(key).or_default();
+                                    st.consecutive_no_answer = 0;
+                                    st.native_unsupported = false;
+                                    outcome = Some(o);
+                                }
                                 Err(NativeErr::NoAnswer) => {
-                                    peer_states
-                                        .lock()
-                                        .await
-                                        .entry(key)
-                                        .or_default()
-                                        .native_unsupported = true;
+                                    let mut states = peer_states.lock().await;
+                                    let st = states.entry(key).or_default();
+                                    st.consecutive_no_answer =
+                                        st.consecutive_no_answer.saturating_add(1);
+                                    if st.consecutive_no_answer >= MAX_NATIVE_NO_ANSWER {
+                                        st.native_unsupported = true;
+                                    }
                                 }
                                 Err(NativeErr::Failed) => {
                                     outcome = Some(BridgeOutcome::Failed);
@@ -679,7 +698,7 @@ async fn initiate_native_traversal(
         return Err(NativeErr::Failed);
     }
 
-    let answer = match tokio::time::timeout(Duration::from_secs(3), rx).await {
+    let answer = match tokio::time::timeout(OFFER_ANSWER_TIMEOUT, rx).await {
         Ok(Ok(ans)) => ans,
         _ => {
             pending_offers.lock().await.remove(&session_id);
@@ -1184,19 +1203,32 @@ struct BoundCandidate {
 }
 
 async fn discover_stun_candidates(config: &JumperConfig) -> Vec<BoundCandidate> {
-    let mut out = Vec::new();
     let mut servers = config.stun_servers.clone();
     servers.shuffle(&mut rand::thread_rng());
 
-    if config.allow_ipv4 {
-        if let Some(c) = stun_discover_family(false, &servers).await {
-            out.push(c);
+    let (v4, v6) = tokio::join!(
+        async {
+            if config.allow_ipv4 {
+                stun_discover_family(false, &servers).await
+            } else {
+                None
+            }
+        },
+        async {
+            if config.allow_ipv6 {
+                stun_discover_family(true, &servers).await
+            } else {
+                None
+            }
         }
+    );
+
+    let mut out = Vec::new();
+    if let Some(c) = v4 {
+        out.push(c);
     }
-    if config.allow_ipv6 {
-        if let Some(c) = stun_discover_family(true, &servers).await {
-            out.push(c);
-        }
+    if let Some(c) = v6 {
+        out.push(c);
     }
     out
 }
@@ -1222,38 +1254,63 @@ async fn stun_discover_family(ipv6: bool, servers: &[String]) -> Option<BoundCan
     let std_sock: std::net::UdpSocket = sock.into();
     let udp = UdpSocket::from_std(std_sock).ok()?;
 
-    let mut buf = [0u8; 256];
+    let mut dns_set = tokio::task::JoinSet::new();
     for srv in servers.iter().take(4) {
-        let Ok(addrs) = tokio::net::lookup_host(srv.as_str()).await else {
-            continue;
-        };
-        let Some(target) = addrs.into_iter().find(|a| a.is_ipv6() == ipv6) else {
-            continue;
-        };
-        let tx_id: [u8; 12] = rand::random();
-        let req = encode_stun_binding_request(tx_id, None);
-        if udp.send_to(&req, target).await.is_err() {
-            continue;
-        }
-        let res = tokio::time::timeout(STUN_QUERY_TIMEOUT, async {
-            loop {
-                let (n, _from) = udp.recv_from(&mut buf).await.ok()?;
-                if let Some((mtype, rtid, mapped)) = decode_stun_basic(&buf[..n]) {
-                    if mtype == STUN_BINDING_RESPONSE && rtid == tx_id {
-                        if let Some(addr) = mapped {
-                            return Some(addr);
+        let srv = srv.clone();
+        dns_set.spawn(async move {
+            tokio::net::lookup_host(srv.as_str())
+                .await
+                .ok()?
+                .into_iter()
+                .find(|a| a.is_ipv6() == ipv6)
+        });
+    }
+
+    let mut pending_ids: Vec<[u8; 12]> = Vec::with_capacity(4);
+    let mut buf = [0u8; 256];
+    let mut dns_done = false;
+
+    let res = tokio::time::timeout(STUN_QUERY_TIMEOUT, async {
+        loop {
+            tokio::select! {
+                res = dns_set.join_next(), if !dns_done => {
+                    match res {
+                        Some(Ok(Some(target))) => {
+                            let tx_id: [u8; 12] = rand::random();
+                            let req = encode_stun_binding_request(tx_id, None);
+                            if udp.send_to(&req, target).await.is_ok() {
+                                pending_ids.push(tx_id);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            dns_done = true;
+                            if pending_ids.is_empty() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                recv = udp.recv_from(&mut buf), if !pending_ids.is_empty() => {
+                    // Ignore transient ICMP unreachable (WSAECONNRESET on Windows) from one STUN server.
+                    if let Ok((n, _from)) = recv {
+                        if let Some((mtype, rtid, Some(addr))) = decode_stun_basic(&buf[..n]) {
+                            if mtype == STUN_BINDING_RESPONSE && pending_ids.contains(&rtid) {
+                                return Some(addr);
+                            }
                         }
                     }
                 }
             }
-        })
-        .await;
-        if let Ok(Some(ext)) = res {
-            return Some(BoundCandidate {
-                socket: udp,
-                external: ext,
-            });
         }
+    })
+    .await;
+
+    if let Ok(Some(ext)) = res {
+        return Some(BoundCandidate {
+            socket: udp,
+            external: ext,
+        });
     }
     None
 }
@@ -1354,7 +1411,7 @@ async fn run_punch_and_bridge(
     }
 
     if !got_remote_ack {
-        tracing::debug!("Jumper NAT traversal failed for {} ({})", addr_for_key(&peer_key), remote_cand);
+        tracing::info!("Jumper NAT traversal failed for {} ({})", addr_for_key(&peer_key), remote_cand);
         return BridgeOutcome::Failed;
     }
 
@@ -1579,7 +1636,7 @@ async fn monitor_bridge_quality(
                 return;
             }
             if let Some(rtt) =
-                send_native_ping(&core, peer_key, &pending_pings, Duration::from_millis(1500))
+                send_native_ping(&core, peer_key, &pending_pings, Duration::from_millis(3000))
                     .await
             {
                 min_rtt = Some(min_rtt.map_or(rtt, |m| m.min(rtt)));
