@@ -1562,16 +1562,22 @@ async fn dial_stream_measured(
         .peer_addr()
         .map_err(|e| format!("peer_addr: {}", e))?;
 
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+
     if let Some(connector) = tls_connector {
-        // Use SNI from options (explicit ?sni= or hostname fallback), else raw host
-        let sni_host = sni.map(str::to_string).unwrap_or_else(|| host.to_string());
-        let server_name = rustls::pki_types::ServerName::try_from(sni_host)
-            .unwrap_or_else(|_| {
-                // Fallback to using IP address as server name if hostname parsing fails
-                rustls::pki_types::ServerName::IpAddress(
-                    rustls::pki_types::IpAddr::try_from(host).expect("invalid hostname"),
-                )
-            });
+        // Use SNI from options (explicit ?sni= or hostname fallback), else bare host
+        let sni_host = sni
+            .map(str::to_string)
+            .unwrap_or_else(|| bare_host.to_string());
+        let server_name = rustls::pki_types::ServerName::try_from(sni_host.clone())
+            .or_else(|_| {
+                rustls::pki_types::IpAddr::try_from(bare_host)
+                    .map(rustls::pki_types::ServerName::IpAddress)
+            })
+            .map_err(|_| format!("invalid TLS server name: {}", sni_host))?;
         let tls_stream = tokio::time::timeout(UPGRADE_TIMEOUT, connector.connect(server_name, stream))
             .await
             .map_err(|_| "TLS handshake timed out".to_string())?
@@ -1586,7 +1592,7 @@ async fn dial_stream_measured(
                 .and_then(|certs| certs.first().cloned());
             let ws = tokio::time::timeout(
                 UPGRADE_TIMEOUT,
-                ws::ws_client_handshake(Box::new(tls_stream), host, port, path, remote_addr, peer_cert),
+                ws::ws_client_handshake(Box::new(tls_stream), bare_host, port, path, remote_addr, peer_cert),
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
@@ -1598,7 +1604,7 @@ async fn dial_stream_measured(
         if use_ws {
             let ws = tokio::time::timeout(
                 UPGRADE_TIMEOUT,
-                ws::ws_client_handshake(Box::new(stream), host, port, path, remote_addr, None),
+                ws::ws_client_handshake(Box::new(stream), bare_host, port, path, remote_addr, None),
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
@@ -1701,8 +1707,12 @@ fn parse_link_options(url: &Url) -> Result<LinkOptions, String> {
     // If no explicit SNI was set, fall back to URI hostname (if not an IP)
     if opts.tls_sni.is_none() {
         if let Some(host) = url.host_str() {
-            if host.parse::<std::net::IpAddr>().is_err() {
-                opts.tls_sni = Some(host.to_string());
+            let bare_host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            if bare_host.parse::<std::net::IpAddr>().is_err() {
+                opts.tls_sni = Some(bare_host.to_string());
             }
         }
     }
@@ -1884,6 +1894,10 @@ mod tests {
         let url = Url::parse("tls://192.168.1.1:12345").unwrap();
         let opts = parse_link_options(&url).unwrap();
         assert_eq!(opts.tls_sni, None);
+
+        let url_v6 = Url::parse("tls://[2001:470:1f13:e56::64]:39575").unwrap();
+        let opts_v6 = parse_link_options(&url_v6).unwrap();
+        assert_eq!(opts_v6.tls_sni, None);
     }
 
     #[test]
