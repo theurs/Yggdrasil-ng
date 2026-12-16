@@ -171,6 +171,8 @@ struct CachedPeer {
     #[serde(default)]
     failures: u32,
     #[serde(default)]
+    post_connect_failures: u32,
+    #[serde(default)]
     cooldown_until_unix: u64,
 }
 
@@ -446,7 +448,7 @@ async fn run_manager(
         let mut healthy_manual_stable = 0usize;
 
         for p in &active_peers {
-            if !p.inbound && p.up && !is_link_local_uri(&p.uri) {
+            if !p.inbound && !p.ephemeral && p.up && !is_link_local_uri(&p.uri) {
                 active_global_uris.insert(p.uri.clone());
                 active_keys.insert(p.key);
                 if let Some(h) = uri_host(&p.uri) {
@@ -459,6 +461,10 @@ async fn run_manager(
                 } else if p.uptime_secs >= STABLE_SURPLUS_GRACE_SECS {
                     healthy_manual_stable += 1;
                 }
+            } else if p.ephemeral && p.up {
+                // Keep direct jumper/multicast keys out of auto-peer selection,
+                // without counting temporary links toward target_peers.
+                active_keys.insert(p.key);
             }
         }
 
@@ -474,7 +480,9 @@ async fn run_manager(
                 active_auto_peers.retain(|(u, _, _)| u != uri);
                 evicted_auto_uris.insert(uri.clone());
                 let entry = cache.peers.entry(uri.clone()).or_default();
-                entry.failures = entry.failures.saturating_add(1);
+                entry.rtt_ms = None;
+                entry.post_connect_failures = entry.post_connect_failures.saturating_add(1);
+                entry.failures = entry.failures.saturating_add(1).max(entry.post_connect_failures);
                 let cd_secs = (AUTO_COOLDOWN_BASE_SECS
                     << entry.failures.saturating_sub(1).min(4))
                 .min(AUTO_COOLDOWN_MAX_SECS);
@@ -504,6 +512,7 @@ async fn run_manager(
                 if let Some(c) = cache.peers.get_mut(uri) {
                     c.last_ok_unix = now;
                     c.failures = 0;
+                    c.post_connect_failures = 0;
                     c.cooldown_until_unix = 0;
                 }
             }
@@ -717,14 +726,44 @@ async fn run_manager(
                         ) {
                             continue;
                         }
+                        last_upgrade_at = Some(Instant::now());
+                        let probe_res = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            res = probe_candidate(&cand_uri, &core) => res,
+                        };
+                        let live_cand_rtt = match probe_res {
+                            Ok((rtt_ms, pk)) => {
+                                let entry = cache.peers.entry(cand_uri.clone()).or_default();
+                                entry.rtt_ms = Some(rtt_ms);
+                                entry.pub_key = pk.map(hex::encode);
+                                entry.last_ok_unix = now;
+                                entry.failures = entry.post_connect_failures;
+                                entry.cooldown_until_unix = 0;
+                                cache_dirty = true;
+                                rtt_ms
+                            }
+                            Err(_) => {
+                                let entry = cache.peers.entry(cand_uri.clone()).or_default();
+                                entry.rtt_ms = None;
+                                entry.failures = entry.failures.saturating_add(1);
+                                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
+                                    << entry.failures.saturating_sub(1).min(4))
+                                .min(AUTO_COOLDOWN_MAX_SECS);
+                                entry.cooldown_until_unix = now + cd_secs;
+                                cache_dirty = true;
+                                continue;
+                            }
+                        };
+                        if !is_significantly_faster(live_cand_rtt, worst_rtt) {
+                            continue;
+                        }
                         if core.add_auto_peer(&cand_uri).await.is_ok() {
-                            last_upgrade_at = Some(Instant::now());
                             tracing::info!(
-                                "AutoPeers: upgrading slow peer {} (probe ~{}ms) with faster {} (probe ~{}ms)",
+                                "AutoPeers: upgrading slow peer {} (rtt ~{}ms) with faster {} (rtt ~{}ms)",
                                 worst_uri,
                                 worst_rtt,
                                 cand_uri,
-                                cand_rtt
+                                live_cand_rtt
                             );
                         }
                         break;
@@ -785,7 +824,8 @@ fn apply_probe_results(
                 entry.rtt_ms = Some(rtt_ms);
                 entry.pub_key = pk.map(hex::encode);
                 entry.last_ok_unix = now;
-                entry.failures = 0;
+                // Keep post_connect_failures until a real ironwood session stays up >= 30s.
+                entry.failures = entry.post_connect_failures;
                 entry.cooldown_until_unix = 0;
                 let sp = scheme_priority(&uri, schemes);
                 good.push((uri, rtt_ms, sp));
@@ -840,10 +880,12 @@ fn merge_fetched_peers(cache: &mut PeerCache, fetched: Vec<String>) -> usize {
 }
 
 fn effective_peer_rtt(cached: Option<&CachedPeer>, live_latency_ms: f64) -> u64 {
-    if live_latency_ms > 0.0 {
+    if let Some(rtt) = cached.and_then(|c| c.rtt_ms) {
+        rtt
+    } else if live_latency_ms > 0.0 {
         live_latency_ms.round().max(1.0) as u64
     } else {
-        cached.and_then(|c| c.rtt_ms).unwrap_or(u64::MAX)
+        u64::MAX
     }
 }
 
@@ -1611,6 +1653,7 @@ mod tests {
                     pub_key: None,
                     last_ok_unix: 100,
                     failures: 0,
+                    post_connect_failures: 0,
                     cooldown_until_unix: 0,
                 },
             );
@@ -1689,6 +1732,7 @@ mod tests {
                 pub_key: Some("abcd".to_string()),
                 last_ok_unix: 100,
                 failures: 0,
+                post_connect_failures: 0,
                 cooldown_until_unix: 0,
             },
         );
@@ -1699,6 +1743,34 @@ mod tests {
             cache.peers["tls://133.18.201.69:54232"].pub_key.as_deref(),
             Some("abcd")
         );
+    }
+
+    #[test]
+    fn effective_rtt_prefers_probe_cache_over_inflated_sig_latency() {
+        let cached = CachedPeer {
+            rtt_ms: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(effective_peer_rtt(Some(&cached), 232.0), 3);
+        assert_eq!(effective_peer_rtt(None, 232.0), 232);
+    }
+
+    #[test]
+    fn probe_success_preserves_post_connect_failure_streak() {
+        let schemes = vec!["tls".to_string()];
+        let mut cache = PeerCache::default();
+        cache.peers.insert(
+            "tls://flaky.example:6221".to_string(),
+            CachedPeer {
+                rtt_ms: None,
+                post_connect_failures: 2,
+                failures: 2,
+                ..Default::default()
+            },
+        );
+        let res = vec![("tls://flaky.example:6221".to_string(), Ok((50, None)))];
+        apply_probe_results(&mut cache, res, &schemes, 2000, false);
+        assert_eq!(cache.peers["tls://flaky.example:6221"].failures, 2);
     }
 }
 

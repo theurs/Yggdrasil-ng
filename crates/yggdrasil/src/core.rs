@@ -571,6 +571,7 @@ impl Core {
                     uri,
                     up: false,
                     inbound: false,
+                    ephemeral: false,
                     key: [0u8; 32],
                     priority: 0,
                     rx_bytes: 0,

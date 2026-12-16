@@ -386,6 +386,7 @@ pub struct LinkPeerInfo {
     pub uri: String,
     pub up: bool,
     pub inbound: bool,
+    pub ephemeral: bool,
     pub key: [u8; 32],
     pub priority: u8,
     pub rx_bytes: usize,
@@ -422,6 +423,7 @@ pub struct ActiveLinksInner {
 struct ActiveConn {
     uri: String,
     inbound: bool,
+    ephemeral: bool,
     key: [u8; 32],
     priority: u8,
     rx: Arc<AtomicUsize>,
@@ -451,6 +453,7 @@ impl ActiveLinks {
         &self,
         uri: String,
         inbound: bool,
+        ephemeral: bool,
         key: [u8; 32],
         priority: u8,
     ) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>, CancellationToken)> {
@@ -469,6 +472,7 @@ impl ActiveLinks {
             ActiveConn {
                 uri: uri.clone(),
                 inbound,
+                ephemeral,
                 key,
                 priority,
                 rx: rx.clone(),
@@ -576,6 +580,7 @@ impl ActiveLinks {
                 uri: c.uri.clone(),
                 up: true,
                 inbound: c.inbound,
+                ephemeral: c.ephemeral,
                 key: c.key,
                 priority: c.priority,
                 rx_bytes: c.rx.load(Ordering::Relaxed),
@@ -1390,8 +1395,9 @@ pub(crate) async fn handle_connection_cancellable(
 
     // Register in active links (rejects duplicate key+direction)
     let inbound = link_type == LinkType::Incoming;
+    let ephemeral = link_type == LinkType::Ephemeral;
     let (conn_id, rx_counter, tx_counter, conn_cancel) = match active
-        .register(uri.to_string(), inbound, remote_meta.public_key, priority)
+        .register(uri.to_string(), inbound, ephemeral, remote_meta.public_key, priority)
         .await
     {
         Some(r) => r,
