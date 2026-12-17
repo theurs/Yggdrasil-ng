@@ -1,2 +1,5 @@
 # Project exclude paths
 /target/
+
+# Test artifacts (cargo test outputs accidentally committed)
+cargo_*_test.txt
