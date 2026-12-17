@@ -23,4 +23,4 @@ pub use crate::encrypted::{
 pub use crate::peers::PeerDiagInfo;
 pub use crate::signed::{new_signed_packet_conn, SignedPacketConn};
 pub use crate::types::{is_public_key_valid, Addr, DatagramChannel, Error, PacketConn, Result};
-pub use crate::config::Config;
+pub use crate::config::{BandwidthConfig, Config};

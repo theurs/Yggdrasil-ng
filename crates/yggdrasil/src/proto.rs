@@ -17,6 +17,7 @@ const TYPE_PROTO_DUMMY: u8 = 0;
 const TYPE_PROTO_NODEINFO_REQUEST: u8 = 1;
 const TYPE_PROTO_NODEINFO_RESPONSE: u8 = 2;
 pub(crate) const TYPE_PROTO_JUMPER: u8 = 3;
+pub(crate) const TYPE_PROTO_PEX: u8 = 4;
 const TYPE_PROTO_DEBUG: u8 = 255;
 
 /// Debug message subtypes (third byte after TYPE_PROTO_DEBUG).
@@ -79,20 +80,29 @@ pub struct ProtoHandler {
     nodeinfo_callbacks: Arc<Mutex<HashMap<[u8; 32], (Callback, Instant)>>>,
     /// Optional listener for built-in jumper signaling (`TYPE_PROTO_JUMPER`).
     jumper_tx: std::sync::Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
-    /// Channel to send outgoing protocol messages.
+    /// Optional listener for PEX/relay-mesh signaling (`TYPE_PROTO_PEX`).
+    pex_tx: std::sync::Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
+    /// Channel to send outgoing protocol messages (follows active circuit if set).
     proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
+    /// Channel to send outgoing protocol messages directly (bypassing active circuits).
+    proto_direct_tx: mpsc::Sender<(Addr, Vec<u8>)>,
 }
 
 impl ProtoHandler {
     /// Create a new protocol handler.
-    pub fn new(proto_tx: mpsc::Sender<(Addr, Vec<u8>)>) -> Arc<Self> {
+    pub fn new(
+        proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
+        proto_direct_tx: mpsc::Sender<(Addr, Vec<u8>)>,
+    ) -> Arc<Self> {
         let handler = Arc::new(Self {
             self_callbacks: Arc::new(Mutex::new(HashMap::new())),
             peers_callbacks: Arc::new(Mutex::new(HashMap::new())),
             tree_callbacks: Arc::new(Mutex::new(HashMap::new())),
             nodeinfo_callbacks: Arc::new(Mutex::new(HashMap::new())),
             jumper_tx: std::sync::Mutex::new(None),
+            pex_tx: std::sync::Mutex::new(None),
             proto_tx,
+            proto_direct_tx,
         });
 
         // Spawn cleanup task
@@ -148,6 +158,13 @@ impl ProtoHandler {
                 }
                 None
             }
+            TYPE_PROTO_PEX => {
+                let tx = self.pex_tx.lock().unwrap().clone();
+                if let Some(tx) = tx {
+                    let _ = tx.try_send((from_key, rest.to_vec()));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -166,6 +183,33 @@ impl ProtoHandler {
             .send((Addr(target_key), msg))
             .await
             .map_err(|_| "Failed to send jumper proto message".to_string())
+    }
+
+    /// Register or clear the receiver for inbound `TYPE_PROTO_PEX` messages.
+    pub fn set_pex_tx(&self, tx: Option<mpsc::Sender<([u8; 32], Vec<u8>)>>) {
+        *self.pex_tx.lock().unwrap() = tx;
+    }
+
+    /// Send a `TYPE_PROTO_PEX` message (follows active circuit if set).
+    pub async fn send_pex_message(&self, target_key: [u8; 32], payload: &[u8]) -> Result<(), String> {
+        let mut msg = Vec::with_capacity(1 + payload.len());
+        msg.push(TYPE_PROTO_PEX);
+        msg.extend_from_slice(payload);
+        self.proto_tx
+            .send((Addr(target_key), msg))
+            .await
+            .map_err(|_| "Failed to send pex proto message".to_string())
+    }
+
+    /// Send a `TYPE_PROTO_PEX` control message directly (bypassing active circuits).
+    pub async fn send_pex_message_direct(&self, target_key: [u8; 32], payload: &[u8]) -> Result<(), String> {
+        let mut msg = Vec::with_capacity(1 + payload.len());
+        msg.push(TYPE_PROTO_PEX);
+        msg.extend_from_slice(payload);
+        self.proto_direct_tx
+            .send((Addr(target_key), msg))
+            .await
+            .map_err(|_| "Failed to send direct pex proto message".to_string())
     }
 
     /// Handle debug protocol message.

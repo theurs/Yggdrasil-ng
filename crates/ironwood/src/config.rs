@@ -40,6 +40,16 @@ pub struct Config {
     /// with the same password can complete an encrypted session handshake.
     /// `None`/empty = open network (no change to the handshake). Default: `None`.
     pub group_password: Option<Vec<u8>>,
+    /// Bandwidth shaping/policing limits (bytes/sec, 0 = unlimited).
+    pub bandwidth: BandwidthConfig,
+}
+
+/// Byte-per-second bandwidth caps for ironwood (`0` = unlimited).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BandwidthConfig {
+    pub total_bps: u64,
+    pub transit_bps: u64,
+    pub local_bps: u64,
 }
 
 impl Default for Config {
@@ -56,6 +66,7 @@ impl Default for Config {
             path_timeout: Duration::from_secs(60),
             path_throttle: Duration::from_secs(1),
             group_password: None,
+            bandwidth: BandwidthConfig::default(),
         }
     }
 }
@@ -128,6 +139,11 @@ impl Config {
         } else {
             Some(password)
         };
+        self
+    }
+
+    pub fn with_bandwidth(mut self, bandwidth: BandwidthConfig) -> Self {
+        self.bandwidth = bandwidth;
         self
     }
 }

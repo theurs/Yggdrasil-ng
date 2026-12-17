@@ -14,6 +14,7 @@ pub mod ipv6rwc;
 pub mod jumper;
 pub mod links;
 pub mod multicast;
+pub mod pex;
 pub mod proto;
 pub mod transport;
 #[cfg(feature = "tun")]

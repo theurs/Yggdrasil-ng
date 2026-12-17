@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::core::{IronwoodCounterSnapshot, PacketConnImpl};
 use crate::peers::PeerDiagInfo;
-use crate::types::{Addr, Error, Result};
+use crate::types::{Addr, Error, PacketConn, Result};
 
 use self::crypto::{ed25519_private_to_curve25519, CurvePrivateKey, GroupAuth};
 use self::session::{
@@ -58,6 +58,8 @@ pub struct EncryptedPacketConn {
     inner: Arc<PacketConnImpl>,
     /// Our Ed25519 signing key.
     signing_key: SigningKey,
+    /// Curve25519 private key derived from `signing_key`.
+    curve_priv: CurvePrivateKey,
     /// Session manager with per-session locking (shared with reader task).
     sessions: Arc<ConcurrentSessionManager>,
     /// Channel for delivering decrypted traffic to read_from.
@@ -113,6 +115,7 @@ impl EncryptedPacketConn {
         Self {
             inner,
             signing_key: secret,
+            curve_priv,
             sessions,
             recv_rx: Mutex::new(recv_rx),
             recv_tx,
@@ -193,9 +196,77 @@ impl EncryptedPacketConn {
         self.inner.force_refresh();
     }
 
-    /// Pin or unpin an explicit relay peer for `dest`.
-    pub fn set_relay_pin(&self, dest: [u8; 32], relay: Option<[u8; 32]>) {
-        self.inner.set_relay_pin(dest, relay);
+    /// Pin or unpin an explicit relay peer for `(src, dest)`.
+    pub fn set_relay_pin(
+        &self,
+        src: [u8; 32],
+        dest: [u8; 32],
+        relay: Option<[u8; 32]>,
+        ttl: Option<std::time::Duration>,
+    ) {
+        self.inner.set_relay_pin(src, dest, relay, ttl);
+    }
+
+    /// Write an inner frame marked as relay transit for bandwidth limiting.
+    pub async fn write_to_transit(&self, buf: &[u8], addr: &Addr) -> Result<usize> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        if buf.len() as u64 > self.mtu() {
+            return Err(Error::OversizedMessage);
+        }
+        let actions = self.sessions.write_to(&addr.0, buf, &self.signing_key);
+        for action in actions {
+            match action {
+                OutAction::SendToInner { dest, data } => {
+                    self.inner.write_to_transit(&data, &Addr(dest)).await?;
+                }
+                OutAction::Deliver { source, data } => {
+                    let _ = self.recv_tx.send(DecryptedMessage { source, data }).await;
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    /// Seal a payload with end-to-end session encryption for `dest` without sending.
+    pub fn seal_e2e(&self, dest: &[u8; 32], buf: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        if buf.len() as u64 > self.mtu() {
+            return Err(Error::OversizedMessage);
+        }
+        let actions = self.sessions.write_to(dest, buf, &self.signing_key);
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions {
+            if let OutAction::SendToInner { data, .. } = action {
+                out.push(data);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Open an end-to-end encrypted payload received via a relay circuit from `from`.
+    /// Returns `(control_replies, delivered_payloads)`.
+    pub fn open_e2e(&self, from: &[u8; 32], data: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let actions = self
+            .sessions
+            .handle_data(from, data, &self.curve_priv, &self.signing_key);
+        let mut replies = Vec::new();
+        let mut delivered = Vec::new();
+        for action in actions {
+            match action {
+                OutAction::SendToInner { data, .. } => replies.push(data),
+                OutAction::Deliver { data, .. } => delivered.push(data),
+            }
+        }
+        (replies, delivered)
+    }
+
+    /// Update bandwidth limits at runtime.
+    pub fn set_bandwidth_limits(&self, cfg: crate::config::BandwidthConfig) {
+        self.inner.set_bandwidth_limits(cfg);
     }
 
     /// Get combined router and session layer counters for diagnostics.

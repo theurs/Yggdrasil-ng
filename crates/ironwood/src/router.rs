@@ -154,6 +154,13 @@ pub(crate) struct RouterPath {
     pub path: Vec<PeerPort>,
 }
 
+/// Explicit relay pin for a `(source, dest)` flow.
+#[derive(Clone, Debug)]
+pub(crate) struct RelayPin {
+    pub relay: PublicKey,
+    pub expires_at: Option<Instant>,
+}
+
 // ---------------------------------------------------------------------------
 // Outbound actions: things the router wants the networking layer to do
 // ---------------------------------------------------------------------------
@@ -250,10 +257,9 @@ pub(crate) struct Router {
     /// Most recent raw SigReq→SigRes RTT per peer, reported as peer latency
     /// (Go's `srrt - srst`). `lags` is the smoothed, penalized value behind cost.
     pub rtts: HashMap<PeerId, Duration>,
-    /// Optional explicit relay peer pin (`dest_key -> relay_peer_key`) set by
-    /// RelayShortcut so traffic routes via a common low-RTT relay even when that
-    /// relay is not closer in spanning-tree coordinates.
-    pub relay_pins: HashMap<PublicKey, PublicKey>,
+    /// Optional explicit relay peer pin (`(source_key, dest_key) -> RelayPin`)
+    /// so traffic routes via a chosen relay even when not closer in tree coords.
+    pub relay_pins: HashMap<(PublicKey, PublicKey), RelayPin>,
 
     // Signature protocol
     pub requests: HashMap<PublicKey, SigReqState>,
@@ -352,6 +358,9 @@ impl Router {
             self.last_refresh = Instant::now();
         }
 
+        let now = Instant::now();
+        self.relay_pins
+            .retain(|_, pin| pin.expires_at.is_none_or(|exp| exp > now));
         self.do_root2 = self.do_root2 || self.do_root1;
         self.reset_cache();
         self.update_ancestries();
@@ -507,7 +516,7 @@ impl Router {
                 self.ancs.remove(&key);
                 self.cache.remove(&key);
                 self.blooms.remove_info(&key);
-                self.relay_pins.retain(|_, relay| *relay != key);
+                self.relay_pins.retain(|_, pin| pin.relay != key);
             } else {
                 // Resend bloom to remaining peers
                 if let Some(bloom) = self.blooms.get_send_bloom(&key) {
@@ -1194,20 +1203,22 @@ impl Router {
         // below. Delivering it to the peer instead would be a no-op (too short to
         // parse as a session message) and the lookup would never go out.
         if !tr.payload.is_empty() {
-            if let Some(peer_id) = self.best_peer_for_key(&tr.dest) {
-                let self_key = self.crypto.public_key;
-                tr.path = self.cached_coords(&tr.dest);
-                tr.from = self.cached_coords(&self_key);
-                tr.watermark = 0;
-                tracing::debug!(
-                    "Direct peer shortcut for {}, sending to peer {}",
-                    hex::encode(&tr.dest[..8]),
-                    peer_id
-                );
-                return vec![RouterAction::SendTraffic {
-                    peer_id,
-                    traffic: tr,
-                }];
+            let self_key = self.crypto.public_key;
+            if !self.has_valid_relay_pin(&self_key, &tr.dest) {
+                if let Some(peer_id) = self.best_peer_for_key(&tr.dest) {
+                    tr.path = self.cached_coords(&tr.dest);
+                    tr.from = self.cached_coords(&self_key);
+                    tr.watermark = 0;
+                    tracing::debug!(
+                        "Direct peer shortcut for {}, sending to peer {}",
+                        hex::encode(&tr.dest[..8]),
+                        peer_id
+                    );
+                    return vec![RouterAction::SendTraffic {
+                        peer_id,
+                        traffic: tr,
+                    }];
+                }
             }
         }
 
@@ -1223,21 +1234,6 @@ impl Router {
             if self.pathfinder.needs_traffic_cache(&tr.dest) {
                 let cached = tr.clone();
                 self.pathfinder.cache_traffic(&tr.dest, cached);
-            }
-
-            // RelayShortcut pin: route via the chosen common relay (with
-            // watermark = u64::MAX so the relay forwards directly to `dest`
-            // using `tr.path`, even if the relay is on another tree branch).
-            if !tr.payload.is_empty() {
-                if let Some(&relay_key) = self.relay_pins.get(&tr.dest) {
-                    if let Some(peer_id) = self.best_peer_for_key(&relay_key) {
-                        tr.watermark = u64::MAX;
-                        return vec![RouterAction::SendTraffic {
-                            peer_id,
-                            traffic: tr,
-                        }];
-                    }
-                }
             }
 
             return self.route_traffic(tr);
@@ -1259,14 +1255,25 @@ impl Router {
     }
 
     /// Route traffic to next hop or deliver locally.
-    pub fn route_traffic(&mut self, tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+    pub fn route_traffic(&mut self, mut tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+        if tr.dest != self.crypto.public_key && !tr.payload.is_empty() {
+            if let Some(relay_key) = self.active_relay_pin(&tr.source, &tr.dest) {
+                if let Some(peer_id) = self.best_peer_for_key(&relay_key) {
+                    tr.watermark = u64::MAX;
+                    return vec![RouterAction::SendTraffic {
+                        peer_id,
+                        traffic: tr,
+                    }];
+                }
+            }
+        }
+
         let mut watermark = tr.watermark;
         let path = tr.path.clone();
 
         tracing::debug!("Route traffic {:?}, for: {}", path, hex::encode(&tr.dest[..8]));
         if let Some(peer_id) = self.lookup(&path, &mut watermark) {
             tracing::debug!("Routing traffic for other peer {peer_id}");
-            let mut tr = tr;
             tr.watermark = watermark;
             vec![RouterAction::SendTraffic {
                 peer_id,
@@ -1287,8 +1294,11 @@ impl Router {
     }
 
     /// Handle incoming traffic from a peer.
-    pub fn handle_traffic(&mut self, tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+    pub fn handle_traffic(&mut self, mut tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
         self.counters.traffic_in.fetch_add(1, Ordering::Relaxed);
+        if tr.source != self.crypto.public_key {
+            tr.transit = true;
+        }
         self.route_traffic(tr)
     }
 
@@ -1527,15 +1537,44 @@ impl Router {
     // Helper: best peer for a key
     // -----------------------------------------------------------------------
 
-    pub fn set_relay_pin(&mut self, dest: PublicKey, relay: Option<PublicKey>) {
+    pub fn set_relay_pin(
+        &mut self,
+        src: PublicKey,
+        dest: PublicKey,
+        relay: Option<PublicKey>,
+        ttl: Option<Duration>,
+    ) {
         match relay {
             Some(r) => {
-                self.relay_pins.insert(dest, r);
+                self.relay_pins.insert(
+                    (src, dest),
+                    RelayPin {
+                        relay: r,
+                        expires_at: ttl.map(|d| Instant::now() + d),
+                    },
+                );
             }
             None => {
-                self.relay_pins.remove(&dest);
+                self.relay_pins.remove(&(src, dest));
             }
         }
+    }
+
+    fn has_valid_relay_pin(&self, src: &PublicKey, dest: &PublicKey) -> bool {
+        self.relay_pins
+            .get(&(*src, *dest))
+            .is_some_and(|p| p.expires_at.is_none_or(|exp| exp > Instant::now()))
+    }
+
+    fn active_relay_pin(&mut self, src: &PublicKey, dest: &PublicKey) -> Option<PublicKey> {
+        let now = Instant::now();
+        if let Some(pin) = self.relay_pins.get(&(*src, *dest)) {
+            if pin.expires_at.is_none_or(|exp| exp > now) {
+                return Some(pin.relay);
+            }
+        }
+        self.relay_pins.remove(&(*src, *dest));
+        None
     }
 
     fn best_peer_for_key(&self, key: &PublicKey) -> Option<PeerId> {
@@ -2051,7 +2090,7 @@ mod tests {
         assert!(matches!(actions[0], RouterAction::SendTraffic { peer_id, .. } if peer_id == near_id));
 
         // With relay pin to other_branch, traffic goes directly to relay_id with watermark=MAX.
-        router.set_relay_pin(dest, Some(other_branch));
+        router.set_relay_pin(self_key, dest, Some(other_branch), None);
         let actions = router.send_traffic(crate::traffic::TrafficPacket::new(
             self_key,
             dest,
@@ -2065,8 +2104,23 @@ mod tests {
             other => panic!("expected SendTraffic, got {:?}", other),
         }
 
+        // Transit pin works independently for third-party flows too.
+        let third_src = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        router.set_relay_pin(third_src, dest, Some(other_branch), Some(Duration::from_secs(30)));
+        let mut transit_pkt = crate::traffic::TrafficPacket::new(third_src, dest, vec![9, 8]);
+        transit_pkt.path = vec![1, 2];
+        let actions = router.handle_traffic(transit_pkt);
+        match &actions[0] {
+            RouterAction::SendTraffic { peer_id, traffic } => {
+                assert_eq!(*peer_id, relay_id);
+                assert!(traffic.transit);
+                assert_eq!(traffic.watermark, u64::MAX);
+            }
+            other => panic!("expected SendTraffic, got {:?}", other),
+        }
+
         // Clearing pin restores greedy routing.
-        router.set_relay_pin(dest, None);
+        router.set_relay_pin(self_key, dest, None, None);
         let actions = router.send_traffic(crate::traffic::TrafficPacket::new(
             self_key,
             dest,

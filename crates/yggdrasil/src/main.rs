@@ -729,6 +729,23 @@ async fn run_node(
             None
         };
 
+        // Start decentralized PEX/Gossip and multi-hop relay shortcut manager
+        let mut pex_mgr = if current_config.pex.enable {
+            let pex_cache_path = yggdrasil::pex::resolve_cache_path(
+                peers_cache_cli.as_deref(),
+                &current_config.pex.cache_file,
+                logto.as_deref(),
+                if autoconf { None } else { Some(config_path.as_str()) },
+            );
+            Some(yggdrasil::pex::PexManager::spawn(
+                core.clone(),
+                current_config.pex.clone(),
+                pex_cache_path,
+            ))
+        } else {
+            None
+        };
+
         // Start built-in NAT traversal (yggdrasil-jumper)
         #[cfg(feature = "jumper")]
         let mut jumper_mgr = if current_config.jumper.enable {
@@ -884,6 +901,27 @@ async fn run_node(
                         }
                     }
 
+                    if current_config.pex != new_cfg.pex {
+                        if let Some(mgr) = pex_mgr.take() {
+                            mgr.stop().await;
+                        }
+                        if new_cfg.pex.enable {
+                            let pex_cache_path = yggdrasil::pex::resolve_cache_path(
+                                peers_cache_cli.as_deref(),
+                                &new_cfg.pex.cache_file,
+                                logto.as_deref(),
+                                if autoconf { None } else { Some(config_path.as_str()) },
+                            );
+                            pex_mgr = Some(yggdrasil::pex::PexManager::spawn(
+                                core.clone(),
+                                new_cfg.pex.clone(),
+                                pex_cache_path,
+                            ));
+                        } else {
+                            tracing::info!("PEX disabled by config reload");
+                        }
+                    }
+
                     #[cfg(feature = "jumper")]
                     if current_config.jumper != new_cfg.jumper {
                         if let Some(mgr) = jumper_mgr.take() {
@@ -939,6 +977,10 @@ async fn run_node(
 
         #[cfg(feature = "jumper")]
         if let Some(mgr) = jumper_mgr.take() {
+            mgr.stop().await;
+        }
+
+        if let Some(mgr) = pex_mgr.take() {
             mgr.stop().await;
         }
 
@@ -1304,7 +1346,7 @@ fn load_config(path: &str, create_if_missing: bool) -> Result<Config, Box<dyn st
 fn print_ctl_commands() {
     println!("Commands (control mode):");
     println!("  Local queries:");
-    println!("    list, getSelf, getPeers, getTree, getPaths, getSessions, getTUN, getMulticastInterfaces");
+    println!("    list, getSelf, getPeers, getTree, getPaths, getSessions, getTUN, getMulticastInterfaces, getPex");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    getDump [seconds=1]  (1s CPU, thread, frame/s & router activity dump)");

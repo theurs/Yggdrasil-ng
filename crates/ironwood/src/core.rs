@@ -19,15 +19,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::bloom::BloomFilter;
-use crate::config::Config;
+use crate::config::{BandwidthConfig, Config};
 use crate::crypto::{Crypto, PublicKey};
 use crate::peers::{
     dispatch_actions, peer_reader, peer_writer, LastWrite, PeerDiagInfo, PeerMessage, Peers,
     ReadDeadline, SigReqSent,
 };
 use crate::router::{PeerEntry, PeerId, Router, RouterAction, RouterAnnounce};
-use crate::traffic::{DeliveryQueue, TrafficPacket};
-use crate::types::{Addr, AsyncConn, Error, Result};
+use crate::traffic::{BandwidthLimiter, DeliveryQueue, TrafficPacket};
+use crate::types::{Addr, AsyncConn, Error, PacketConn, Result};
 use crate::wire;
 
 /// Default channel capacity for inbound traffic delivery.
@@ -100,10 +100,12 @@ pub(crate) enum RouterMsg {
         our_key: PublicKey,
         dest: PublicKey,
     },
-    /// Pin or unpin an explicit relay peer for a destination key.
+    /// Pin or unpin an explicit relay peer for a `(src, dest)` flow.
     SetRelayPin {
+        src: PublicKey,
         dest: PublicKey,
         relay: Option<PublicKey>,
+        ttl: Option<Duration>,
     },
 
     /// External nudge to force an immediate router refresh / re-announce.
@@ -428,8 +430,8 @@ async fn handle_router_msg(
             let actions = router.send_traffic(TrafficPacket::new(our_key, dest, Vec::new()));
             dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
         }
-        RouterMsg::SetRelayPin { dest, relay } => {
-            router.set_relay_pin(dest, relay);
+        RouterMsg::SetRelayPin { src, dest, relay, ttl } => {
+            router.set_relay_pin(src, dest, relay, ttl);
         }
         RouterMsg::ForceRefresh => {
             router.force_refresh();
@@ -681,6 +683,8 @@ pub struct PacketConnImpl {
     counters: Arc<IronwoodCounters>,
     /// Delivery queue for receive buffering with backpressure.
     delivery_queue: Arc<DeliveryQueue>,
+    /// Shared bandwidth limiter (total / transit / local).
+    bandwidth: Arc<BandwidthLimiter>,
     /// Inbound traffic channel (reader side).
     traffic_rx: Mutex<mpsc::Receiver<TrafficPacket>>,
     /// Whether this PacketConn is closed.
@@ -699,7 +703,8 @@ impl PacketConnImpl {
         let router = Router::new(crypto, &config);
         let counters = router.counters.clone();
         let peers = Arc::new(Mutex::new(Peers::new()));
-        let delivery_queue = DeliveryQueue::new(config.peer_max_message_size);
+        let bandwidth = BandwidthLimiter::new(config.bandwidth);
+        let delivery_queue = DeliveryQueue::new(config.peer_max_message_size, bandwidth.clone());
         let (traffic_tx, traffic_rx) = mpsc::channel(RECV_CHANNEL_SIZE);
         let cancel = CancellationToken::new();
         let path_notify_cb = config.path_notify.clone();
@@ -728,6 +733,7 @@ impl PacketConnImpl {
             peers,
             counters,
             delivery_queue,
+            bandwidth,
             traffic_rx: Mutex::new(traffic_rx),
             closed: AtomicBool::new(false),
             cancel,
@@ -995,6 +1001,7 @@ impl PacketConnImpl {
             sig_req_sent.clone(),
             tx_frames,
             dgram.clone(),
+            self.bandwidth.clone(),
             writer_cancel,
         ));
 
@@ -1096,12 +1103,39 @@ impl PacketConnImpl {
         self.router_handle.send(RouterMsg::ForceRefresh);
     }
 
-    /// Pin or unpin an explicit relay peer for `dest`.
-    pub fn set_relay_pin(&self, dest: PublicKey, relay: Option<PublicKey>) {
+    /// Pin or unpin an explicit relay peer for `(src, dest)`.
+    pub fn set_relay_pin(
+        &self,
+        src: PublicKey,
+        dest: PublicKey,
+        relay: Option<PublicKey>,
+        ttl: Option<Duration>,
+    ) {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
-        self.router_handle.send(RouterMsg::SetRelayPin { dest, relay });
+        self.router_handle
+            .send(RouterMsg::SetRelayPin { src, dest, relay, ttl });
+    }
+
+    /// Write a packet explicitly marked as transit (charged to transit_bps + total_bps).
+    pub async fn write_to_transit(&self, buf: &[u8], addr: &Addr) -> Result<usize> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+        let mtu = self.mtu();
+        if buf.len() as u64 > mtu {
+            return Err(Error::OversizedMessage);
+        }
+        let mut traffic = TrafficPacket::new(self.pub_key, addr.0, buf.to_vec());
+        traffic.transit = true;
+        self.router_handle.send(RouterMsg::SendTraffic { traffic });
+        Ok(buf.len())
+    }
+
+    /// Update bandwidth limits at runtime.
+    pub fn set_bandwidth_limits(&self, cfg: BandwidthConfig) {
+        self.bandwidth.update(cfg);
     }
 }
 

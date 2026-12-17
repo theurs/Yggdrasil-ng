@@ -223,6 +223,10 @@ pub async fn run_ctl(
             ]);
         }
 
+        "getpex" => {
+            println!("{}", serde_json::to_string_pretty(response)?);
+        }
+
         "getdebug" => {
             print_kv(response, &[
                 ("Tree nodes known",      "tree_node_count"),

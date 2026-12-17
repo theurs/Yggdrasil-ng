@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap as HashMap;
 
+use crate::config::BandwidthConfig;
 use crate::crypto::PublicKey;
 use crate::wire::PeerPort;
 
@@ -26,6 +27,8 @@ pub(crate) struct TrafficPacket {
     pub dest: PublicKey,
     pub watermark: u64,
     pub payload: Vec<u8>,
+    /// True when forwarded on behalf of another node (not our own outbound traffic).
+    pub transit: bool,
 }
 
 impl TrafficPacket {
@@ -37,6 +40,7 @@ impl TrafficPacket {
             dest,
             watermark: u64::MAX,
             payload,
+            transit: false,
         }
     }
 
@@ -64,6 +68,155 @@ impl TrafficPacket {
         self.watermark = other.watermark;
         self.payload.clear();
         self.payload.extend_from_slice(&other.payload);
+        self.transit = other.transit;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RateBucket {
+    rate_bps: u64,
+    next_slot: Instant,
+}
+
+impl RateBucket {
+    fn new(rate_bps: u64, now: Instant) -> Self {
+        Self {
+            rate_bps,
+            next_slot: now,
+        }
+    }
+
+    fn set_rate(&mut self, rate_bps: u64, now: Instant) {
+        self.rate_bps = rate_bps;
+        if rate_bps == 0 || self.next_slot < now {
+            self.next_slot = now;
+        }
+    }
+
+    /// Check delay for `bytes` under GCRA leaky bucket. Returns `None` if queue wait
+    /// would exceed `max_lead` (packet should be dropped instead of stalling).
+    fn check(&self, bytes: u64, now: Instant, max_lead: Duration) -> Option<(Duration, Instant)> {
+        if self.rate_bps == 0 || bytes == 0 {
+            return Some((Duration::ZERO, self.next_slot));
+        }
+        let burst_bytes = (self.rate_bps / 10).max(65_536);
+        let burst = Duration::from_secs_f64(burst_bytes as f64 / self.rate_bps as f64);
+        let pkt_dur = Duration::from_secs_f64(bytes as f64 / self.rate_bps as f64);
+        let floor = now.checked_sub(burst).unwrap_or(now);
+        let earliest = self.next_slot.max(floor);
+        let wait = earliest.saturating_duration_since(now);
+        if wait > max_lead {
+            return None;
+        }
+        Some((wait, earliest + pkt_dur))
+    }
+}
+
+struct LimiterState {
+    total: RateBucket,
+    transit: RateBucket,
+    local: RateBucket,
+}
+
+pub(crate) enum ReserveTx {
+    Send(Duration),
+    Drop,
+}
+
+/// Shared traffic shaper (outbound pacing) and policer (inbound local cap).
+pub(crate) struct BandwidthLimiter {
+    state: std::sync::Mutex<LimiterState>,
+    tx_limited: std::sync::atomic::AtomicBool,
+}
+
+impl BandwidthLimiter {
+    pub fn new(cfg: BandwidthConfig) -> Arc<Self> {
+        let now = Instant::now();
+        let tx_limited = cfg.total_bps > 0 || cfg.transit_bps > 0 || cfg.local_bps > 0;
+        Arc::new(Self {
+            state: std::sync::Mutex::new(LimiterState {
+                total: RateBucket::new(cfg.total_bps, now),
+                transit: RateBucket::new(cfg.transit_bps, now),
+                local: RateBucket::new(cfg.local_bps, now),
+            }),
+            tx_limited: std::sync::atomic::AtomicBool::new(tx_limited),
+        })
+    }
+
+    pub fn update(&self, cfg: BandwidthConfig) {
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap();
+        st.total.set_rate(cfg.total_bps, now);
+        st.transit.set_rate(cfg.transit_bps, now);
+        st.local.set_rate(cfg.local_bps, now);
+        let limited = cfg.total_bps > 0 || cfg.transit_bps > 0 || cfg.local_bps > 0;
+        self.tx_limited.store(limited, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_tx_limited(&self) -> bool {
+        self.tx_limited.load(Ordering::Acquire)
+    }
+
+    /// Reserve outbound TX capacity for a traffic packet.
+    pub fn reserve_outbound(&self, bytes: u64, is_transit: bool) -> ReserveTx {
+        if !self.is_tx_limited() {
+            return ReserveTx::Send(Duration::ZERO);
+        }
+        const MAX_TX_LEAD: Duration = Duration::from_millis(200);
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap();
+
+        let Some((w_total, next_total)) = st.total.check(bytes, now, MAX_TX_LEAD) else {
+            return ReserveTx::Drop;
+        };
+        let (w_sub, next_sub) = if is_transit {
+            match st.transit.check(bytes, now, MAX_TX_LEAD) {
+                Some(v) => v,
+                None => return ReserveTx::Drop,
+            }
+        } else {
+            match st.local.check(bytes, now, MAX_TX_LEAD) {
+                Some(v) => v,
+                None => return ReserveTx::Drop,
+            }
+        };
+
+        if st.total.rate_bps > 0 {
+            st.total.next_slot = next_total;
+        }
+        if is_transit {
+            if st.transit.rate_bps > 0 {
+                st.transit.next_slot = next_sub;
+            }
+        } else if st.local.rate_bps > 0 {
+            st.local.next_slot = next_sub;
+        }
+
+        ReserveTx::Send(w_total.max(w_sub))
+    }
+
+    /// Police inbound local delivery against `total` and `local` limits.
+    pub fn allow_inbound_local(&self, bytes: u64) -> bool {
+        if !self.is_tx_limited() {
+            return true;
+        }
+        const MAX_RX_LEAD: Duration = Duration::from_millis(250);
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap();
+        let Some((_, next_total)) = st.total.check(bytes, now, MAX_RX_LEAD) else {
+            return false;
+        };
+        let Some((_, next_local)) = st.local.check(bytes, now, MAX_RX_LEAD) else {
+            return false;
+        };
+        if st.total.rate_bps > 0 {
+            st.total.next_slot = next_total;
+        }
+        if st.local.rate_bps > 0 {
+            st.local.next_slot = next_local;
+        }
+        true
     }
 }
 
@@ -574,13 +727,15 @@ pub(crate) struct DeliveryQueue {
     queue: std::sync::Mutex<PacketQueue>,
     /// Number of readers waiting (atomic for lock-free check).
     recv_ready: AtomicUsize,
+    limiter: Arc<BandwidthLimiter>,
 }
 
 impl DeliveryQueue {
-    pub fn new(quantum: u64) -> Arc<Self> {
+    pub fn new(quantum: u64, limiter: Arc<BandwidthLimiter>) -> Arc<Self> {
         Arc::new(Self {
             queue: std::sync::Mutex::new(PacketQueue::new(quantum)),
             recv_ready: AtomicUsize::new(0),
+            limiter,
         })
     }
 
@@ -588,6 +743,10 @@ impl DeliveryQueue {
     /// (in which case the caller should send it via channel), or None if the
     /// packet was queued (or dropped due to age).
     pub fn deliver(&self, packet: TrafficPacket) -> Option<TrafficPacket> {
+        if !self.limiter.allow_inbound_local(packet.payload.len() as u64) {
+            return None;
+        }
+
         // Fast path: check if a reader is waiting
         if self.recv_ready.load(Ordering::Acquire) > 0 {
             // Decrement recv_ready and return packet for immediate send
@@ -635,7 +794,37 @@ mod tests {
             dest: [dst; 32],
             watermark: u64::MAX,
             payload: payload.to_vec(),
+            transit: false,
         }
+    }
+
+    #[test]
+    fn bandwidth_limiter_separates_local_and_transit_and_caps_total() {
+        let lim = BandwidthLimiter::new(BandwidthConfig {
+            total_bps: 1_000_000,
+            transit_bps: 200_000,
+            local_bps: 500_000,
+        });
+        assert!(lim.is_tx_limited());
+        assert!(matches!(lim.reserve_outbound(10_000, true), ReserveTx::Send(_)));
+        assert!(matches!(lim.reserve_outbound(10_000, false), ReserveTx::Send(_)));
+
+        // Exceeding tight transit limit (e.g. 10 KB/s) drops once debt exceeds 200ms lead.
+        lim.update(BandwidthConfig {
+            total_bps: 0,
+            transit_bps: 10_000,
+            local_bps: 0,
+        });
+        let mut dropped = false;
+        for _ in 0..20 {
+            if matches!(lim.reserve_outbound(32_000, true), ReserveTx::Drop) {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "transit traffic above rate + burst must be dropped");
+        // Local traffic must still pass when only transit_bps is limited.
+        assert!(matches!(lim.reserve_outbound(32_000, false), ReserveTx::Send(d) if d.is_zero()));
     }
 
     #[test]

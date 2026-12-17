@@ -205,8 +205,10 @@ return view.extend({
 		var cfg = res.config;
 		cfg.auto_peers = cfg.auto_peers || {};
 		cfg.auto_update = cfg.auto_update || {};
+		cfg.bandwidth = cfg.bandwidth || {};
 		cfg.firewall = cfg.firewall || {};
 		cfg.jumper = cfg.jumper || {};
+		cfg.pex = cfg.pex || {};
 		this._cfg = cfg;
 		var rawState = { raw: res.raw || '' };
 		this._rawState = rawState;
@@ -227,6 +229,7 @@ return view.extend({
 		s.tab('peers', tr('Peers & AutoPeers'));
 		s.tab('firewall', tr('Firewall'));
 		s.tab('jumper', tr('Jumper & Multicast'));
+		s.tab('pex', tr('PEX & Bandwidth'));
 		s.tab('auto_update', tr('AutoUpdate'));
 		if (cfg.tunnel_routing)
 			s.tab('ckr', tr('CKR (Tunnel Routing)'));
@@ -269,6 +272,29 @@ return view.extend({
 		addList(s, 'jumper', 'jmp_stun_servers', cfg.jumper, 'stun_servers', tr('STUN servers'));
 		addList(s, 'jumper', 'jmp_whitelist', cfg.jumper, 'whitelist', tr('Jumper whitelist'));
 		addJson(s, 'jumper', 'multicast_interfaces', cfg, 'multicast_interfaces', tr('Multicast interfaces (JSON)'), '', []);
+
+		// PEX & Bandwidth
+		addFlag(s, 'pex', 'pex_enable', cfg.pex, 'enable', tr('Enable PEX/Gossip'));
+		var advOpt = s.taboption('pex', form.ListValue, 'pex_advertise', tr('Advertise public endpoints'));
+		advOpt.value('false', 'false');
+		advOpt.value('true', 'true');
+		advOpt.value('auto', 'auto');
+		advOpt.cfgvalue = function() {
+			if (cfg.pex.advertise === true) return 'true';
+			if (cfg.pex.advertise === 'auto') return 'auto';
+			return 'false';
+		};
+		advOpt.write = function(sid, val) {
+			cfg.pex.advertise = (val === 'true') ? true : (val === 'auto' ? 'auto' : false);
+		};
+		addList(s, 'pex', 'pex_endpoints', cfg.pex, 'public_endpoints', tr('Public endpoints (URIs)'));
+		addFlag(s, 'pex', 'pex_transit', cfg.pex, 'allow_relay_transit', tr('Allow multi-hop transit'));
+		addFlag(s, 'pex', 'pex_transit_peers', cfg.pex, 'relay_transit_peers_only', tr('Restrict transit to peers only'));
+		addInt(s, 'pex', 'pex_max_hops', cfg.pex, 'max_hops', tr('Max relay hops (1-3)'), null, 3);
+		addFlag(s, 'pex', 'bw_enable', cfg.bandwidth, 'enable', tr('Enable bandwidth limits'));
+		addText(s, 'pex', 'bw_total', cfg.bandwidth, 'total_mbps', tr('Total limit (Mbit/s, 0=off)'), null, { datatype: 'ufloat' });
+		addText(s, 'pex', 'bw_transit', cfg.bandwidth, 'transit_mbps', tr('Transit limit (Mbit/s, 0=off)'), null, { datatype: 'ufloat' });
+		addText(s, 'pex', 'bw_local', cfg.bandwidth, 'local_mbps', tr('Local limit (Mbit/s, 0=off)'), null, { datatype: 'ufloat' });
 
 		// AutoUpdate
 		addFlag(s, 'auto_update', 'au_enable', cfg.auto_update, 'enable', tr('Enable AutoUpdate'));

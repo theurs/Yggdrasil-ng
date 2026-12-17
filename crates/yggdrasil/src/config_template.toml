@@ -185,3 +185,20 @@ sources = [
     "https://ygg-ng.dns.army/releases",
 ]
 # public_key = ""                # optional Ed25519 key override (64 hex chars)
+
+# Decentralized PEX/Gossip, relay stability scoring, and multi-hop shortcuts.
+[pex]
+enable = true
+advertise = false                # false, true, or "auto" (STUN + static listen ports)
+# public_endpoints = []          # e.g. ["quic://my-host.example:7776"]
+allow_relay_transit = true       # allow multi-hop shortcut transit through this node
+relay_transit_peers_only = false # restrict transit only to peers / allowed_public_keys
+max_hops = 3                     # max intermediate relay hops (1..=3)
+# cache_file = ""                # empty = auto (next to auto_peers cache)
+
+# Bandwidth shaping/policing limits in Mbit/s (0 = unlimited).
+[bandwidth]
+enable = true
+total_mbps = 0.0                 # overall node traffic cap (Mbit/s)
+transit_mbps = 0.0               # foreign relay/transit traffic cap (Mbit/s)
+local_mbps = 0.0                 # own internal/local traffic cap (Mbit/s)

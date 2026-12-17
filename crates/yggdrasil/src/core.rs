@@ -20,6 +20,130 @@ use crate::transport::tls;
 /// Session type byte prefixed to ironwood payloads.
 const TYPE_SESSION_TRAFFIC: u8 = 0x01;
 const TYPE_SESSION_PROTO: u8 = 0x02;
+const TYPE_SESSION_RELAY: u8 = 0x03;
+
+/// Active local multi-hop circuit route (`real_dest -> (first_hop, cid)`).
+#[derive(Clone, Debug)]
+pub struct LocalCircuitRoute {
+    pub next_hop: [u8; 32],
+    pub cid: u64,
+}
+
+#[derive(Clone, Debug)]
+enum CircuitEntry {
+    /// Intermediate hop: swaps `(in_peer, in_cid)` to `(out_peer, out_cid)`.
+    Transit {
+        out_peer: [u8; 32],
+        out_cid: u64,
+        expires_at: std::time::Instant,
+    },
+    /// Local endpoint: decrypts E2E traffic from `real_remote` and sends replies via `(reply_peer, reply_cid)`.
+    Local {
+        real_remote: [u8; 32],
+        expires_at: std::time::Instant,
+    },
+}
+
+#[derive(Default)]
+pub struct RelayCircuitTable {
+    entries: std::sync::Mutex<std::collections::HashMap<([u8; 32], u64), CircuitEntry>>,
+}
+
+impl RelayCircuitTable {
+    pub fn insert_transit(
+        &self,
+        in_peer: [u8; 32],
+        in_cid: u64,
+        out_peer: [u8; 32],
+        out_cid: u64,
+        ttl: std::time::Duration,
+    ) {
+        let now = std::time::Instant::now();
+        let mut map = self.entries.lock().unwrap();
+        map.retain(|_, v| match v {
+            CircuitEntry::Transit { expires_at, .. } | CircuitEntry::Local { expires_at, .. } => {
+                *expires_at > now
+            }
+        });
+        map.insert(
+            (in_peer, in_cid),
+            CircuitEntry::Transit {
+                out_peer,
+                out_cid,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    pub fn insert_local(
+        &self,
+        link_peer: [u8; 32],
+        cid: u64,
+        real_remote: [u8; 32],
+        ttl: std::time::Duration,
+    ) {
+        let now = std::time::Instant::now();
+        let mut map = self.entries.lock().unwrap();
+        map.retain(|_, v| match v {
+            CircuitEntry::Transit { expires_at, .. } | CircuitEntry::Local { expires_at, .. } => {
+                *expires_at > now
+            }
+        });
+        map.insert(
+            (link_peer, cid),
+            CircuitEntry::Local {
+                real_remote,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    pub fn refresh(&self, peer: [u8; 32], cid: u64, ttl: std::time::Duration) -> bool {
+        let now = std::time::Instant::now();
+        let mut map = self.entries.lock().unwrap();
+        if let Some(entry) = map.get_mut(&(peer, cid)) {
+            match entry {
+                CircuitEntry::Transit { expires_at, .. }
+                | CircuitEntry::Local { expires_at, .. } => {
+                    *expires_at = now + ttl;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&self, peer: [u8; 32], cid: u64) {
+        self.entries.lock().unwrap().remove(&(peer, cid));
+    }
+
+    pub fn transit_count(&self) -> usize {
+        let now = std::time::Instant::now();
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| matches!(e, CircuitEntry::Transit { expires_at, .. } if *expires_at > now))
+            .count()
+    }
+
+    fn lookup(&self, peer: [u8; 32], cid: u64) -> Option<CircuitEntry> {
+        let now = std::time::Instant::now();
+        let mut map = self.entries.lock().unwrap();
+        let valid = match map.get(&(peer, cid)) {
+            Some(CircuitEntry::Transit { expires_at, .. })
+            | Some(CircuitEntry::Local { expires_at, .. }) => *expires_at > now,
+            None => return None,
+        };
+        if valid {
+            map.get(&(peer, cid)).cloned()
+        } else {
+            map.remove(&(peer, cid));
+            None
+        }
+    }
+}
 
 /// Shared slot for path_notify callback target.
 /// Filled in after Core and RWC are both created.
@@ -82,6 +206,14 @@ pub struct Core {
     /// after the adapter is created; `None` means there is no TUN.
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
     public_relays: ArcSwap<Vec<PublicRelayInfo>>,
+    active_circuits: Arc<arc_swap::ArcSwap<std::collections::HashMap<[u8; 32], LocalCircuitRoute>>>,
+    relay_circuits: Arc<RelayCircuitTable>,
+    relay_fwd_tx: mpsc::Sender<([u8; 32], u64, Vec<u8>, bool)>,
+    relay_delivered_tx: mpsc::Sender<(Vec<u8>, Addr)>,
+    relay_delivered_rx: Mutex<mpsc::Receiver<(Vec<u8>, Addr)>>,
+    active_relay_rtts: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    clear_relay_tx: std::sync::Mutex<Option<mpsc::Sender<[u8; 32]>>>,
+    pex_snapshot: ArcSwap<serde_json::Value>,
     update_tx: std::sync::Mutex<
         Option<mpsc::Sender<oneshot::Sender<Result<crate::auto_update::UpdateReport, String>>>>,
     >,
@@ -113,6 +245,7 @@ impl Core {
             })
             .with_peer_max_message_size(65535 * 2)
             .with_group_password(config.group_password.clone().into_bytes())
+            .with_bandwidth(config.bandwidth.to_ironwood())
             .with_path_notify(move |key: [u8; 32]| {
                 let rwc = {
                     let guard = slot_clone.lock().unwrap();
@@ -152,11 +285,16 @@ impl Core {
 
         let cancel = CancellationToken::new();
 
-        // Create protocol message channel
+        // Create protocol message channels (circuit-aware + direct control)
         let (proto_tx, mut proto_rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
-        let proto_handler = ProtoHandler::new(proto_tx.clone());
+        let (proto_direct_tx, mut proto_direct_rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
+        let proto_handler = ProtoHandler::new(proto_tx.clone(), proto_direct_tx);
 
         let counters = Arc::new(CoreCounters::default());
+
+        let active_circuits: Arc<arc_swap::ArcSwap<std::collections::HashMap<[u8; 32], LocalCircuitRoute>>> =
+            Arc::new(arc_swap::ArcSwap::from_pointee(std::collections::HashMap::new()));
+        let active_circuits_proto = active_circuits.clone();
 
         // Spawn proto sender task
         let inner_clone = inner.clone();
@@ -169,11 +307,56 @@ impl Core {
                     item = proto_rx.recv() => {
                         let Some((addr, msg)) = item else { break };
                         counters_out.proto_out.fetch_add(1, Ordering::Relaxed);
-                        // Prepend TYPE_SESSION_PROTO byte
+                        let mut full_msg = Vec::with_capacity(1 + msg.len());
+                        full_msg.push(TYPE_SESSION_PROTO);
+                        full_msg.extend_from_slice(&msg);
+                        if let Some(route) = active_circuits_proto.load().get(&addr.0).cloned() {
+                            if let Ok(chunks) = inner_clone.seal_e2e(&addr.0, &full_msg) {
+                                for e2e in chunks {
+                                    let mut frame = Vec::with_capacity(9 + e2e.len());
+                                    frame.push(TYPE_SESSION_RELAY);
+                                    frame.extend_from_slice(&route.cid.to_le_bytes());
+                                    frame.extend_from_slice(&e2e);
+                                    let _ = inner_clone.write_to(&frame, &Addr(route.next_hop)).await;
+                                }
+                            }
+                        } else {
+                            let _ = inner_clone.write_to(&full_msg, &addr).await;
+                        }
+                    }
+                    item = proto_direct_rx.recv() => {
+                        let Some((addr, msg)) = item else { break };
+                        counters_out.proto_out.fetch_add(1, Ordering::Relaxed);
                         let mut full_msg = Vec::with_capacity(1 + msg.len());
                         full_msg.push(TYPE_SESSION_PROTO);
                         full_msg.extend_from_slice(&msg);
                         let _ = inner_clone.write_to(&full_msg, &addr).await;
+                    }
+                }
+            }
+        });
+
+        let relay_circuits = Arc::new(RelayCircuitTable::default());
+        let (relay_fwd_tx, mut relay_fwd_rx) = mpsc::channel::<([u8; 32], u64, Vec<u8>, bool)>(1024);
+        let (relay_delivered_tx, relay_delivered_rx) = mpsc::channel::<(Vec<u8>, Addr)>(256);
+
+        let inner_fwd = inner.clone();
+        let cancel_fwd = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_fwd.cancelled() => break,
+                    item = relay_fwd_rx.recv() => {
+                        let Some((next_peer, next_cid, payload, is_transit)) = item else { break };
+                        let mut frame = Vec::with_capacity(9 + payload.len());
+                        frame.push(TYPE_SESSION_RELAY);
+                        frame.extend_from_slice(&next_cid.to_le_bytes());
+                        frame.extend_from_slice(&payload);
+                        if is_transit {
+                            let _ = inner_fwd.write_to_transit(&frame, &Addr(next_peer)).await;
+                        } else {
+                            let _ = inner_fwd.write_to(&frame, &Addr(next_peer)).await;
+                        }
                     }
                 }
             }
@@ -204,6 +387,14 @@ impl Core {
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
             public_relays: ArcSwap::from_pointee(Vec::new()),
+            active_circuits,
+            relay_circuits,
+            relay_fwd_tx,
+            relay_delivered_tx,
+            relay_delivered_rx: Mutex::new(relay_delivered_rx),
+            active_relay_rtts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            clear_relay_tx: std::sync::Mutex::new(None),
+            pex_snapshot: ArcSwap::from_pointee(serde_json::json!({})),
             update_tx: std::sync::Mutex::new(None),
             update_restart_tx,
             external_ifaces_tx,
@@ -252,8 +443,23 @@ impl Core {
         &self,
         buf: &mut [u8],
     ) -> Result<(Range<usize>, Addr), ironwood::Error> {
+        let mut relay_rx = self.relay_delivered_rx.lock().await;
         loop {
-            let (n, addr) = self.inner.read_from(buf).await?;
+            let item = tokio::select! {
+                biased;
+                delivered = relay_rx.recv() => {
+                    if let Some((payload, real_addr)) = delivered {
+                        let n = payload.len().min(buf.len());
+                        buf[..n].copy_from_slice(&payload[..n]);
+                        if n > 1 && buf[0] == TYPE_SESSION_TRAFFIC {
+                            return Ok((1..n, real_addr));
+                        }
+                    }
+                    continue;
+                }
+                res = self.inner.read_from(buf) => res?,
+            };
+            let (n, addr) = item;
             if n == 0 {
                 continue;
             }
@@ -264,11 +470,6 @@ impl Core {
                 }
                 TYPE_SESSION_PROTO => {
                     self.counters.proto_in.fetch_add(1, Ordering::Relaxed);
-                    // Hand the message off to the proto task. This must never
-                    // block: proto handling talks to the router actor and can
-                    // wait on session setup, while this loop is the only source
-                    // of inbound traffic for the TUN. Dropping is safe, remote
-                    // queries time out on the requester side.
                     if self
                         .proto_in_tx
                         .try_send((addr.0, buf[1..n].to_vec()))
@@ -276,8 +477,47 @@ impl Core {
                     {
                         tracing::debug!("proto queue full, dropping message from {}", &addr);
                     }
-
-                    // Continue reading, don't return proto messages to caller
+                    continue;
+                }
+                TYPE_SESSION_RELAY => {
+                    if n < 9 {
+                        continue;
+                    }
+                    let cid = u64::from_le_bytes(buf[1..9].try_into().unwrap());
+                    let payload = &buf[9..n];
+                    match self.relay_circuits.lookup(addr.0, cid) {
+                        Some(CircuitEntry::Transit { out_peer, out_cid, .. }) => {
+                            let _ = self
+                                .relay_fwd_tx
+                                .try_send((out_peer, out_cid, payload.to_vec(), true));
+                        }
+                        Some(CircuitEntry::Local { real_remote, .. }) => {
+                            let (replies, delivered) = self.inner.open_e2e(&real_remote, payload);
+                            for r in replies {
+                                let _ = self.relay_fwd_tx.try_send((addr.0, cid, r, false));
+                            }
+                            for pkt in delivered {
+                                if pkt.is_empty() {
+                                    continue;
+                                }
+                                match pkt[0] {
+                                    TYPE_SESSION_TRAFFIC => {
+                                        let _ = self
+                                            .relay_delivered_tx
+                                            .try_send((pkt, Addr(real_remote)));
+                                    }
+                                    TYPE_SESSION_PROTO => {
+                                        self.counters.proto_in.fetch_add(1, Ordering::Relaxed);
+                                        let _ = self
+                                            .proto_in_tx
+                                            .try_send((real_remote, pkt[1..].to_vec()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
                     continue;
                 }
                 _ => {
@@ -330,6 +570,17 @@ impl Core {
         let mut payload = Vec::with_capacity(1 + buf.len());
         payload.push(TYPE_SESSION_TRAFFIC);
         payload.extend_from_slice(buf);
+        if let Some(route) = self.active_circuits.load().get(&addr.0).cloned() {
+            let chunks = self.inner.seal_e2e(&addr.0, &payload)?;
+            for e2e in chunks {
+                let mut frame = Vec::with_capacity(9 + e2e.len());
+                frame.push(TYPE_SESSION_RELAY);
+                frame.extend_from_slice(&route.cid.to_le_bytes());
+                frame.extend_from_slice(&e2e);
+                let _ = self.inner.write_to(&frame, &Addr(route.next_hop)).await?;
+            }
+            return Ok(buf.len());
+        }
         let n = self.inner.write_to(&payload, addr).await?;
         if n > 0 {
             Ok(n - 1)
@@ -463,6 +714,17 @@ impl Core {
     pub async fn apply_config(self: &Arc<Self>, old: &Config, new: Config) {
         self.config.store(Arc::new(new.clone()));
 
+        if old.bandwidth != new.bandwidth {
+            self.set_bandwidth_limits(&new.bandwidth);
+            tracing::info!(
+                "Reloaded bandwidth limits (enable={}, total={}Mbps, transit={}Mbps, local={}Mbps)",
+                new.bandwidth.enable,
+                new.bandwidth.total_mbps,
+                new.bandwidth.transit_mbps,
+                new.bandwidth.local_mbps
+            );
+        }
+
         if old.allowed_public_keys != new.allowed_public_keys {
             let new_allowed: HashSet<[u8; 32]> = new.allowed_keys().into_iter().collect();
             self.allowed_keys.store(Arc::new(new_allowed.clone()));
@@ -581,9 +843,104 @@ impl Core {
         self.inner.force_refresh();
     }
 
-    /// Pin or unpin an explicit relay peer for `dest` (used by RelayShortcut).
-    pub fn set_relay_pin(&self, dest: [u8; 32], relay: Option<[u8; 32]>) {
-        self.inner.set_relay_pin(dest, relay);
+    /// Pin or unpin an explicit relay peer for `(src, dest)` (used by PEX shortcuts).
+    pub fn set_relay_pin(
+        &self,
+        src: [u8; 32],
+        dest: [u8; 32],
+        relay: Option<[u8; 32]>,
+        ttl: Option<std::time::Duration>,
+    ) {
+        self.inner.set_relay_pin(src, dest, relay, ttl);
+    }
+
+    /// Register or remove an active multi-hop relay circuit route for `real_dest`.
+    pub fn set_active_circuit(&self, real_dest: [u8; 32], route: Option<LocalCircuitRoute>) {
+        let mut next = (**self.active_circuits.load()).clone();
+        match route {
+            Some(r) => {
+                next.insert(real_dest, r);
+            }
+            None => {
+                next.remove(&real_dest);
+            }
+        }
+        self.active_circuits.store(Arc::new(next));
+    }
+
+    pub fn relay_circuits(&self) -> &Arc<RelayCircuitTable> {
+        &self.relay_circuits
+    }
+
+    /// Send a PEX protocol packet explicitly through a specific circuit before activating it.
+    pub async fn send_pex_via_circuit(
+        &self,
+        next_hop: [u8; 32],
+        cid: u64,
+        real_dest: [u8; 32],
+        pex_payload: &[u8],
+    ) -> Result<(), String> {
+        let mut plain = Vec::with_capacity(2 + pex_payload.len());
+        plain.push(TYPE_SESSION_PROTO);
+        plain.push(crate::proto::TYPE_PROTO_PEX);
+        plain.extend_from_slice(pex_payload);
+        let chunks = self
+            .inner
+            .seal_e2e(&real_dest, &plain)
+            .map_err(|e| format!("seal_e2e: {}", e))?;
+        for e2e in chunks {
+            let mut frame = Vec::with_capacity(9 + e2e.len());
+            frame.push(TYPE_SESSION_RELAY);
+            frame.extend_from_slice(&cid.to_le_bytes());
+            frame.extend_from_slice(&e2e);
+            self.inner
+                .write_to(&frame, &Addr(next_hop))
+                .await
+                .map_err(|e| format!("write circuit: {}", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_active_relay_rtt(&self, peer_key: [u8; 32], rtt_ms: Option<u64>) {
+        let mut map = self.active_relay_rtts.lock().unwrap();
+        match rtt_ms {
+            Some(r) => {
+                map.insert(peer_key, r);
+            }
+            None => {
+                map.remove(&peer_key);
+            }
+        }
+    }
+
+    pub fn active_relay_rtt(&self, peer_key: &[u8; 32]) -> Option<u64> {
+        self.active_relay_rtts.lock().unwrap().get(peer_key).copied()
+    }
+
+    pub(crate) fn set_clear_relay_tx(&self, tx: Option<mpsc::Sender<[u8; 32]>>) {
+        *self.clear_relay_tx.lock().unwrap() = tx;
+    }
+
+    /// Ask PexManager to clear an active shortcut when a direct P2P link proves faster.
+    pub fn clear_relay_shortcut(&self, peer_key: [u8; 32]) {
+        self.set_active_relay_rtt(peer_key, None);
+        self.set_active_circuit(peer_key, None);
+        self.set_relay_pin(self.public_key, peer_key, None, None);
+        if let Some(tx) = self.clear_relay_tx.lock().unwrap().clone() {
+            let _ = tx.try_send(peer_key);
+        }
+    }
+
+    pub fn set_bandwidth_limits(&self, bw: &crate::config::BandwidthConfig) {
+        self.inner.set_bandwidth_limits(bw.to_ironwood());
+    }
+
+    pub(crate) fn set_pex_snapshot(&self, snap: serde_json::Value) {
+        self.pex_snapshot.store(Arc::new(snap));
+    }
+
+    pub fn get_pex_snapshot(&self) -> serde_json::Value {
+        (**self.pex_snapshot.load()).clone()
     }
 
     /// Update the snapshot of shareable public relays (called by AutoPeersManager).

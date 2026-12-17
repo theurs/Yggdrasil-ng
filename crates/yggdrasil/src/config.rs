@@ -201,6 +201,14 @@ pub struct Config {
     /// Automatic binary self-update configuration.
     #[serde(default)]
     pub auto_update: AutoUpdateConfig,
+
+    /// Decentralized PEX/Gossip and multi-hop relay shortcut configuration.
+    #[serde(default)]
+    pub pex: PexConfig,
+
+    /// Traffic bandwidth limits (total, transit, local).
+    #[serde(default)]
+    pub bandwidth: BandwidthConfig,
 }
 
 /// Built-in P2P NAT traversal configuration.
@@ -339,6 +347,149 @@ impl Default for AutoUpdateConfig {
             check_interval: default_auto_update_interval(),
             sources: default_auto_update_sources(),
             public_key: String::new(),
+        }
+    }
+}
+
+/// Controls whether this node advertises its public endpoints in PEX gossip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AdvertiseMode {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+impl Serialize for AdvertiseMode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            AdvertiseMode::Off => serializer.serialize_bool(false),
+            AdvertiseMode::On => serializer.serialize_bool(true),
+            AdvertiseMode::Auto => serializer.serialize_str("auto"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AdvertiseMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AdvertiseMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("boolean or 'auto'")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v { AdvertiseMode::On } else { AdvertiseMode::Off })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "false" | "off" | "no" | "0" => Ok(AdvertiseMode::Off),
+                    "true" | "on" | "yes" | "1" => Ok(AdvertiseMode::On),
+                    "auto" => Ok(AdvertiseMode::Auto),
+                    other => Err(E::custom(format!("invalid pex.advertise '{}'", other))),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Decentralized PEX/Gossip and multi-hop relay shortcut configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PexConfig {
+    /// Enable PEX gossip, relay stability scoring, and multi-hop shortcuts (default: true).
+    #[serde(default = "default_true")]
+    pub enable: bool,
+
+    /// Advertise own public listen endpoints: `false` (default), `true`, or `"auto"`.
+    #[serde(default)]
+    pub advertise: AdvertiseMode,
+
+    /// Optional explicit external URIs to advertise (e.g. ["quic://host:7776"]).
+    #[serde(default)]
+    pub public_endpoints: Vec<String>,
+
+    /// Allow multi-hop shortcut transit through this node (default: true).
+    #[serde(default = "default_true")]
+    pub allow_relay_transit: bool,
+
+    /// Restrict multi-hop shortcut transit only to peers in `peers` / `allowed_public_keys`.
+    #[serde(default)]
+    pub relay_transit_peers_only: bool,
+
+    /// Maximum intermediate relay hops for shortcut paths (1..=3, default: 3).
+    #[serde(default = "default_pex_max_hops")]
+    pub max_hops: usize,
+
+    /// Optional path for persistent PEX relay cache (empty = auto).
+    #[serde(default)]
+    pub cache_file: String,
+}
+
+fn default_pex_max_hops() -> usize {
+    3
+}
+
+impl Default for PexConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            advertise: AdvertiseMode::Off,
+            public_endpoints: Vec::new(),
+            allow_relay_transit: true,
+            relay_transit_peers_only: false,
+            max_hops: default_pex_max_hops(),
+            cache_file: String::new(),
+        }
+    }
+}
+
+/// Traffic bandwidth limits in Mbit/s (`0` = unlimited).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BandwidthConfig {
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// Total node traffic limit in Mbit/s (0 = unlimited).
+    #[serde(default)]
+    pub total_mbps: f64,
+    /// Foreign transit / relay traffic limit in Mbit/s (0 = unlimited).
+    #[serde(default)]
+    pub transit_mbps: f64,
+    /// Node's own internal/local traffic limit in Mbit/s (0 = unlimited).
+    #[serde(default)]
+    pub local_mbps: f64,
+}
+
+impl Default for BandwidthConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            total_mbps: 0.0,
+            transit_mbps: 0.0,
+            local_mbps: 0.0,
+        }
+    }
+}
+
+impl BandwidthConfig {
+    pub fn to_ironwood(&self) -> ironwood::BandwidthConfig {
+        let conv = |mbps: f64| -> u64 {
+            if !self.enable || !mbps.is_finite() || mbps <= 0.0 {
+                0
+            } else {
+                (mbps * 125_000.0).round().max(1.0) as u64
+            }
+        };
+        ironwood::BandwidthConfig {
+            total_bps: conv(self.total_mbps),
+            transit_bps: conv(self.transit_mbps),
+            local_bps: conv(self.local_mbps),
         }
     }
 }
@@ -545,6 +696,8 @@ impl Default for Config {
             auto_peers: AutoPeersConfig::default(),
             jumper: JumperConfig::default(),
             auto_update: AutoUpdateConfig::default(),
+            pex: PexConfig::default(),
+            bandwidth: BandwidthConfig::default(),
         }
     }
 }
@@ -906,6 +1059,26 @@ impl Config {
             }
         }
 
+        if !(1..=3).contains(&self.pex.max_hops) {
+            return Err(format!(
+                "pex: max_hops must be between 1 and 3, got {}",
+                self.pex.max_hops
+            ));
+        }
+        for ep in &self.pex.public_endpoints {
+            crate::links::validate_peer_uri(ep)
+                .map_err(|e| format!("pex: invalid public_endpoints URI '{}': {}", ep, e))?;
+        }
+        for (name, val) in [
+            ("total_mbps", self.bandwidth.total_mbps),
+            ("transit_mbps", self.bandwidth.transit_mbps),
+            ("local_mbps", self.bandwidth.local_mbps),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(format!("bandwidth: {} must be >= 0", name));
+            }
+        }
+
         #[cfg(feature = "ckr")]
         if self.tunnel_routing.enable {
             let effective_key = if !self.private_key.is_empty() {
@@ -1002,6 +1175,9 @@ impl Config {
             #[cfg(feature = "jumper")]
             if self.jumper.enable && !map.contains_key("jumper") {
                 map.insert("jumper".to_string(), serde_json::Value::Bool(true));
+            }
+            if self.pex.enable && !map.contains_key("pex") {
+                map.insert("pex".to_string(), serde_json::Value::Bool(true));
             }
         }
 
@@ -1308,5 +1484,39 @@ mod normalize_tests {
         let mut ok_wl = cfg.clone();
         ok_wl.jumper.whitelist = vec!["200::1".to_string(), "300:abcd::/64".to_string()];
         assert!(ok_wl.validate(&self_key).is_ok());
+    }
+
+    #[test]
+    fn pex_and_bandwidth_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.pex.enable);
+        assert_eq!(cfg.pex.advertise, AdvertiseMode::Off);
+        assert_eq!(cfg.pex.max_hops, 3);
+        assert_eq!(cfg.bandwidth.total_mbps, 0.0);
+
+        let parsed_auto: Config = toml::from_str("[pex]\nadvertise = \"auto\"\n").unwrap();
+        assert_eq!(parsed_auto.pex.advertise, AdvertiseMode::Auto);
+        let parsed_true: Config = toml::from_str("[pex]\nadvertise = true\n").unwrap();
+        assert_eq!(parsed_true.pex.advertise, AdvertiseMode::On);
+
+        let self_key = [0u8; 32];
+        let mut bad_hops = cfg.clone();
+        bad_hops.pex.max_hops = 5;
+        assert!(bad_hops.validate(&self_key).is_err());
+
+        let mut bad_bw = cfg.clone();
+        bad_bw.bandwidth.total_mbps = -1.0;
+        assert!(bad_bw.validate(&self_key).is_err());
+
+        let bw = BandwidthConfig {
+            enable: true,
+            total_mbps: 10.0,
+            transit_mbps: 2.0,
+            local_mbps: 8.0,
+        };
+        let iw = bw.to_ironwood();
+        assert_eq!(iw.total_bps, 1_250_000);
+        assert_eq!(iw.transit_bps, 250_000);
+        assert_eq!(iw.local_bps, 1_000_000);
     }
 }

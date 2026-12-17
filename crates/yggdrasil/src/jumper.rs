@@ -59,20 +59,6 @@ const RUNTIME_RTT_MARGIN: Duration = Duration::from_millis(50);
 const QUALITY_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const STABLE_BRIDGE_SECS: u64 = 120;
 const MAX_BACKOFF_COOLDOWN_SECS: u64 = 3600;
-const MAX_ACTIVE_RELAYS: usize = 4;
-const RELAY_OFFER_INTERVAL: Duration = Duration::from_secs(20);
-const RELAY_FAIL_COOLDOWN: Duration = Duration::from_secs(300);
-const RELAY_VERIFY_DELAY: Duration = Duration::from_secs(4);
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct RelayCand {
-    uri: String,
-    rtt_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub_key: Option<String>,
-    #[serde(default)]
-    active: bool,
-}
 
 /// Native signaling message sent over `TYPE_PROTO_JUMPER`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,27 +92,6 @@ enum NativeSignal {
         v: u8,
         ping_id: u64,
     },
-    #[serde(rename = "relay_offer")]
-    RelayOffer {
-        v: u8,
-        relays: Vec<RelayCand>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        current_rtt_ms: Option<u64>,
-    },
-    #[serde(rename = "relay_use")]
-    RelayUse {
-        v: u8,
-        uri: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub_key: Option<String>,
-        expected_rtt_ms: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        baseline_rtt_ms: Option<u64>,
-    },
-    #[serde(rename = "relay_close")]
-    RelayClose {
-        v: u8,
-    },
 }
 
 /// Legacy `yggdrasil-jumper` v0.4 JSON header exchanged over Yggdrasil UDP:4701.
@@ -143,20 +108,6 @@ struct LegacyHeader {
 struct ActiveBridge {
     cancel: CancellationToken,
     session_ended: Arc<AtomicBool>,
-}
-
-struct ActiveRelay {
-    uri: String,
-    est_rtt_ms: u64,
-    cancel: Option<CancellationToken>,
-}
-
-#[derive(Default)]
-struct PeerRelayState {
-    in_progress: bool,
-    last_offer_at: Option<Instant>,
-    cooldown_until: Option<Instant>,
-    bad_relays: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -286,10 +237,6 @@ async fn run_manager(
         Arc::new(Mutex::new(HashMap::new()));
     let active_bridges: Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let active_relays: Arc<Mutex<HashMap<[u8; 32], ActiveRelay>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let relay_states: Arc<Mutex<HashMap<[u8; 32], PeerRelayState>>> =
-        Arc::new(Mutex::new(HashMap::new()));
     let pending_offers: Arc<Mutex<HashMap<u64, PendingNativeOffer>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> =
@@ -378,205 +325,7 @@ async fn run_manager(
                             let _ = waiter.tx.send(sig);
                         }
                     }
-                    NativeSignal::RelayOffer {
-                        v,
-                        relays,
-                        current_rtt_ms,
-                    } => {
-                        if v != NATIVE_PROTO_VERSION || relays.is_empty() {
-                            continue;
-                        }
-                        let peer_ip = addr_to_ipv6(&from_key);
-                        if let Some(ref wl) = *whitelist {
-                            if !wl.contains(&peer_ip) {
-                                continue;
-                            }
-                        }
-                        if active_relays.lock().await.contains_key(&from_key) {
-                            continue;
-                        }
-                        if active_relays.lock().await.len() >= MAX_ACTIVE_RELAYS {
-                            continue;
-                        }
-                        let local_relays = to_relay_cands(&core.get_public_relays());
-                        if local_relays.is_empty() {
-                            continue;
-                        }
-                        let bad = relay_states
-                            .lock()
-                            .await
-                            .get(&from_key)
-                            .map(|s| s.bad_relays.clone())
-                            .unwrap_or_default();
-                        let Some((cand_a, cand_b, est_rtt)) =
-                            pick_best_common_relay(&relays, &local_relays, current_rtt_ms, &bad)
-                        else {
-                            continue;
-                        };
 
-                        let relay_cancel = cancel.child_token();
-                        let needs_dial = !cand_b.active
-                            && !is_already_connected_relay(&core, &cand_b.uri, cand_b.pub_key.as_deref()).await;
-
-                        {
-                            let mut map = active_relays.lock().await;
-                            if map.contains_key(&from_key) || map.len() >= MAX_ACTIVE_RELAYS {
-                                continue;
-                            }
-                            map.insert(
-                                from_key,
-                                ActiveRelay {
-                                    uri: cand_b.uri.clone(),
-                                    est_rtt_ms: est_rtt,
-                                    cancel: needs_dial.then(|| relay_cancel.clone()),
-                                },
-                            );
-                        }
-
-                        let pk_b_hint = decode_hex_key(cand_b.pub_key.as_deref());
-                        if needs_dial {
-                            spawn_ephemeral_relay_watcher(
-                                core.clone(),
-                                from_key,
-                                cand_b.uri.clone(),
-                                pk_b_hint,
-                                relay_cancel.clone(),
-                                active_relays.clone(),
-                                relay_states.clone(),
-                            );
-                        }
-
-                        // Activate relay_pin on our side too so return traffic uses the same relay.
-                        let core_pin = core.clone();
-                        let uri_pin = cand_b.uri.clone();
-                        let ar_pin = active_relays.clone();
-                        let rc_pin = relay_cancel.clone();
-                        tokio::spawn(async move {
-                            for _ in 0..20 {
-                                if rc_pin.is_cancelled() || !ar_pin.lock().await.contains_key(&from_key) {
-                                    return;
-                                }
-                                if let Some(rk) = resolve_connected_relay_key(&core_pin, &uri_pin, pk_b_hint).await {
-                                    core_pin.set_relay_pin(from_key, Some(rk));
-                                    let _ = core_pin.force_lookup(from_key).await;
-                                    return;
-                                }
-                                tokio::select! {
-                                    _ = rc_pin.cancelled() => return,
-                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-                                }
-                            }
-                        });
-
-                        let core_s = core.clone();
-                        tokio::spawn(async move {
-                            let use_msg = NativeSignal::RelayUse {
-                                v: NATIVE_PROTO_VERSION,
-                                uri: cand_a.uri,
-                                pub_key: cand_a.pub_key,
-                                expected_rtt_ms: est_rtt,
-                                baseline_rtt_ms: current_rtt_ms,
-                            };
-                            if let Ok(bytes) = serde_json::to_vec(&use_msg) {
-                                let _ = core_s
-                                    .proto_handler()
-                                    .send_jumper_message(from_key, &bytes)
-                                    .await;
-                            }
-                        });
-                    }
-                    NativeSignal::RelayUse {
-                        v,
-                        uri,
-                        pub_key,
-                        expected_rtt_ms,
-                        baseline_rtt_ms,
-                    } => {
-                        if v != NATIVE_PROTO_VERSION {
-                            continue;
-                        }
-                        let local_trusted = core
-                            .get_public_relays()
-                            .into_iter()
-                            .find(|r| r.uri == uri);
-                        let Some(trusted) = local_trusted else {
-                            tracing::debug!("RelayShortcut ignoring untrusted URI {}", uri);
-                            continue;
-                        };
-                        {
-                            let ar = active_relays.lock().await;
-                            if ar.contains_key(&from_key) || ar.len() >= MAX_ACTIVE_RELAYS {
-                                continue;
-                            }
-                        }
-                        let pk_hex = pub_key.or_else(|| trusted.pub_key.map(hex::encode));
-                        let pk_bytes = decode_hex_key(pk_hex.as_deref()).or(trusted.pub_key);
-                        let needs_dial = !trusted.active
-                            && !is_already_connected_relay(&core, &uri, pk_hex.as_deref()).await;
-                        let relay_cancel = cancel.child_token();
-                        active_relays.lock().await.insert(
-                            from_key,
-                            ActiveRelay {
-                                uri: uri.clone(),
-                                est_rtt_ms: expected_rtt_ms,
-                                cancel: needs_dial.then(|| relay_cancel.clone()),
-                            },
-                        );
-                        tracing::info!(
-                            "RelayShortcut selected {} for {} (est RTT ~{}ms vs current {:?}ms)",
-                            uri,
-                            addr_for_key(&from_key),
-                            expected_rtt_ms,
-                            baseline_rtt_ms
-                        );
-                        if needs_dial {
-                            spawn_ephemeral_relay_watcher(
-                                core.clone(),
-                                from_key,
-                                uri.clone(),
-                                pk_bytes,
-                                relay_cancel.clone(),
-                                active_relays.clone(),
-                                relay_states.clone(),
-                            );
-                        }
-
-                        spawn_relay_verifier(
-                            core.clone(),
-                            from_key,
-                            uri,
-                            pk_hex,
-                            expected_rtt_ms,
-                            baseline_rtt_ms,
-                            relay_cancel,
-                            pending_pings.clone(),
-                            active_relays.clone(),
-                            active_bridges.clone(),
-                            relay_states.clone(),
-                        );
-                    }
-                    NativeSignal::RelayClose { .. } => {
-                        core.set_relay_pin(from_key, None);
-                        if let Some(ar) = active_relays.lock().await.remove(&from_key) {
-                            tracing::info!(
-                                "RelayShortcut closing {} for {} (remote closed)",
-                                ar.uri,
-                                addr_for_key(&from_key)
-                            );
-                            if let Some(host) = relay_uri_host(&ar.uri) {
-                                relay_states
-                                    .lock()
-                                    .await
-                                    .entry(from_key)
-                                    .or_default()
-                                    .bad_relays
-                                    .insert(host, Instant::now() + RELAY_FAIL_COOLDOWN);
-                            }
-                            if let Some(c) = ar.cancel {
-                                c.cancel();
-                            }
-                        }
-                    }
                     offer @ NativeSignal::Offer { session_id, .. } => {
                         let peer_ip = addr_to_ipv6(&from_key);
                         if let Some(ref wl) = *whitelist {
@@ -653,94 +402,6 @@ async fn run_manager(
                         }
                     }
                 }
-                {
-                    let mut relays = active_relays.lock().await;
-                    let expired_relays: Vec<[u8; 32]> = relays
-                        .keys()
-                        .filter(|k| !active_session_keys.contains(*k))
-                        .copied()
-                        .collect();
-                    for k in expired_relays {
-                        core.set_relay_pin(k, None);
-                        if let Some(ar) = relays.remove(&k) {
-                            tracing::info!(
-                                "RelayShortcut closing {} for {} (session ended)",
-                                ar.uri,
-                                addr_for_key(&k)
-                            );
-                            if let Some(c) = ar.cancel {
-                                c.cancel();
-                            }
-                        }
-                    }
-                }
-
-                // Initiate Relay Shortcut offers from the lower-key side.
-                for sess in &sessions {
-                    let key = sess.key;
-                    if core.public_key >= key || sess.uptime_seconds < 3.0 {
-                        continue;
-                    }
-                    if let Some(ref wl) = *whitelist {
-                        if !wl.contains(&addr_to_ipv6(&key)) {
-                            continue;
-                        }
-                    }
-                    {
-                        let ar = active_relays.lock().await;
-                        if ar.contains_key(&key) || ar.len() >= MAX_ACTIVE_RELAYS {
-                            continue;
-                        }
-                    }
-                    let my_relays = core.get_public_relays();
-                    if my_relays.is_empty() {
-                        continue;
-                    }
-                    let should_offer = {
-                        let mut rs = relay_states.lock().await;
-                        let st = rs.entry(key).or_default();
-                        let now_i = Instant::now();
-                        st.bad_relays.retain(|_, until| *until > now_i);
-                        if st.in_progress
-                            || st.cooldown_until.is_some_and(|t| t > now_i)
-                            || st
-                                .last_offer_at
-                                .is_some_and(|t| t.elapsed() < RELAY_OFFER_INTERVAL)
-                        {
-                            false
-                        } else {
-                            st.in_progress = true;
-                            st.last_offer_at = Some(now_i);
-                            true
-                        }
-                    };
-                    if !should_offer {
-                        continue;
-                    }
-                    let core_r = core.clone();
-                    let pp_r = pending_pings.clone();
-                    let rs_r = relay_states.clone();
-                    tokio::spawn(async move {
-                        let current_rtt = measure_native_mesh_rtt(&core_r, key, &pp_r).await;
-                        if let Some(rtt) = current_rtt {
-                            let offer = NativeSignal::RelayOffer {
-                                v: NATIVE_PROTO_VERSION,
-                                relays: to_relay_cands(&my_relays),
-                                current_rtt_ms: Some(rtt.as_millis().max(1) as u64),
-                            };
-                            if let Ok(bytes) = serde_json::to_vec(&offer) {
-                                let _ = core_r
-                                    .proto_handler()
-                                    .send_jumper_message(key, &bytes)
-                                    .await;
-                            }
-                        } else {
-                            rs_r.lock().await.entry(key).or_default().cooldown_until =
-                                Some(Instant::now() + RELAY_FAIL_COOLDOWN);
-                        }
-                        rs_r.lock().await.entry(key).or_default().in_progress = false;
-                    });
-                }
 
                 // Initiate traversal for eligible active sessions.
                 for sess in sessions {
@@ -768,15 +429,8 @@ async fn run_manager(
                     if config.avoid_redundant_peering && core.active_links.has_key(&key).await {
                         continue;
                     }
-                    if let Some(ar) = active_relays.lock().await.get(&key) {
-                        if ar.est_rtt_ms <= 60 {
-                            continue;
-                        }
-                    }
-                    if let Some(ar) = active_relays.lock().await.get(&key) {
-                        if ar.est_rtt_ms <= 60 {
-                            continue;
-                        }
+                    if core.active_relay_rtt(&key).is_some_and(|rtt| rtt <= 60) {
+                        continue;
                     }
 
                     let (skip, try_legacy_only) = {
@@ -902,17 +556,10 @@ async fn run_manager(
         }
     }
 
-    // Cancel all active P2P bridges and relay shortcuts on stop.
+    // Cancel all active P2P bridges on stop.
     let mut bridges = active_bridges.lock().await;
     for (_, b) in bridges.drain() {
         b.cancel.cancel();
-    }
-    let mut relays = active_relays.lock().await;
-    for (k, ar) in relays.drain() {
-        core.set_relay_pin(k, None);
-        if let Some(c) = ar.cancel {
-            c.cancel();
-        }
     }
 }
 
@@ -932,329 +579,7 @@ fn addr_to_ipv6(key: &[u8; 32]) -> Ipv6Addr {
     Ipv6Addr::from(addr_for_key(key).0)
 }
 
-fn relay_uri_host(uri: &str) -> Option<String> {
-    let url = url::Url::parse(uri).ok()?;
-    let host = url.host_str()?;
-    Some(
-        host.strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host)
-            .to_ascii_lowercase(),
-    )
-}
 
-fn decode_hex_key(pk_hex: Option<&str>) -> Option<[u8; 32]> {
-    let bytes = hex::decode(pk_hex?).ok()?;
-    if bytes.len() != 32 {
-        return None;
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Some(arr)
-}
-
-fn to_relay_cands(relays: &[crate::core::PublicRelayInfo]) -> Vec<RelayCand> {
-    relays
-        .iter()
-        .map(|r| RelayCand {
-            uri: r.uri.clone(),
-            rtt_ms: r.rtt_ms,
-            pub_key: r.pub_key.map(hex::encode),
-            active: r.active,
-        })
-        .collect()
-}
-
-fn is_relay_worthwhile(est_rtt_ms: u64, current_rtt_ms: Option<u64>) -> bool {
-    let Some(cur) = current_rtt_ms else {
-        return false;
-    };
-    est_rtt_ms.saturating_add(25) <= cur && est_rtt_ms.saturating_mul(4) <= cur.saturating_mul(3)
-}
-
-fn pick_best_common_relay(
-    remote: &[RelayCand],
-    local: &[RelayCand],
-    current_rtt_ms: Option<u64>,
-    bad_hosts: &HashMap<String, Instant>,
-) -> Option<(RelayCand, RelayCand, u64)> {
-    let now = Instant::now();
-    let mut best: Option<(u64, bool, RelayCand, RelayCand)> = None;
-
-    for a in remote {
-        let a_host = relay_uri_host(&a.uri);
-        if a_host
-            .as_ref()
-            .is_some_and(|h| bad_hosts.get(h).is_some_and(|until| *until > now))
-        {
-            continue;
-        }
-        for b in local {
-            let key_match = match (&a.pub_key, &b.pub_key) {
-                (Some(ka), Some(kb)) => ka.eq_ignore_ascii_case(kb),
-                _ => false,
-            };
-            let host_match = match (&a_host, relay_uri_host(&b.uri)) {
-                (Some(ha), Some(hb)) => ha == &hb,
-                _ => false,
-            };
-            if !key_match && !host_match {
-                continue;
-            }
-            let est_rtt = a.rtt_ms.saturating_add(b.rtt_ms);
-            if !is_relay_worthwhile(est_rtt, current_rtt_ms) {
-                continue;
-            }
-            let either_active = a.active || b.active;
-            let better = match &best {
-                None => true,
-                Some((best_rtt, best_active, _, _)) => {
-                    est_rtt < *best_rtt || (est_rtt == *best_rtt && either_active && !*best_active)
-                }
-            };
-            if better {
-                best = Some((est_rtt, either_active, a.clone(), b.clone()));
-            }
-        }
-    }
-
-    best.map(|(rtt, _, a, b)| (a, b, rtt))
-}
-
-async fn is_already_connected_relay(core: &Core, uri: &str, pub_key_hex: Option<&str>) -> bool {
-    if let Some(pk) = decode_hex_key(pub_key_hex) {
-        if core.active_links.has_key(&pk).await {
-            return true;
-        }
-    }
-    core.get_peers().await.iter().any(|p| p.up && p.uri == uri)
-}
-
-async fn resolve_connected_relay_key(
-    core: &Core,
-    uri: &str,
-    hint: Option<[u8; 32]>,
-) -> Option<[u8; 32]> {
-    if let Some(pk) = hint {
-        if core.active_links.has_key(&pk).await {
-            return Some(pk);
-        }
-    }
-    core.get_peers()
-        .await
-        .into_iter()
-        .find(|p| p.up && p.uri == uri)
-        .map(|p| p.key)
-}
-
-async fn run_ephemeral_relay_link(
-    core: Arc<Core>,
-    uri: String,
-    expected_key: Option<[u8; 32]>,
-    cancel: CancellationToken,
-) {
-    let Ok(mut opts) = links::parse_uri_options(&uri) else {
-        return;
-    };
-    if let Some(pk) = expected_key {
-        if !opts.pinned_keys.contains(&pk) {
-            opts.pinned_keys.push(pk);
-        }
-    }
-    let stream = match tokio::select! {
-        _ = cancel.cancelled() => return,
-        res = links::dial_uri_stream(&uri, &core) => res,
-    } {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::debug!("RelayShortcut dial {} failed: {}", uri, e);
-            return;
-        }
-    };
-    let _ = links::handle_connection_cancellable(
-        LinkType::Ephemeral,
-        opts,
-        stream,
-        &core,
-        &core.active_links,
-        &uri,
-        Some(cancel),
-    )
-    .await;
-}
-
-fn spawn_ephemeral_relay_watcher(
-    core: Arc<Core>,
-    peer_key: [u8; 32],
-    uri: String,
-    pk_bytes: Option<[u8; 32]>,
-    relay_cancel: CancellationToken,
-    active_relays: Arc<Mutex<HashMap<[u8; 32], ActiveRelay>>>,
-    relay_states: Arc<Mutex<HashMap<[u8; 32], PeerRelayState>>>,
-) {
-    tokio::spawn(async move {
-        run_ephemeral_relay_link(core.clone(), uri.clone(), pk_bytes, relay_cancel.clone()).await;
-        core.set_relay_pin(peer_key, None);
-        let removed = active_relays.lock().await.remove(&peer_key).is_some();
-        if removed && !relay_cancel.is_cancelled() {
-            if let Some(host) = relay_uri_host(&uri) {
-                relay_states
-                    .lock()
-                    .await
-                    .entry(peer_key)
-                    .or_default()
-                    .bad_relays
-                    .insert(host, Instant::now() + RELAY_FAIL_COOLDOWN);
-            }
-            if let Ok(bytes) = serde_json::to_vec(&NativeSignal::RelayClose {
-                v: NATIVE_PROTO_VERSION,
-            }) {
-                let _ = core.proto_handler().send_jumper_message(peer_key, &bytes).await;
-            }
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_relay_verifier(
-    core: Arc<Core>,
-    peer_key: [u8; 32],
-    uri: String,
-    pk_hex: Option<String>,
-    expected_rtt_ms: u64,
-    baseline_rtt_ms: Option<u64>,
-    relay_cancel: CancellationToken,
-    pending_pings: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
-    active_relays: Arc<Mutex<HashMap<[u8; 32], ActiveRelay>>>,
-    active_bridges: Arc<Mutex<HashMap<[u8; 32], ActiveBridge>>>,
-    relay_states: Arc<Mutex<HashMap<[u8; 32], PeerRelayState>>>,
-) {
-    tokio::spawn(async move {
-        let pk_hint = decode_hex_key(pk_hex.as_deref());
-        let mut relay_key: Option<[u8; 32]> = None;
-
-        // Wait until the relay peer connection is actually up (up to 3s).
-        for _ in 0..20 {
-            if relay_cancel.is_cancelled() {
-                return;
-            }
-            relay_key = resolve_connected_relay_key(&core, &uri, pk_hint).await;
-            if relay_key.is_some() {
-                break;
-            }
-            tokio::select! {
-                _ = relay_cancel.cancelled() => return,
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-            }
-        }
-
-        if let Some(rk) = relay_key {
-            core.set_relay_pin(peer_key, Some(rk));
-            let _ = core.force_lookup(peer_key).await;
-        }
-
-        // If a direct P2P bridge is already open and noticeably slower than the selected relay,
-        // close the direct bridge first so direct_peer_shortcut doesn't mask the relay path.
-        if active_bridges.lock().await.contains_key(&peer_key) {
-            let direct_ms = core
-                .get_peers()
-                .await
-                .into_iter()
-                .find(|p| p.up && p.key == peer_key && p.latency_ms > 0.0)
-                .map(|p| Duration::from_secs_f64(p.latency_ms / 1000.0))
-                .or_else(|| baseline_rtt_ms.map(Duration::from_millis));
-            let est = Duration::from_millis(expected_rtt_ms);
-            if direct_ms.is_some_and(|d| is_direct_worse(est, d, INITIAL_RTT_FACTOR, INITIAL_RTT_MARGIN)) {
-                if let Some(b) = active_bridges.lock().await.remove(&peer_key) {
-                    tracing::info!(
-                        "RelayShortcut closing slower direct P2P link to {} (direct {:?} > relay est ~{}ms)",
-                        addr_for_key(&peer_key),
-                        direct_ms,
-                        expected_rtt_ms
-                    );
-                    b.cancel.cancel();
-                }
-            }
-        }
-
-        tokio::select! {
-            _ = relay_cancel.cancelled() => {
-                core.set_relay_pin(peer_key, None);
-                return;
-            }
-            _ = tokio::time::sleep(RELAY_VERIFY_DELAY) => {}
-        }
-
-        if !active_relays.lock().await.contains_key(&peer_key) {
-            core.set_relay_pin(peer_key, None);
-            return;
-        }
-
-        let actual = verify_relay_mesh_rtt(&core, peer_key, &pending_pings).await;
-        let improved = match (actual, baseline_rtt_ms) {
-            (Some(a), Some(base)) => {
-                (a.as_millis() as u64) < (base.saturating_mul(9) / 10).max(1)
-            }
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-
-        if !improved {
-            tracing::info!(
-                "RelayShortcut dropping {} for {} (measured {:?} vs baseline {:?}ms)",
-                uri,
-                addr_for_key(&peer_key),
-                actual,
-                baseline_rtt_ms
-            );
-            if let Some(ar) = active_relays.lock().await.remove(&peer_key) {
-                if let Some(c) = ar.cancel {
-                    c.cancel();
-                }
-            }
-            if let Some(host) = relay_uri_host(&uri) {
-                relay_states
-                    .lock()
-                    .await
-                    .entry(peer_key)
-                    .or_default()
-                    .bad_relays
-                    .insert(host, Instant::now() + RELAY_FAIL_COOLDOWN);
-            }
-            if let Ok(bytes) = serde_json::to_vec(&NativeSignal::RelayClose {
-                v: NATIVE_PROTO_VERSION,
-            }) {
-                let _ = core.proto_handler().send_jumper_message(peer_key, &bytes).await;
-            }
-            return;
-        }
-
-        // Catch any concurrent direct P2P bridge that came up slower than the verified relay.
-        if let Some(relay_rtt) = actual {
-            if active_bridges.lock().await.contains_key(&peer_key) {
-                let direct_ms = core
-                    .get_peers()
-                    .await
-                    .into_iter()
-                    .find(|p| p.up && p.key == peer_key && p.latency_ms > 0.0)
-                    .map(|p| Duration::from_secs_f64(p.latency_ms / 1000.0));
-                if direct_ms
-                    .is_some_and(|d| is_direct_worse(relay_rtt, d, INITIAL_RTT_FACTOR, INITIAL_RTT_MARGIN))
-                {
-                    if let Some(b) = active_bridges.lock().await.remove(&peer_key) {
-                        tracing::info!(
-                            "RelayShortcut closing slower direct P2P link to {} (direct {:?} > relay {:?})",
-                            addr_for_key(&peer_key),
-                            direct_ms,
-                            relay_rtt
-                        );
-                        b.cancel.cancel();
-                    }
-                }
-            }
-        }
-    });
-}
 
 async fn check_node_info_jumper(core: &Core, key: [u8; 32]) -> bool {
     let Ok(val) = core.proto_handler().send_nodeinfo_request(key).await else {
@@ -1325,25 +650,6 @@ async fn measure_native_mesh_rtt(
         }
         if i < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    samples.into_iter().min()
-}
-
-async fn verify_relay_mesh_rtt(
-    core: &Core,
-    peer_key: [u8; 32],
-    pending_pings: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
-) -> Option<Duration> {
-    let mut samples = Vec::with_capacity(3);
-    for i in 0..3 {
-        if let Some(rtt) =
-            send_native_ping(core, peer_key, pending_pings, Duration::from_millis(1500)).await
-        {
-            samples.push(rtt);
-        }
-        if i < 2 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     samples.into_iter().min()
@@ -2808,46 +2114,12 @@ mod tests {
             NativeSignal::Ping { v: 1, ping_id: 42 },
             NativeSignal::Pong { v: 1, ping_id: 42 },
             NativeSignal::Decline { v: 1, session_id: 99 },
-            NativeSignal::RelayClose { v: 1 },
         ] {
             let s = serde_json::to_string(&sig).unwrap();
             let _: NativeSignal = serde_json::from_str(&s).unwrap();
         }
     }
 
-    #[test]
-    fn relay_shortcut_matches_by_pubkey_and_checks_gain() {
-        let a = vec![RelayCand {
-            uri: "quic://yg-tyo.magicum.net:32333".to_string(),
-            rtt_ms: 35,
-            pub_key: Some("aa".repeat(32)),
-            active: false,
-        }];
-        let b = vec![RelayCand {
-            uri: "tls://45.32.8.9:32333".to_string(),
-            rtt_ms: 5,
-            pub_key: Some("aa".repeat(32)),
-            active: true,
-        }];
-        let bad = HashMap::new();
-
-        // 40ms vs 350ms -> huge gain -> selected
-        let picked = pick_best_common_relay(&a, &b, Some(350), &bad).unwrap();
-        assert_eq!(picked.2, 40);
-        assert_eq!(picked.0.uri, a[0].uri);
-        assert_eq!(picked.1.uri, b[0].uri);
-
-        // 40ms vs 50ms -> gain < 25ms and < 25% -> skipped
-        assert!(pick_best_common_relay(&a, &b, Some(50), &bad).is_none());
-
-        // Blacklisted host -> skipped
-        let mut bad2 = HashMap::new();
-        bad2.insert(
-            "yg-tyo.magicum.net".to_string(),
-            Instant::now() + Duration::from_secs(60),
-        );
-        assert!(pick_best_common_relay(&a, &b, Some(350), &bad2).is_none());
-    }
 }
 
 

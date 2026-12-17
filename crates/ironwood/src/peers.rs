@@ -19,7 +19,7 @@ use crate::bloom::BloomFilter;
 use crate::core::{AtomicU64, IronwoodCounters, RouterHandle, RouterMsg};
 use crate::crypto::PublicKey;
 use crate::router::{PeerId, PeerEntry, Router, RouterAction, RouterAnnounce};
-use crate::traffic::{PacketQueue, TrafficPacket};
+use crate::traffic::{BandwidthLimiter, PacketQueue, ReserveTx, TrafficPacket};
 use crate::types::Error;
 use crate::wire::{self, PeerPort};
 
@@ -561,6 +561,7 @@ pub(crate) async fn peer_reader(
                                         dest: tr.dest,
                                         watermark: tr.watermark,
                                         payload: tr.payload,
+                                        transit: false,
                                     };
                                     router.send(RouterMsg::HandleTraffic { traffic });
                                     let _ = writer_tx.try_send(PeerMessage::ScheduleKeepalive);
@@ -747,6 +748,7 @@ pub(crate) async fn peer_reader(
                     dest: tr.dest,
                     watermark: tr.watermark,
                     payload: tr.payload,
+                    transit: false,
                 };
                 router.send(RouterMsg::HandleTraffic { traffic });
             }
@@ -885,15 +887,23 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     traffic_notify: &Notify,
     tx_frames: &AtomicU64,
     dgram: &Option<Arc<dyn crate::types::DatagramChannel>>,
+    limiter: &BandwidthLimiter,
+    cancel: &CancellationToken,
 ) -> DrainOutcome {
     use tokio::io::AsyncWriteExt;
+
+    let max_batch = if limiter.is_tx_limited() {
+        8
+    } else {
+        MAX_DRAIN_PER_ITER
+    };
 
     // Lock once, pop a batch of packets, unlock, then write them all.
     let batch: Vec<TrafficPacket> = {
         let mut q = queue.lock().await;
         let now = std::time::Instant::now();
-        let mut batch = Vec::with_capacity(MAX_DRAIN_PER_ITER);
-        for _ in 0..MAX_DRAIN_PER_ITER {
+        let mut batch = Vec::with_capacity(max_batch);
+        for _ in 0..max_batch {
             match q.pop_codel(now) {
                 Some(t) => batch.push(t),
                 None => break,
@@ -911,7 +921,7 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     }
 
     // Filled to the cap — assume more is queued and make sure we come back.
-    if batch.len() == MAX_DRAIN_PER_ITER {
+    if batch.len() == max_batch {
         traffic_notify.notify_one();
     }
 
@@ -919,6 +929,36 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     let mut wrote_stream = false;
     let mut wrote_any = false;
     for traffic in batch {
+        if limiter.is_tx_limited() {
+            match limiter.reserve_outbound(traffic.wire_size(), traffic.transit) {
+                ReserveTx::Drop => continue,
+                ReserveTx::Send(wait) if !wait.is_zero() => {
+                    if wrote_stream {
+                        let flush_res =
+                            tokio::time::timeout(WRITE_TIMEOUT, writer.flush()).await;
+                        if flush_res.is_err() || flush_res.unwrap().is_err() {
+                            return DrainOutcome {
+                                ok: false,
+                                wrote_stream: false,
+                                wrote_any,
+                            };
+                        }
+                        wrote_stream = false;
+                    }
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return DrainOutcome {
+                                ok: false,
+                                wrote_stream: false,
+                                wrote_any,
+                            };
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+                ReserveTx::Send(_) => {}
+            }
+        }
         if let (Some(dc), Some(max_sz)) = (dgram.as_ref(), max_dgram) {
             if 1 + (traffic.wire_size() as usize) <= max_sz {
                 let dg = wire::encode_traffic_datagram(
@@ -1029,6 +1069,7 @@ pub(crate) async fn peer_writer(
     sig_req_sent: SigReqSent,
     tx_frames: Arc<AtomicU64>,
     dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
+    limiter: Arc<BandwidthLimiter>,
     cancel: CancellationToken,
 ) {
     use crate::wire;
@@ -1172,8 +1213,16 @@ pub(crate) async fn peer_writer(
         // Drain queued application traffic (only when no protocol messages pending).
         if rx.is_empty() {
             let drained = drain_traffic_queue(
-                peer_id, &traffic_queue, &mut conn_write, &traffic_notify, &tx_frames, &dgram,
-            ).await;
+                peer_id,
+                &traffic_queue,
+                &mut conn_write,
+                &traffic_notify,
+                &tx_frames,
+                &dgram,
+                &limiter,
+                &cancel,
+            )
+            .await;
             if !drained.ok {
                 tracing::debug!("peer_writer[{}]: failed to drain traffic queue, disconnecting", peer_id);
                 break;
