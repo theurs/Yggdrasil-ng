@@ -57,7 +57,7 @@ const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
 const OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_PROBE_LIMIT: usize = 6;
 const CACHE_FILENAME: &str = "auto_peers.json";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// Built-in fallback list of public peers (diverse regions and schemes).
 /// Used on cold start or when all remote peer list URLs are unreachable.
@@ -311,7 +311,7 @@ fn load_cache(path: &Path) -> PeerCache {
 }
 
 fn migrate_cache(cache: &mut PeerCache) {
-    // v2 switches from inflated DNS+TLS+meta probe timing to clean 1-RTT connect timing.
+    // v3 re-probes peers to catch 1ms SYN-ACKs from local transparent proxies (e.g. sing-box).
     if cache.cache_version < CACHE_VERSION {
         for p in cache.peers.values_mut() {
             p.rtt_ms = None;
@@ -866,7 +866,7 @@ fn apply_probe_results(
             }
         }
     }
-    good.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+    good.sort_by_key(|(_, rtt, sp)| (effective_rank_score(*rtt, *sp), *rtt, *sp));
     (ProbeBatchOutcome::Online(good), modified)
 }
 
@@ -1009,10 +1009,16 @@ fn collect_public_relays(
         if !active && info.cooldown_until_unix > now {
             continue;
         }
-        let Some(rtt_ms) = info.rtt_ms.or_else(|| {
-            active_peer
-                .filter(|p| p.latency_ms > 0.0)
-                .map(|p| p.latency_ms.round().max(1.0) as u64)
+        let live_ms = active_peer
+            .filter(|p| p.latency_ms > 0.0)
+            .map(|p| p.latency_ms.round().max(1.0) as u64);
+        let Some(rtt_ms) = (match (info.rtt_ms, live_ms) {
+            (Some(cached), Some(live)) if live > cached.saturating_mul(4).saturating_add(30) => {
+                Some(live)
+            }
+            (Some(cached), _) => Some(cached),
+            (None, Some(live)) => Some(live),
+            (None, None) => None,
         }) else {
             continue;
         };
@@ -1034,7 +1040,9 @@ fn collect_public_relays(
     }
 
     // Active relays first, then fastest cached relays by RTT + preferred scheme.
-    ranked.sort_by_key(|(active, rtt, sp, _)| (!*active, *rtt, *sp));
+    ranked.sort_by_key(|(active, rtt, sp, _)| {
+        (!*active, effective_rank_score(*rtt, *sp), *rtt, *sp)
+    });
 
     let mut out = Vec::with_capacity(RELAY_PUBLISH_LIMIT);
     let mut seen_keys: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
@@ -1103,6 +1111,21 @@ fn is_significantly_faster(candidate_rtt_ms: u64, current_worst_rtt_ms: u64) -> 
         && candidate_rtt_ms.saturating_mul(3) <= current_worst_rtt_ms.saturating_mul(2)
 }
 
+fn effective_rank_score(rtt_ms: u64, scheme_prio: usize) -> u64 {
+    // Prefer tls/quic over plain tcp/ws when RTT difference is within a few milliseconds.
+    rtt_ms.saturating_add((scheme_prio as u64).min(4) * 5)
+}
+
+fn effective_probe_rtt(connect_rtt_ms: u64, meta_rtt_ms: u64) -> u64 {
+    // If TCP SYN-ACK completed locally (e.g. sing-box / transparent proxy / tun2socks)
+    // while end-to-end meta handshake took much longer, record the real meta RTT.
+    if meta_rtt_ms > connect_rtt_ms.saturating_mul(4).saturating_add(20) {
+        meta_rtt_ms
+    } else {
+        connect_rtt_ms
+    }
+}
+
 fn collect_fast_cached(
     cache: &PeerCache,
     health_map: &HashMap<String, crate::links::PeerHealth>,
@@ -1126,7 +1149,7 @@ fn collect_fast_cached(
             )
         })
         .collect();
-    fast_cached.sort_by_key(|(_, rtt, sp)| (*rtt, *sp));
+    fast_cached.sort_by_key(|(_, rtt, sp)| (effective_rank_score(*rtt, *sp), *rtt, *sp));
     fast_cached
 }
 
@@ -1287,7 +1310,7 @@ async fn probe_candidates(
 
 async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]>), String> {
     let options = links::parse_uri_options(uri)?;
-    let (mut stream, rtt_ms) =
+    let (mut stream, connect_rtt_ms) =
         tokio::time::timeout(PROBE_TIMEOUT, links::dial_uri_stream_measured(uri, core))
             .await
             .map_err(|_| "probe connect timed out".to_string())??;
@@ -1295,6 +1318,7 @@ async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]
     let handshake_res = tokio::time::timeout(PROBE_TIMEOUT, async {
         let meta = Metadata::new(core.public_key, 0);
         let encoded = meta.encode(&core.signing_key, &options.password);
+        let meta_start = Instant::now();
         stream
             .write_all(&encoded)
             .await
@@ -1321,6 +1345,7 @@ async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]
             .read_exact(&mut body)
             .await
             .map_err(|e| format!("read body: {}", e))?;
+        let meta_rtt_ms = meta_start.elapsed().as_millis().max(1) as u64;
 
         let mut full = Vec::with_capacity(6 + length);
         full.extend_from_slice(&header);
@@ -1340,13 +1365,16 @@ async fn probe_candidate(uri: &str, core: &Core) -> Result<(u64, Option<[u8; 32]
         {
             return Err("pinned key mismatch".to_string());
         }
-        Ok(remote_meta.public_key)
+        Ok((
+            effective_probe_rtt(connect_rtt_ms, meta_rtt_ms),
+            remote_meta.public_key,
+        ))
     })
     .await
     .map_err(|_| "probe handshake timed out".to_string())?;
 
     let _ = stream.shutdown().await;
-    handshake_res.map(|pk| (rtt_ms, Some(pk)))
+    handshake_res.map(|(rtt, pk)| (rtt, Some(pk)))
 }
 
 async fn fetch_all_sources(sources: &[String]) -> Vec<String> {
@@ -2024,6 +2052,16 @@ mod tests {
         assert!(!is_shareable_public_uri("tcp://10.0.0.1:1234", &schemes));
         assert!(!is_shareable_public_uri("tcp://127.0.0.1:1234", &schemes));
         assert!(!is_shareable_public_uri("tls://[fe80::1%eth0]:1234", &schemes));
+    }
+
+    #[test]
+    fn proxy_intercepted_1ms_connect_uses_real_meta_rtt() {
+        // Transparent local proxy (sing-box): 1ms TCP SYN-ACK, 240ms real remote meta RTT.
+        assert_eq!(effective_probe_rtt(1, 240), 240);
+        // Real local peer: 2ms connect, 4ms meta -> keep clean 2ms connect RTT.
+        assert_eq!(effective_probe_rtt(2, 4), 2);
+        // tls:// beats tcp:// when RTT difference is tiny (35ms vs 34ms).
+        assert!(effective_rank_score(35, 0) < effective_rank_score(34, 2));
     }
 }
 
