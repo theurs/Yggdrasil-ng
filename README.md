@@ -24,8 +24,11 @@ This project aims to provide a lightweight, self-arranging, and secure mesh netw
 - Multicast peer discovery on local Ethernet/Wi-Fi interfaces (`[[multicast_interfaces]]`, skipping VPN/tunnel adapters by default)
 - Automatic public peer manager (`[auto_peers]`, selects low-latency stable public peers with disk caching and anti-flapping cooldown)
 - Built-in P2P NAT traversal (`[jumper]`, native internal signaling + `yggdrasil-jumper` v0.4 QUIC compatibility)
+- Decentralized signed PEX/Gossip, relay stability scoring, and 1–3-hop shortcut routing (`[pex]`)
+- Traffic bandwidth shaping/policing (`[bandwidth]`: total, transit, and local Mbit/s caps)
+- Automatic signed binary self-update (`[auto_update]`, Ed25519-verified manifest + SHA-256 across GitHub & mirrors)
 - Size-capped log writer (`--logto`, trims 1 MB → 512 KB, never keeps the file locked)
-- Admin socket API (getSelf, getPeers, getTree, getPaths, getSessions, getDump, addPeer, removePeer, etc.)
+- Admin socket API (getSelf, getPeers, getTree, getPaths, getSessions, getPex, getDump, addPeer, removePeer, etc.)
 - Single binary for daemon and control commands (no separate `yggdrasilctl`)
 - Windows service support (runs as `yggdrasil-ng` service via SCM)
 - UniFFI bindings for Android
@@ -145,6 +148,9 @@ yggdrasil [options]
 | `--logto FILE` | Log to a file instead of stderr (auto-trims 1 MB → 512 KB; unlocked so it can be deleted at any time) |
 | `--peers-cache FILE` | Path to auto-peers cache file (overrides config/default) |
 | `-p, --peer URI` | Peer URI to connect to on startup (repeatable) |
+| `--update` | Check for signed binary update and install if available |
+| `--gen-update-key` | Generate an Ed25519 keypair for release manifest signing |
+| `--sign-manifest FILE` | Sign `manifest.json` using `UPDATE_SIGNING_KEY` env var |
 | `--service` | Run as a Windows service (Windows only) |
 | `-h, --help` | Print help message |
 | `-v, --version` | Print version |
@@ -210,8 +216,10 @@ yggdrasil -j getDump seconds=3
 - `getPaths` - Show cached paths to remote destinations
 - `getSessions` - Show active encrypted sessions
 - `getTUN` - Show TUN adapter status
+- `getPex` - Show PEX/Gossip state (own advertised endpoints, signed relay cards, neighbor graphs, active multi-hop circuits/shortcuts)
 - `getDump [seconds=N]` - Diagnostic dump: samples counters in ironwood and yggdrasil, per-peer queue depth, table sizes, tokio metrics, and process CPU (per-OS-thread on Linux) over N seconds (default `1`, clamped to 0.1–10s)
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
+- `update` - Trigger an immediate signed binary update check/install (local or remote via `-e`)
 
 *Remote queries:*
 - `getNodeInfo key=<hex>` - Query node metadata from remote node
@@ -255,6 +263,9 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `[firewall]` | table | Built-in stateful firewall (`enable = true`, `open_tcp = []`, `open_udp = []`, `allow_icmp_echo = true`) |
 | `[auto_peers]` | table | Automatic public peer manager (`enable = true`, `target_peers = 3`, `sources`, `schemes`, `cache_file`, `manual_cooldown_secs`) |
 | `[jumper]` | table | Built-in P2P NAT traversal (`enable = true`, `legacy_compat = true`, `listen_port = 4701`, `stun_servers`, `whitelist`, etc.) |
+| `[auto_update]` | table | Signed binary self-updater (`enable = true`, `channel = "stable"`, `check_interval = "168h"`, `sources`, `public_key`) |
+| `[pex]` | table | Decentralized PEX/Gossip & multi-hop relay shortcuts (`enable = true`, `advertise = false`, `public_endpoints`, `allow_relay_transit`, `relay_transit_peers_only`, `max_hops = 3`, `cache_file`) |
+| `[bandwidth]` | table | Bandwidth limits in Mbit/s (`enable = true`, `total_mbps = 0.0`, `transit_mbps = 0.0`, `local_mbps = 0.0`) |
 | `[tunnel_routing]` | table | CKR tunnel routing config (`ckr` feature, enabled by default) — see [docs/CKR.md](docs/CKR.md) |
 
 **Example minimal configuration:**
@@ -288,11 +299,14 @@ location = "datacenter-1"
 ### Built-in Defaults, Hot-Reload & Automation
 
 - **Auto-generated config:** When started without `-c` (or as `--service`), a missing `yggdrasil.toml` (and its parent directory) is created automatically with defaults.
-- **Hot-reload:** When running with a config file, changes are polled every 2 seconds and validated before applying. `peers`, `listen`, `firewall`, `node_info`, `allowed_public_keys` (disconnecting newly disallowed inbound peers), `multicast_interfaces`, `admin_listen`, `auto_peers`, `jumper`, and CKR `remote_subnets` update live; changes to `private_key`, `if_*`, `group_password`, or CKR TUN IPs trigger a clean internal node restart.
+- **Hot-reload:** When running with a config file, changes are polled every 2 seconds and validated before applying. `peers`, `listen`, `firewall`, `node_info`, `allowed_public_keys` (disconnecting newly disallowed inbound peers), `multicast_interfaces`, `admin_listen`, `auto_peers`, `jumper`, `auto_update`, `pex`, `bandwidth`, and CKR `remote_subnets` update live; changes to `private_key`, `if_*`, `group_password`, or CKR TUN IPs trigger a clean internal node restart. Missing default sections/fields are appended automatically on daemon startup without overwriting user settings or comments.
 - **Default firewall (`[firewall]`):** Enabled by default (`enable = true`, `allow_icmp_echo = true`, `open_tcp = []`, `open_udp = []`), blocking unsolicited inbound mesh connections while allowing return traffic for outbound flows.
 - **LAN discovery (`[[multicast_interfaces]]`):** Defaults to `types = ["ethernet", "wifi"]` so virtual/tunnel interfaces (ZeroTier, Docker bridges, WireGuard, etc.) are skipped automatically; `filter` accepts a glob or array with `!` negations, alongside `exclude = []`.
 - **Automatic public peers (`[auto_peers]`):** Enabled by default (`target_peers = 3`). Uses an embedded seed list + cached RTTs (`auto_peers.json` next to `--logto`, else `--config`, else temp dir) + periodic refresh from `sources` (HTTP/HTTPS, including Yggdrasil-internal sites). Disconnects flapping auto-peers and temporarily pauses flapping/unreachable manual `peers` (`manual_cooldown_secs = 600`).
 - **Built-in NAT traversal (`[jumper]`):** Enabled by default (`jumper` feature, requires `quic`). Uses STUN + direct QUIC links for active sessions via native internal signaling (`TYPE_PROTO_JUMPER`) and falls back to `UDP:4701` (`legacy_compat = true`) for standalone `yggdrasil-jumper` v0.4.
+- **Decentralized PEX & Multi-hop Relay Mesh (`[pex]`):** Enabled by default. Nodes exchange Ed25519-signed `RelayCard`s and neighbor RTT graphs (`TYPE_PROTO_PEX`), score relays by EWMA RTT, jitter, packet loss, and disconnect penalties (preferring `quic://`), and run bounded Dijkstra (`max_hops = 3`) to build 1-hop pinned or 2–3-hop E2E-encrypted shortcut circuits with continuous quality monitoring. Servers only advertise their own public endpoints when `advertise = true` or `"auto"` (or via `public_endpoints`).
+- **Bandwidth limits (`[bandwidth]`):** Optional Mbit/s caps (`0.0` = unlimited) enforced via leaky-bucket pacing and inbound policing: `total_mbps` (overall node flow), `transit_mbps` (foreign relay/transit traffic), and `local_mbps` (node's own traffic).
+- **Signed Auto-Update (`[auto_update]`):** Enabled by default (`channel = "stable"`, `check_interval = "168h"`). Verifies Ed25519-signed `manifest.json` + SHA-256 across GitHub Releases and mirrors (`theurs.github.io`, `ygg-ng.dns.army`), smoke-tests the new binary (`-v`), and restarts cleanly (automatically skipped inside containers or read-only directories).
 
 ### Transports
 

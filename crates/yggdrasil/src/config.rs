@@ -871,7 +871,17 @@ fn merge_missing(into: &mut toml_edit::Table, from: &toml_edit::Table) {
     for (key, template_item) in from.iter() {
         match into.get_mut(key) {
             None => {
-                into.insert(key, template_item.clone());
+                let had_entries = !into.is_empty();
+                let mut item = template_item.clone();
+                if had_entries {
+                    if let Some(tbl) = item.as_table_mut() {
+                        let prefix = tbl.decor().prefix().and_then(|s| s.as_str()).unwrap_or("").to_string();
+                        if !prefix.starts_with('\n') && !prefix.starts_with("\r\n") {
+                            tbl.decor_mut().set_prefix(format!("\n{prefix}"));
+                        }
+                    }
+                }
+                into.insert(key, item);
                 // Preserve the template's leading comment decor on the key.
                 if let Some(template_key) = from.key(key) {
                     if let Some(mut user_key) = into.key_mut(key) {
@@ -1518,5 +1528,17 @@ mod normalize_tests {
         assert_eq!(iw.total_bps, 1_250_000);
         assert_eq!(iw.transit_bps, 250_000);
         assert_eq!(iw.local_bps, 1_000_000);
+    }
+
+    #[test]
+    fn normalize_keeps_commented_keys_inside_own_sections_with_blank_line_gap() {
+        let user = "[jumper]\npriority = 0\n";
+        let out = Config::normalize_config_text(user).unwrap();
+        assert!(!out.contains("priority = 0\n# cache_file"));
+        assert!(out.contains("priority = 0\n\n"));
+        let pex_pos = out.find("[pex]").unwrap();
+        let cache_pos = out.find("# cache_file = \"\"").unwrap();
+        let bw_pos = out.find("[bandwidth]").unwrap();
+        assert!(cache_pos > pex_pos && cache_pos < bw_pos);
     }
 }
