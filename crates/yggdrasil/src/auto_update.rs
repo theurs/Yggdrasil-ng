@@ -19,7 +19,7 @@ use crate::config::AutoUpdateConfig;
 use crate::core::Core;
 
 pub const DEFAULT_UPDATE_PUBKEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+    "860d8f060b446ceae5d381ca0fb55870adc6efe9ad8fbff38996cc9e73d49612";
 
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(45);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
