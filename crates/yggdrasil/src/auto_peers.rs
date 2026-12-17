@@ -34,7 +34,8 @@ use crate::links;
 use crate::version::Metadata;
 
 const LOOP_INTERVAL: Duration = Duration::from_secs(10);
-const SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const BG_FETCH_RETRY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const INITIAL_FETCH_WAIT: Duration = Duration::from_secs(4);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 const PROBE_CONCURRENCY: usize = 24;
@@ -47,7 +48,11 @@ const UPGRADE_COOLDOWN: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_COOLDOWN_BASE_SECS: u64 = 30 * 60;
-const AUTO_COOLDOWN_MAX_SECS: u64 = 6 * 60 * 60;
+const AUTO_COOLDOWN_MAX_SECS: u64 = 24 * 60 * 60;
+const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+const CACHE_PRUNE_AFTER_SECS: u64 = 30 * 24 * 60 * 60;
+const CACHE_PRUNE_MIN_FAILURES: u32 = 8;
+const RELAY_PUBLISH_LIMIT: usize = 25;
 const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
 const OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_PROBE_LIMIT: usize = 6;
@@ -322,10 +327,28 @@ fn save_cache(path: &Path, cache: &PeerCache) {
             return;
         }
     }
-    if let Ok(json) = serde_json::to_string_pretty(cache) {
-        if let Err(e) = std::fs::write(path, json) {
-            tracing::debug!("AutoPeers: failed to write cache {}: {}", path.display(), e);
-        }
+    let Ok(json) = serde_json::to_string_pretty(cache) else {
+        return;
+    };
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(CACHE_FILENAME),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    if let Err(e) = std::fs::write(&tmp_path, json) {
+        tracing::debug!(
+            "AutoPeers: failed to write temp cache {}: {}",
+            tmp_path.display(),
+            e
+        );
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        tracing::debug!("AutoPeers: failed to rename cache {}: {}", path.display(), e);
     }
 }
 
@@ -344,12 +367,18 @@ async fn run_manager(
     let mut cache = load_cache(&cache_path);
     seed_cache(&mut cache);
     let mut cache_dirty = !cache_path.exists();
+    if cache_dirty {
+        save_cache(&cache_path, &cache);
+        cache_dirty = false;
+    }
 
     let mut peer_events = core.subscribe_peer_events();
     let mut last_bg_fetch: Option<Instant> = None;
     let mut bg_fetch_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;
     let mut last_bg_probe: Option<Instant> = None;
     let mut last_upgrade_at: Option<Instant> = None;
+    let mut last_cache_save = Instant::now();
+    let mut last_published_relays: Vec<crate::core::PublicRelayInfo> = Vec::new();
     let mut offline_until: Option<Instant> = None;
     let mut consecutive_offline_evictions: u32 = 0;
 
@@ -369,16 +398,20 @@ async fn run_manager(
         if let Some(mut rx) = bg_fetch_rx.take() {
             match rx.try_recv() {
                 Ok(fetched) => {
-                    let mut added = 0usize;
-                    for uri in fetched {
-                        if !cache.peers.contains_key(&uri) {
-                            cache.peers.insert(uri, CachedPeer::default());
-                            added += 1;
-                        }
+                    if !fetched.is_empty() {
+                        let added = merge_fetched_peers(&mut cache, fetched);
+                        cache.last_fetch_unix = now_unix();
+                        cache_dirty = true;
+                        tracing::debug!(
+                            "AutoPeers: merged {} new peer(s) from sources (total={})",
+                            added,
+                            cache.peers.len()
+                        );
+                    } else {
+                        tracing::debug!(
+                            "AutoPeers: background source fetch returned no peers, preserving previous refresh timestamp"
+                        );
                     }
-                    cache.last_fetch_unix = now_unix();
-                    cache_dirty = true;
-                    tracing::debug!("AutoPeers: merged {} new peer(s) from sources (total={})", added, cache.peers.len());
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                     bg_fetch_rx = Some(rx);
@@ -387,13 +420,13 @@ async fn run_manager(
             }
         }
 
-        // Kick off source refresh in background if stale (>= 6h) or never fetched.
+        // Kick off source refresh in background if stale (>= 7d) or never fetched.
         let now = now_unix();
         let should_fetch = !config.sources.is_empty()
             && offline_until.is_none()
             && bg_fetch_rx.is_none()
             && now.saturating_sub(cache.last_fetch_unix) >= SOURCE_REFRESH_INTERVAL.as_secs()
-            && last_bg_fetch.map_or(true, |t| t.elapsed() >= Duration::from_secs(300));
+            && last_bg_fetch.map_or(true, |t| t.elapsed() >= BG_FETCH_RETRY_INTERVAL);
         if should_fetch {
             last_bg_fetch = Some(Instant::now());
             let sources = config.sources.clone();
@@ -734,22 +767,13 @@ async fn run_manager(
                         let live_cand_rtt = match probe_res {
                             Ok((rtt_ms, pk)) => {
                                 let entry = cache.peers.entry(cand_uri.clone()).or_default();
-                                entry.rtt_ms = Some(rtt_ms);
-                                entry.pub_key = pk.map(hex::encode);
-                                entry.last_ok_unix = now;
-                                entry.failures = entry.post_connect_failures;
-                                entry.cooldown_until_unix = 0;
+                                record_probe_success(entry, rtt_ms, pk, now);
                                 cache_dirty = true;
-                                rtt_ms
+                                entry.rtt_ms.unwrap_or(rtt_ms)
                             }
                             Err(_) => {
                                 let entry = cache.peers.entry(cand_uri.clone()).or_default();
-                                entry.rtt_ms = None;
-                                entry.failures = entry.failures.saturating_add(1);
-                                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
-                                    << entry.failures.saturating_sub(1).min(4))
-                                .min(AUTO_COOLDOWN_MAX_SECS);
-                                entry.cooldown_until_unix = now + cd_secs;
+                                record_probe_failure(entry, now);
                                 cache_dirty = true;
                                 continue;
                             }
@@ -772,9 +796,20 @@ async fn run_manager(
             }
         }
 
-        if cache_dirty {
+        if prune_dead_peers(&mut cache, now) > 0 {
+            cache_dirty = true;
+        }
+
+        let relays = collect_public_relays(&cache, &active_peers, &config.schemes, now);
+        if relays != last_published_relays {
+            core.set_public_relays(relays.clone());
+            last_published_relays = relays;
+        }
+
+        if cache_dirty && last_cache_save.elapsed() >= CACHE_SAVE_INTERVAL {
             save_cache(&cache_path, &cache);
             cache_dirty = false;
+            last_cache_save = Instant::now();
         }
 
         tokio::select! {
@@ -795,6 +830,7 @@ async fn run_manager(
         }
     }
 
+    core.set_public_relays(Vec::new());
     save_cache(&cache_path, &cache);
 }
 
@@ -821,22 +857,12 @@ fn apply_probe_results(
         let entry = cache.peers.entry(uri.clone()).or_default();
         match res {
             Ok((rtt_ms, pk)) => {
-                entry.rtt_ms = Some(rtt_ms);
-                entry.pub_key = pk.map(hex::encode);
-                entry.last_ok_unix = now;
-                // Keep post_connect_failures until a real ironwood session stays up >= 30s.
-                entry.failures = entry.post_connect_failures;
-                entry.cooldown_until_unix = 0;
+                record_probe_success(entry, rtt_ms, pk, now);
                 let sp = scheme_priority(&uri, schemes);
-                good.push((uri, rtt_ms, sp));
+                good.push((uri, entry.rtt_ms.unwrap_or(rtt_ms), sp));
             }
             Err(_) => {
-                entry.rtt_ms = None;
-                entry.failures = entry.failures.saturating_add(1);
-                let cd_secs = (AUTO_COOLDOWN_BASE_SECS
-                    << entry.failures.saturating_sub(1).min(4))
-                .min(AUTO_COOLDOWN_MAX_SECS);
-                entry.cooldown_until_unix = now + cd_secs;
+                record_probe_failure(entry, now);
             }
         }
     }
@@ -866,6 +892,170 @@ fn collect_pending_auto_peers(
         }
     }
     pending
+}
+
+fn record_probe_success(entry: &mut CachedPeer, rtt_ms: u64, pk: Option<[u8; 32]>, now: u64) {
+    // Dampen single upward RTT spikes during stale refreshes while tracking faster routes immediately.
+    let smoothed = match entry.rtt_ms {
+        Some(prev) if rtt_ms > prev && entry.last_ok_unix > 0 => (prev * 3 + rtt_ms) / 4,
+        _ => rtt_ms,
+    };
+    entry.rtt_ms = Some(smoothed);
+    if let Some(key) = pk {
+        entry.pub_key = Some(hex::encode(key));
+    }
+    entry.last_ok_unix = now;
+    // Keep post_connect_failures until a real ironwood session stays up >= 30s.
+    entry.failures = entry.post_connect_failures;
+    entry.cooldown_until_unix = 0;
+}
+
+fn record_probe_failure(entry: &mut CachedPeer, now: u64) {
+    entry.rtt_ms = None;
+    entry.failures = entry.failures.saturating_add(1);
+    let cd_secs = (AUTO_COOLDOWN_BASE_SECS << entry.failures.saturating_sub(1).min(5))
+        .min(AUTO_COOLDOWN_MAX_SECS);
+    entry.cooldown_until_unix = now + cd_secs;
+}
+
+fn prune_dead_peers(cache: &mut PeerCache, now: u64) -> usize {
+    let before = cache.peers.len();
+    cache.peers.retain(|uri, p| {
+        if SEED_PEERS.contains(&uri.as_str()) {
+            return true;
+        }
+        if p.failures < CACHE_PRUNE_MIN_FAILURES {
+            return true;
+        }
+        p.last_ok_unix > 0 && now.saturating_sub(p.last_ok_unix) < CACHE_PRUNE_AFTER_SECS
+    });
+    before - cache.peers.len()
+}
+
+fn is_shareable_public_uri(uri: &str, schemes: &[String]) -> bool {
+    if is_link_local_uri(uri) || !scheme_allowed(uri, schemes) {
+        return false;
+    }
+    let Ok(url) = Url::parse(uri) else {
+        return false;
+    };
+    if url.query_pairs().any(|(k, _)| k == "password") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if is_overlay_host(bare) {
+        return false;
+    }
+    let lower = bare.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        let is_priv = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if is_priv {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_pubkey_hex(pk_hex: Option<&str>) -> Option<[u8; 32]> {
+    let bytes = hex::decode(pk_hex?).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Some(arr)
+}
+
+fn collect_public_relays(
+    cache: &PeerCache,
+    active_peers: &[crate::links::LinkPeerInfo],
+    schemes: &[String],
+    now: u64,
+) -> Vec<crate::core::PublicRelayInfo> {
+    let mut active_by_uri: std::collections::HashMap<&str, &crate::links::LinkPeerInfo> =
+        std::collections::HashMap::default();
+    for p in active_peers {
+        if !p.inbound && !p.ephemeral && p.up {
+            active_by_uri.insert(p.uri.as_str(), p);
+        }
+    }
+
+    let mut ranked: Vec<(bool, u64, usize, crate::core::PublicRelayInfo)> = Vec::new();
+    for (uri, info) in &cache.peers {
+        if !is_shareable_public_uri(uri, schemes) {
+            continue;
+        }
+        let active_peer = active_by_uri.get(uri.as_str()).copied();
+        let active = active_peer.is_some();
+        if !active && info.cooldown_until_unix > now {
+            continue;
+        }
+        let Some(rtt_ms) = info.rtt_ms.or_else(|| {
+            active_peer
+                .filter(|p| p.latency_ms > 0.0)
+                .map(|p| p.latency_ms.round().max(1.0) as u64)
+        }) else {
+            continue;
+        };
+        let pub_key = active_peer
+            .map(|p| p.key)
+            .or_else(|| decode_pubkey_hex(info.pub_key.as_deref()));
+        let sp = scheme_priority(uri, schemes);
+        ranked.push((
+            active,
+            rtt_ms,
+            sp,
+            crate::core::PublicRelayInfo {
+                uri: uri.clone(),
+                rtt_ms,
+                pub_key,
+                active,
+            },
+        ));
+    }
+
+    // Active relays first, then fastest cached relays by RTT + preferred scheme.
+    ranked.sort_by_key(|(active, rtt, sp, _)| (!*active, *rtt, *sp));
+
+    let mut out = Vec::with_capacity(RELAY_PUBLISH_LIMIT);
+    let mut seen_keys: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    let mut seen_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (_, _, _, item) in ranked {
+        if out.len() >= RELAY_PUBLISH_LIMIT {
+            break;
+        }
+        if let Some(pk) = item.pub_key {
+            if !seen_keys.insert(pk) {
+                continue;
+            }
+        }
+        if let Some(h) = uri_host(&item.uri) {
+            if !seen_hosts.insert(h) {
+                continue;
+            }
+        }
+        out.push(item);
+    }
+    out
 }
 
 fn merge_fetched_peers(cache: &mut PeerCache, fetched: Vec<String>) -> usize {
@@ -1771,6 +1961,69 @@ mod tests {
         let res = vec![("tls://flaky.example:6221".to_string(), Ok((50, None)))];
         apply_probe_results(&mut cache, res, &schemes, 2000, false);
         assert_eq!(cache.peers["tls://flaky.example:6221"].failures, 2);
+    }
+
+    #[test]
+    fn upward_rtt_spike_is_smoothed_while_improvements_apply_immediately() {
+        let mut entry = CachedPeer {
+            rtt_ms: Some(18),
+            last_ok_unix: 1000,
+            ..Default::default()
+        };
+        record_probe_success(&mut entry, 120, None, 2000);
+        assert_eq!(entry.rtt_ms, Some(43));
+
+        record_probe_success(&mut entry, 15, None, 3000);
+        assert_eq!(entry.rtt_ms, Some(15));
+    }
+
+    #[test]
+    fn prune_dead_peers_removes_stale_non_seeds_and_keeps_seeds() {
+        let mut cache = PeerCache::default();
+        let seed_uri = SEED_PEERS[0].to_string();
+        cache.peers.insert(
+            seed_uri.clone(),
+            CachedPeer {
+                failures: 20,
+                last_ok_unix: 0,
+                ..Default::default()
+            },
+        );
+        cache.peers.insert(
+            "tls://dead.example:443".to_string(),
+            CachedPeer {
+                failures: CACHE_PRUNE_MIN_FAILURES,
+                last_ok_unix: 0,
+                ..Default::default()
+            },
+        );
+        cache.peers.insert(
+            "tls://recent.example:443".to_string(),
+            CachedPeer {
+                failures: CACHE_PRUNE_MIN_FAILURES,
+                last_ok_unix: 10_000_000,
+                ..Default::default()
+            },
+        );
+        let pruned = prune_dead_peers(&mut cache, 10_000_100);
+        assert_eq!(pruned, 1);
+        assert!(cache.peers.contains_key(&seed_uri));
+        assert!(!cache.peers.contains_key("tls://dead.example:443"));
+        assert!(cache.peers.contains_key("tls://recent.example:443"));
+    }
+
+    #[test]
+    fn shareable_public_uri_filters_passwords_and_private_ips() {
+        let schemes = vec!["tls".to_string(), "tcp".to_string()];
+        assert!(is_shareable_public_uri("tls://153.120.42.137:54232", &schemes));
+        assert!(!is_shareable_public_uri(
+            "tls://peer.example:443?password=secret",
+            &schemes
+        ));
+        assert!(!is_shareable_public_uri("tcp://192.168.1.10:1234", &schemes));
+        assert!(!is_shareable_public_uri("tcp://10.0.0.1:1234", &schemes));
+        assert!(!is_shareable_public_uri("tcp://127.0.0.1:1234", &schemes));
+        assert!(!is_shareable_public_uri("tls://[fe80::1%eth0]:1234", &schemes));
     }
 }
 

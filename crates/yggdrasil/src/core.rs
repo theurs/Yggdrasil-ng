@@ -45,6 +45,15 @@ pub struct CoreCounterSnapshot {
     pub proto_out: u64,
 }
 
+/// Shareable public relay candidate published by AutoPeersManager for Relay Shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicRelayInfo {
+    pub uri: String,
+    pub rtt_ms: u64,
+    pub pub_key: Option<[u8; 32]>,
+    pub active: bool,
+}
+
 /// Core wraps an ironwood EncryptedPacketConn with session type handling
 /// and TCP link management.
 pub struct Core {
@@ -72,6 +81,7 @@ pub struct Core {
     /// Name and MTU of the TUN interface, as assigned by the OS. Filled in
     /// after the adapter is created; `None` means there is no TUN.
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
+    public_relays: ArcSwap<Vec<PublicRelayInfo>>,
     external_ifaces_tx: watch::Sender<Vec<NetworkInterface>>,
     external_ifaces_rx: watch::Receiver<Vec<NetworkInterface>>,
 }
@@ -188,6 +198,7 @@ impl Core {
             proto_in_tx,
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
+            public_relays: ArcSwap::from_pointee(Vec::new()),
             external_ifaces_tx,
             external_ifaces_rx,
         });
@@ -561,6 +572,16 @@ impl Core {
     /// suspend windows (Android Doze) where in-process timers can't fire.
     pub fn force_router_refresh(&self) {
         self.inner.force_refresh();
+    }
+
+    /// Update the snapshot of shareable public relays (called by AutoPeersManager).
+    pub fn set_public_relays(&self, relays: Vec<PublicRelayInfo>) {
+        self.public_relays.store(Arc::new(relays));
+    }
+
+    /// Read the current snapshot of shareable public relays.
+    pub fn get_public_relays(&self) -> Vec<PublicRelayInfo> {
+        (**self.public_relays.load()).clone()
     }
 
     /// Get link-level peer info merged with ironwood RTT/cost (for admin getPeers).
