@@ -458,6 +458,7 @@ async fn run_manager(
                                 }
                                 if let Some(rk) = resolve_connected_relay_key(&core_pin, &uri_pin, pk_b_hint).await {
                                     core_pin.set_relay_pin(from_key, Some(rk));
+                                    let _ = core_pin.force_lookup(from_key).await;
                                     return;
                                 }
                                 tokio::select! {
@@ -1149,6 +1150,7 @@ fn spawn_relay_verifier(
 
         if let Some(rk) = relay_key {
             core.set_relay_pin(peer_key, Some(rk));
+            let _ = core.force_lookup(peer_key).await;
         }
 
         // If a direct P2P bridge is already open and noticeably slower than the selected relay,
@@ -1188,7 +1190,7 @@ fn spawn_relay_verifier(
             return;
         }
 
-        let actual = measure_native_mesh_rtt(&core, peer_key, &pending_pings).await;
+        let actual = verify_relay_mesh_rtt(&core, peer_key, &pending_pings).await;
         let improved = match (actual, baseline_rtt_ms) {
             (Some(a), Some(base)) => {
                 (a.as_millis() as u64) < (base.saturating_mul(9) / 10).max(1)
@@ -1323,6 +1325,25 @@ async fn measure_native_mesh_rtt(
         }
         if i < 2 {
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    samples.into_iter().min()
+}
+
+async fn verify_relay_mesh_rtt(
+    core: &Core,
+    peer_key: [u8; 32],
+    pending_pings: &Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+) -> Option<Duration> {
+    let mut samples = Vec::with_capacity(3);
+    for i in 0..3 {
+        if let Some(rtt) =
+            send_native_ping(core, peer_key, pending_pings, Duration::from_millis(1500)).await
+        {
+            samples.push(rtt);
+        }
+        if i < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     samples.into_iter().min()
