@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -142,6 +143,8 @@ fn quic_transport_config() -> quinn::TransportConfig {
     transport.stream_receive_window(quinn::VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW));
     transport.max_concurrent_bidi_streams(1u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
+    transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+    transport.datagram_send_buffer_size(2 * 1024 * 1024);
     transport
 }
 
@@ -652,6 +655,54 @@ impl QuicStream {
 
     pub(crate) fn rtt(&self) -> Duration {
         self._connection.rtt()
+    }
+
+    pub(crate) fn connection(&self) -> quinn::Connection {
+        self._connection.clone()
+    }
+}
+
+/// Unreliable QUIC datagram channel (RFC 9221) paired with a `QuicStream`.
+pub(crate) struct QuicDatagramChannel {
+    conn: quinn::Connection,
+    rx_counter: Arc<AtomicUsize>,
+    tx_counter: Arc<AtomicUsize>,
+}
+
+impl QuicDatagramChannel {
+    pub(crate) fn new(
+        conn: quinn::Connection,
+        rx_counter: Arc<AtomicUsize>,
+        tx_counter: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            conn,
+            rx_counter,
+            tx_counter,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ironwood::DatagramChannel for QuicDatagramChannel {
+    fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    fn send_datagram(&self, data: Vec<u8>) -> std::result::Result<(), ()> {
+        let len = data.len();
+        self.conn
+            .send_datagram(data.into())
+            .map(|()| {
+                self.tx_counter.fetch_add(len, Ordering::Relaxed);
+            })
+            .map_err(|_| ())
+    }
+
+    async fn recv_datagram(&self) -> Option<Vec<u8>> {
+        let dg = self.conn.read_datagram().await.ok()?;
+        self.rx_counter.fetch_add(dg.len(), Ordering::Relaxed);
+        Some(dg.to_vec())
     }
 }
 

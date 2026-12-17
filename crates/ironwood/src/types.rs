@@ -92,6 +92,21 @@ pub trait AsyncConn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin
 impl<T> AsyncConn for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static
 {}
 
+/// Optional unreliable datagram side-channel associated with an `AsyncConn`
+/// (e.g. QUIC RFC 9221 datagrams). Used only for `Traffic` frames that fit
+/// within `max_datagram_size()`; control frames and oversized traffic use
+/// the reliable stream.
+#[async_trait::async_trait]
+pub trait DatagramChannel: Send + Sync + 'static {
+    /// Maximum frame size (excluding outer uvarint length prefix) that can be
+    /// sent as a single datagram right now, or `None` if unsupported/disabled.
+    fn max_datagram_size(&self) -> Option<usize>;
+    /// Send a single frame (`[type_byte][payload]`) as an unreliable datagram.
+    fn send_datagram(&self, data: Vec<u8>) -> std::result::Result<(), ()>;
+    /// Receive the next datagram (`[type_byte][payload]`), or `None` when closed.
+    async fn recv_datagram(&self) -> Option<Vec<u8>>;
+}
+
 /// The main packet connection trait.
 #[async_trait::async_trait]
 pub trait PacketConn: Send + Sync {

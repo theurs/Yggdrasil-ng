@@ -205,6 +205,19 @@ impl EncryptedPacketConn {
     pub async fn get_peer_diag(&self) -> Vec<PeerDiagInfo> {
         self.inner.get_peer_diag().await
     }
+
+    /// Accept a peer connection with an optional unreliable datagram side-channel.
+    pub async fn handle_conn_with_datagrams(
+        &self,
+        key: Addr,
+        conn: Box<dyn crate::types::AsyncConn>,
+        prio: u8,
+        dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
+    ) -> Result<()> {
+        self.inner
+            .handle_conn_with_datagrams(key, conn, prio, dgram)
+            .await
+    }
 }
 
 /// Background reader loop: reads from inner PacketConn, decrypts via sessions, delivers.

@@ -572,6 +572,35 @@ pub(crate) fn encode_traffic_frame(path: &[PeerPort], from: &[PeerPort], source:
     frame
 }
 
+/// Encode a traffic packet for an already message-framed unreliable datagram
+/// (omits the outer uvarint length prefix).
+#[inline]
+pub(crate) fn encode_traffic_datagram(
+    path: &[PeerPort],
+    from: &[PeerPort],
+    source: &PublicKey,
+    dest: &PublicKey,
+    watermark: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let content_len = 1
+        + path_size(path)
+        + path_size(from)
+        + PUBLIC_KEY_SIZE
+        + PUBLIC_KEY_SIZE
+        + uvarint_size(watermark)
+        + payload.len();
+    let mut dgram = Vec::with_capacity(content_len);
+    dgram.push(PacketType::Traffic as u8);
+    encode_path(&mut dgram, path);
+    encode_path(&mut dgram, from);
+    dgram.extend_from_slice(source);
+    dgram.extend_from_slice(dest);
+    encode_uvarint(&mut dgram, watermark);
+    dgram.extend_from_slice(payload);
+    dgram
+}
+
 /// Decode a frame header from the front of `data`.
 /// Returns (packet_type, payload_slice, total_frame_bytes_consumed).
 #[cfg(test)]

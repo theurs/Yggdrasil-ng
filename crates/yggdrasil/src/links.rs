@@ -1406,6 +1406,18 @@ pub(crate) async fn handle_connection_cancellable(
 
     let conn_start = Instant::now();
 
+    #[cfg(feature = "quic")]
+    let dgram: Option<Arc<dyn ironwood::DatagramChannel>> = match &stream {
+        Stream::Quic(qs) => Some(Arc::new(quic::QuicDatagramChannel::new(
+            qs.connection(),
+            rx_counter.clone(),
+            tx_counter.clone(),
+        ))),
+        _ => None,
+    };
+    #[cfg(not(feature = "quic"))]
+    let dgram: Option<Arc<dyn ironwood::DatagramChannel>> = None;
+
     // Wrap stream to count bytes
     let counting_stream = CountingStream::new(stream, rx_counter, tx_counter);
 
@@ -1418,7 +1430,7 @@ pub(crate) async fn handle_connection_cancellable(
                 None => std::future::pending::<()>().await,
             }
         } => Err("temporarily paused".to_string()),
-        res = core.handle_conn(remote_meta.public_key, Box::new(counting_stream), priority) => {
+        res = core.handle_conn_with_datagrams(remote_meta.public_key, Box::new(counting_stream), priority, dgram) => {
             res.map_err(|e| format!("ironwood: {}", e))
         }
     };

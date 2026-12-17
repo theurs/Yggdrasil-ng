@@ -384,6 +384,19 @@ impl Core {
         self.inner.handle_conn(Addr(key), conn, priority).await
     }
 
+    /// Handle a new peer connection with an optional unreliable datagram side-channel.
+    pub async fn handle_conn_with_datagrams(
+        &self,
+        key: [u8; 32],
+        conn: Box<dyn ironwood::types::AsyncConn>,
+        priority: u8,
+        dgram: Option<Arc<dyn ironwood::DatagramChannel>>,
+    ) -> Result<(), ironwood::Error> {
+        self.inner
+            .handle_conn_with_datagrams(Addr(key), conn, priority, dgram)
+            .await
+    }
+
     /// Initialize the links with a reference to this core.
     pub async fn init_links(self: &Arc<Self>) {
         let mut links = self.links.lock().await;

@@ -459,6 +459,7 @@ pub(crate) async fn peer_reader(
     sig_req_sent: SigReqSent,
     counters: Arc<IronwoodCounters>,
     rx_frames: Arc<AtomicU64>,
+    mut dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
 ) -> Result<(), Error> {
     // Use a larger BufReader to reduce syscall count on high-throughput connections.
     let mut reader = BufReader::with_capacity(128 * 1024, conn_read);
@@ -535,6 +536,41 @@ pub(crate) async fn peer_reader(
                 tokio::select! {
                     _ = cancel.cancelled() => { break 'poll None },
                     result = &mut read_fut => { break 'poll Some(result) },
+                    dgram_res = async {
+                        match dgram.as_ref() {
+                            Some(d) => d.recv_datagram().await,
+                            None => std::future::pending::<Option<Vec<u8>>>().await,
+                        }
+                    } => {
+                        if let Some(pkt) = dgram_res {
+                            *read_deadline.lock().unwrap() = None;
+                            probes_sent = 0;
+                            last_recv = Some(std::time::Instant::now());
+                            if pkt.len() > 1
+                                && (pkt.len() as u64) <= max_message_size
+                                && pkt[0] == wire::PacketType::Traffic as u8
+                            {
+                                if let Ok(tr) = wire::Traffic::decode(&pkt[1..]) {
+                                    counters.frames_in.fetch_add(1, Ordering::Relaxed);
+                                    rx_frames.fetch_add(1, Ordering::Relaxed);
+                                    last_recv_type = Some(wire::PacketType::Traffic);
+                                    let traffic = TrafficPacket {
+                                        path: tr.path,
+                                        from: tr.from,
+                                        source: tr.source,
+                                        dest: tr.dest,
+                                        watermark: tr.watermark,
+                                        payload: tr.payload,
+                                    };
+                                    router.send(RouterMsg::HandleTraffic { traffic });
+                                    let _ = writer_tx.try_send(PeerMessage::ScheduleKeepalive);
+                                }
+                            }
+                        } else {
+                            dgram = None;
+                        }
+                        continue 'poll;
+                    }
                     _ = tokio::time::sleep(wait) => {
                         // Deadline re-checked at the top of the next iteration;
                         // reuses the same pinned read future.
@@ -819,10 +855,10 @@ fn arm_read_deadline(read_deadline: &ReadDeadline, peer_timeout: Duration) {
 struct DrainOutcome {
     /// False if a write failed or timed out; the caller should disconnect.
     ok: bool,
-    /// True if at least one traffic frame was buffered. The caller arms the
-    /// read deadline only once the following flush succeeds, so time spent in
-    /// our own send buffer never counts against the peer's response budget.
-    wrote: bool,
+    /// True if at least one frame was written to `BufWriter` and needs `flush()`.
+    wrote_stream: bool,
+    /// True if at least one traffic packet went out (stream or datagram).
+    wrote_any: bool,
 }
 
 /// Drain queued traffic packets and send them with timeout.
@@ -848,6 +884,7 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     traffic_notify: &Notify,
     tx_frames: &AtomicU64,
+    dgram: &Option<Arc<dyn crate::types::DatagramChannel>>,
 ) -> DrainOutcome {
     use tokio::io::AsyncWriteExt;
 
@@ -866,7 +903,11 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
     };
 
     if batch.is_empty() {
-        return DrainOutcome { ok: true, wrote: false };
+        return DrainOutcome {
+            ok: true,
+            wrote_stream: false,
+            wrote_any: false,
+        };
     }
 
     // Filled to the cap — assume more is queued and make sure we come back.
@@ -874,8 +915,29 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
         traffic_notify.notify_one();
     }
 
-    let mut wrote = false;
+    let max_dgram = dgram.as_ref().and_then(|d| d.max_datagram_size());
+    let mut wrote_stream = false;
+    let mut wrote_any = false;
     for traffic in batch {
+        if let (Some(dc), Some(max_sz)) = (dgram.as_ref(), max_dgram) {
+            if 1 + (traffic.wire_size() as usize) <= max_sz {
+                let dg = wire::encode_traffic_datagram(
+                    &traffic.path,
+                    &traffic.from,
+                    &traffic.source,
+                    &traffic.dest,
+                    traffic.watermark,
+                    &traffic.payload,
+                );
+                if dc.send_datagram(dg).is_ok() {
+                    wrote_any = true;
+                    tx_frames.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!("peer_writer[{}]: sent queued traffic via datagram", peer_id);
+                    continue;
+                }
+            }
+        }
+
         let frame = wire::encode_traffic_frame(
             &traffic.path, &traffic.from,
             &traffic.source, &traffic.dest,
@@ -889,21 +951,34 @@ async fn drain_traffic_queue<W: tokio::io::AsyncWrite + Unpin>(
 
         match write_result {
             Ok(Ok(_)) => {
-                wrote = true;
+                wrote_stream = true;
+                wrote_any = true;
                 tx_frames.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!("peer_writer[{}]: sent queued traffic", peer_id);
             }
             Ok(Err(e)) => {
                 tracing::debug!("peer_writer[{}]: write error for queued traffic: {}", peer_id, e);
-                return DrainOutcome { ok: false, wrote };
+                return DrainOutcome {
+                    ok: false,
+                    wrote_stream,
+                    wrote_any,
+                };
             }
             Err(_) => {
                 tracing::debug!("peer_writer[{}]: write timeout ({:?}) for queued traffic - slow peer detected", peer_id, WRITE_TIMEOUT);
-                return DrainOutcome { ok: false, wrote };
+                return DrainOutcome {
+                    ok: false,
+                    wrote_stream,
+                    wrote_any,
+                };
             }
         }
     }
-    DrainOutcome { ok: true, wrote }
+    DrainOutcome {
+        ok: true,
+        wrote_stream,
+        wrote_any,
+    }
 }
 
 /// Write `frame` and flush, with WRITE_TIMEOUT on each step.
@@ -953,6 +1028,7 @@ pub(crate) async fn peer_writer(
     last_write: LastWrite,
     sig_req_sent: SigReqSent,
     tx_frames: Arc<AtomicU64>,
+    dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
     cancel: CancellationToken,
 ) {
     use crate::wire;
@@ -1096,35 +1172,32 @@ pub(crate) async fn peer_writer(
         // Drain queued application traffic (only when no protocol messages pending).
         if rx.is_empty() {
             let drained = drain_traffic_queue(
-                peer_id, &traffic_queue, &mut conn_write, &traffic_notify, &tx_frames,
+                peer_id, &traffic_queue, &mut conn_write, &traffic_notify, &tx_frames, &dgram,
             ).await;
             if !drained.ok {
                 tracing::debug!("peer_writer[{}]: failed to drain traffic queue, disconnecting", peer_id);
                 break;
             }
-            // Flush after draining traffic batch.
-            let flush_result = tokio::time::timeout(
-                WRITE_TIMEOUT,
-                conn_write.flush()
-            ).await;
-            match flush_result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    tracing::debug!("peer_writer[{}]: flush error: {}", peer_id, e);
-                    break;
-                }
-                Err(_) => {
-                    tracing::debug!("peer_writer[{}]: flush timeout ({:?})", peer_id, WRITE_TIMEOUT);
-                    break;
+            if drained.wrote_stream {
+                // Flush after draining stream traffic batch.
+                let flush_result = tokio::time::timeout(
+                    WRITE_TIMEOUT,
+                    conn_write.flush()
+                ).await;
+                match flush_result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::debug!("peer_writer[{}]: flush error: {}", peer_id, e);
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!("peer_writer[{}]: flush timeout ({:?})", peer_id, WRITE_TIMEOUT);
+                        break;
+                    }
                 }
             }
-            if drained.wrote {
+            if drained.wrote_any {
                 mark_written(&last_write);
-            }
-
-            // Traffic has now reached the transport, so start the peer's
-            // response budget from here rather than from when we buffered it.
-            if drained.wrote {
                 arm_read_deadline(&read_deadline, peer_timeout);
                 // Those frames answer the peer; no keepalive needed on top.
                 keepalive_owed = false;
