@@ -568,7 +568,18 @@ async fn run_node(
     let mut current_config = if autoconf {
         Config::default()
     } else if !config_path.is_empty() {
-        load_config(&config_path, is_service || !explicit_config)?
+        let cfg = load_config(&config_path, is_service || !explicit_config)?;
+        match normalize_config_file_in_place(&config_path) {
+            Ok(true) => {
+                tracing::info!("Added new default fields to {}", config_path);
+                load_config(&config_path, false).unwrap_or(cfg)
+            }
+            Ok(false) => cfg,
+            Err(e) => {
+                tracing::warn!("Could not normalize config {}: {}", config_path, e);
+                cfg
+            }
+        }
     } else {
         return Err("No configuration: specify --config or --autoconf".into());
     };
@@ -1194,20 +1205,58 @@ fn write_config_atomic(path: &str, content: &str) -> std::io::Result<()> {
     if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    let orig_meta = std::fs::metadata(p).ok();
+
     let tmp = format!("{}.tmp.{}", path, std::process::id());
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = orig_meta
+            .as_ref()
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        opts.mode(mode);
     }
     let mut file = opts.open(&tmp)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, p)?;
+
+    #[cfg(unix)]
+    if let Some(meta) = orig_meta {
+        use libc;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let _ = std::fs::set_permissions(
+            &tmp,
+            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+        );
+        if let Ok(c_tmp) = std::ffi::CString::new(tmp.as_str()) {
+            unsafe {
+                let _ = libc::chown(c_tmp.as_ptr(), meta.uid(), meta.gid());
+            }
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
+}
+
+fn normalize_config_file_in_place(path: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(path)?;
+    let normalized = Config::normalize_config_text(&raw)?;
+    if normalized == raw {
+        return Ok(false);
+    }
+    // Verify the normalized document still deserializes cleanly before writing.
+    let _ = toml::from_str::<Config>(&normalized)?;
+    write_config_atomic(path, &normalized)?;
+    Ok(true)
 }
 
 fn usage_string() -> String {
@@ -1270,7 +1319,7 @@ fn print_ctl_commands() {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_config, requires_restart, RollingLogWriter};
+    use super::{load_config, normalize_config_file_in_place, requires_restart, RollingLogWriter};
     use yggdrasil::config::Config;
 
     #[test]
@@ -1369,6 +1418,29 @@ mod tests {
         }
         let recreated = std::fs::read_to_string(&path).unwrap();
         assert_eq!(recreated, "after delete\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_config_file_adds_missing_sections_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("ygg_norm_test_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("yggdrasil.toml");
+
+        let initial = "# custom comment\npeers = [\"tcp://127.0.0.1:1234\"]\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let p_str = path.to_str().unwrap();
+        assert!(normalize_config_file_in_place(p_str).unwrap());
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("# custom comment"));
+        assert!(updated.contains("tcp://127.0.0.1:1234"));
+        assert!(updated.contains("[auto_update]"));
+        assert!(updated.contains("[firewall]"));
+
+        // Second run must be a no-op.
+        assert!(!normalize_config_file_in_place(p_str).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
