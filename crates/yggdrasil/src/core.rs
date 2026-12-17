@@ -581,6 +581,11 @@ impl Core {
         self.inner.force_refresh();
     }
 
+    /// Pin or unpin an explicit relay peer for `dest` (used by RelayShortcut).
+    pub fn set_relay_pin(&self, dest: [u8; 32], relay: Option<[u8; 32]>) {
+        self.inner.set_relay_pin(dest, relay);
+    }
+
     /// Update the snapshot of shareable public relays (called by AutoPeersManager).
     pub fn set_public_relays(&self, relays: Vec<PublicRelayInfo>) {
         self.public_relays.store(Arc::new(relays));

@@ -100,6 +100,11 @@ pub(crate) enum RouterMsg {
         our_key: PublicKey,
         dest: PublicKey,
     },
+    /// Pin or unpin an explicit relay peer for a destination key.
+    SetRelayPin {
+        dest: PublicKey,
+        relay: Option<PublicKey>,
+    },
 
     /// External nudge to force an immediate router refresh / re-announce.
     /// Triggered by Android's AlarmManager during Doze so the mesh doesn't
@@ -422,6 +427,9 @@ async fn handle_router_msg(
             router.pathfinder.ensure_rumor(xform);
             let actions = router.send_traffic(TrafficPacket::new(our_key, dest, Vec::new()));
             dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+        }
+        RouterMsg::SetRelayPin { dest, relay } => {
+            router.set_relay_pin(dest, relay);
         }
         RouterMsg::ForceRefresh => {
             router.force_refresh();
@@ -1086,6 +1094,14 @@ impl PacketConnImpl {
             return;
         }
         self.router_handle.send(RouterMsg::ForceRefresh);
+    }
+
+    /// Pin or unpin an explicit relay peer for `dest`.
+    pub fn set_relay_pin(&self, dest: PublicKey, relay: Option<PublicKey>) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.router_handle.send(RouterMsg::SetRelayPin { dest, relay });
     }
 }
 

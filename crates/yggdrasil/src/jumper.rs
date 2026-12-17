@@ -433,17 +433,39 @@ async fn run_manager(
                             );
                         }
 
+                        let pk_b_hint = decode_hex_key(cand_b.pub_key.as_deref());
                         if needs_dial {
                             spawn_ephemeral_relay_watcher(
                                 core.clone(),
                                 from_key,
                                 cand_b.uri.clone(),
-                                decode_hex_key(cand_b.pub_key.as_deref()),
+                                pk_b_hint,
                                 relay_cancel.clone(),
                                 active_relays.clone(),
                                 relay_states.clone(),
                             );
                         }
+
+                        // Activate relay_pin on our side too so return traffic uses the same relay.
+                        let core_pin = core.clone();
+                        let uri_pin = cand_b.uri.clone();
+                        let ar_pin = active_relays.clone();
+                        let rc_pin = relay_cancel.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..20 {
+                                if rc_pin.is_cancelled() || !ar_pin.lock().await.contains_key(&from_key) {
+                                    return;
+                                }
+                                if let Some(rk) = resolve_connected_relay_key(&core_pin, &uri_pin, pk_b_hint).await {
+                                    core_pin.set_relay_pin(from_key, Some(rk));
+                                    return;
+                                }
+                                tokio::select! {
+                                    _ = rc_pin.cancelled() => return,
+                                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                                }
+                            }
+                        });
 
                         let core_s = core.clone();
                         tokio::spawn(async move {
@@ -533,12 +555,22 @@ async fn run_manager(
                         );
                     }
                     NativeSignal::RelayClose { .. } => {
+                        core.set_relay_pin(from_key, None);
                         if let Some(ar) = active_relays.lock().await.remove(&from_key) {
                             tracing::info!(
                                 "RelayShortcut closing {} for {} (remote closed)",
                                 ar.uri,
                                 addr_for_key(&from_key)
                             );
+                            if let Some(host) = relay_uri_host(&ar.uri) {
+                                relay_states
+                                    .lock()
+                                    .await
+                                    .entry(from_key)
+                                    .or_default()
+                                    .bad_relays
+                                    .insert(host, Instant::now() + RELAY_FAIL_COOLDOWN);
+                            }
                             if let Some(c) = ar.cancel {
                                 c.cancel();
                             }
@@ -628,6 +660,7 @@ async fn run_manager(
                         .copied()
                         .collect();
                     for k in expired_relays {
+                        core.set_relay_pin(k, None);
                         if let Some(ar) = relays.remove(&k) {
                             tracing::info!(
                                 "RelayShortcut closing {} for {} (session ended)",
@@ -733,6 +766,11 @@ async fn run_manager(
                     }
                     if config.avoid_redundant_peering && core.active_links.has_key(&key).await {
                         continue;
+                    }
+                    if let Some(ar) = active_relays.lock().await.get(&key) {
+                        if ar.est_rtt_ms <= 60 {
+                            continue;
+                        }
                     }
                     if let Some(ar) = active_relays.lock().await.get(&key) {
                         if ar.est_rtt_ms <= 60 {
@@ -869,7 +907,8 @@ async fn run_manager(
         b.cancel.cancel();
     }
     let mut relays = active_relays.lock().await;
-    for (_, ar) in relays.drain() {
+    for (k, ar) in relays.drain() {
+        core.set_relay_pin(k, None);
         if let Some(c) = ar.cancel {
             c.cancel();
         }
@@ -990,6 +1029,23 @@ async fn is_already_connected_relay(core: &Core, uri: &str, pub_key_hex: Option<
     core.get_peers().await.iter().any(|p| p.up && p.uri == uri)
 }
 
+async fn resolve_connected_relay_key(
+    core: &Core,
+    uri: &str,
+    hint: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    if let Some(pk) = hint {
+        if core.active_links.has_key(&pk).await {
+            return Some(pk);
+        }
+    }
+    core.get_peers()
+        .await
+        .into_iter()
+        .find(|p| p.up && p.uri == uri)
+        .map(|p| p.key)
+}
+
 async fn run_ephemeral_relay_link(
     core: Arc<Core>,
     uri: String,
@@ -1037,6 +1093,7 @@ fn spawn_ephemeral_relay_watcher(
 ) {
     tokio::spawn(async move {
         run_ephemeral_relay_link(core.clone(), uri.clone(), pk_bytes, relay_cancel.clone()).await;
+        core.set_relay_pin(peer_key, None);
         let removed = active_relays.lock().await.remove(&peer_key).is_some();
         if removed && !relay_cancel.is_cancelled() {
             if let Some(host) = relay_uri_host(&uri) {
@@ -1072,18 +1129,26 @@ fn spawn_relay_verifier(
     relay_states: Arc<Mutex<HashMap<[u8; 32], PeerRelayState>>>,
 ) {
     tokio::spawn(async move {
+        let pk_hint = decode_hex_key(pk_hex.as_deref());
+        let mut relay_key: Option<[u8; 32]> = None;
+
         // Wait until the relay peer connection is actually up (up to 3s).
         for _ in 0..20 {
             if relay_cancel.is_cancelled() {
                 return;
             }
-            if is_already_connected_relay(&core, &uri, pk_hex.as_deref()).await {
+            relay_key = resolve_connected_relay_key(&core, &uri, pk_hint).await;
+            if relay_key.is_some() {
                 break;
             }
             tokio::select! {
                 _ = relay_cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
+        }
+
+        if let Some(rk) = relay_key {
+            core.set_relay_pin(peer_key, Some(rk));
         }
 
         // If a direct P2P bridge is already open and noticeably slower than the selected relay,
@@ -1111,11 +1176,15 @@ fn spawn_relay_verifier(
         }
 
         tokio::select! {
-            _ = relay_cancel.cancelled() => return,
+            _ = relay_cancel.cancelled() => {
+                core.set_relay_pin(peer_key, None);
+                return;
+            }
             _ = tokio::time::sleep(RELAY_VERIFY_DELAY) => {}
         }
 
         if !active_relays.lock().await.contains_key(&peer_key) {
+            core.set_relay_pin(peer_key, None);
             return;
         }
 

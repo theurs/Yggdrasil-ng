@@ -193,6 +193,11 @@ impl EncryptedPacketConn {
         self.inner.force_refresh();
     }
 
+    /// Pin or unpin an explicit relay peer for `dest`.
+    pub fn set_relay_pin(&self, dest: [u8; 32], relay: Option<[u8; 32]>) {
+        self.inner.set_relay_pin(dest, relay);
+    }
+
     /// Get combined router and session layer counters for diagnostics.
     pub fn diag_counters(&self) -> EncryptedDiagSnapshot {
         EncryptedDiagSnapshot {
