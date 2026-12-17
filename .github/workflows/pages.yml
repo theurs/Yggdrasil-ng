@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -40,23 +40,47 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          TAG="$INPUT_TAG"
+
+          mirror_release() {
+            local tag="$1"
+            local out_dir="$2"
+            local tmp="dl_${tag}"
+            rm -rf "$tmp"
+            mkdir -p "$tmp" "$out_dir"
+            gh release download "$tag" --repo "${GITHUB_REPOSITORY}" -D "$tmp" --clobber \
+              -p 'yggdrasil-*' -p 'manifest.json' -p 'manifest.json.sig' -p 'SHA256SUMS' || true
+            local count=0
+            for f in "$tmp"/*; do
+              [ -f "$f" ] || continue
+              case "$f" in
+                *.deb|*.msi|*.pkg) continue ;;
+              esac
+              cp "$f" "$out_dir/$(basename "$f")"
+              count=$((count + 1))
+            done
+            rm -rf "$tmp"
+            echo "Mirrored $count file(s) from $tag into $out_dir"
+            [ "$count" -gt 0 ]
+          }
+
+          LATEST_ANY_TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')
+          STABLE_TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --limit 20 --json tagName,isPrerelease --jq '[.[] | select(.isPrerelease == false)][0].tagName // empty')
+
+          TAG="${INPUT_TAG:-$LATEST_ANY_TAG}"
           if [ -z "$TAG" ]; then
-            TAG=$(gh release list --repo "${GITHUB_REPOSITORY}" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+            echo "No release found to mirror" >&2
+            exit 1
           fi
-          echo "Mirroring release tag: $TAG"
 
-          mkdir -p "_site/releases/latest" "_site/releases/${TAG}" "_site/openwrt"
-          gh release download "$TAG" --repo "${GITHUB_REPOSITORY}" -D dl \
-            -p 'yggdrasil-amd64' -p 'yggdrasil-arm64' -p 'yggdrasil-armhf' \
-            -p 'yggdrasil-armv6' -p 'yggdrasil-i686' -p 'yggdrasil-mips' \
-            -p 'yggdrasil-mipsel' -p 'yggdrasil-mips64' -p 'yggdrasil-mips64el'
+          mkdir -p "_site/releases" "_site/openwrt"
+          mirror_release "$TAG" "_site/releases/${TAG}"
 
-          for f in dl/yggdrasil-*; do
-            base=$(basename "$f")
-            cp "$f" "_site/releases/latest/$base"
-            cp "$f" "_site/releases/${TAG}/$base"
-          done
+          if [ -n "$LATEST_ANY_TAG" ]; then
+            mirror_release "$LATEST_ANY_TAG" "_site/releases/prerelease"
+          fi
+          if [ -n "$STABLE_TAG" ]; then
+            mirror_release "$STABLE_TAG" "_site/releases/latest"
+          fi
 
           cp -r contrib/openwrt/* _site/openwrt/
 
@@ -64,8 +88,8 @@ jobs:
           <!doctype html>
           <meta charset="utf-8">
           <title>Yggdrasil-ng Mirror</title>
-          <h1>Yggdrasil-ng OpenWrt Mirror</h1>
-          <p>Mirrored tag: <code>${TAG}</code></p>
+          <h1>Yggdrasil-ng Mirror</h1>
+          <p>Latest stable: <code>${STABLE_TAG:-none}</code> | Latest tag: <code>${TAG}</code></p>
           <pre>uclient-fetch -qO- https://theurs.github.io/Yggdrasil-ng/openwrt/install.sh | sh</pre>
           EOF
 

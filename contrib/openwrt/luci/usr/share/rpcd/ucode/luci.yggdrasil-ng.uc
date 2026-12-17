@@ -167,6 +167,21 @@ const methods = {
 			const rc = system([BIN, '-e', ep, '-j', act, `uri=${uri}`]);
 			return { ok: rc == 0 };
 		}
+	},
+
+	update_now: {
+		call: function() {
+			const ep = get_admin_endpoint();
+			if (is_running() && ep) {
+				const raw = run_json(`${BIN} -e '${replace(ep, "'", "")}' -j update 2>/dev/null`);
+				if (raw && raw.status == 'success')
+					return { ok: true, report: raw.response };
+				if (raw && raw.error)
+					return { ok: false, error: raw.error };
+			}
+			const rc = system([BIN, '-c', CONF, '--update']);
+			return { ok: rc == 0 };
+		}
 	}
 };
 

@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.yggdrasil-ng": [ "save_config", "save_raw", "service_action", "peer_action" ]
+				"luci.yggdrasil-ng": [ "save_config", "save_raw", "service_action", "peer_action", "update_now" ]
 			}
 		}
 	}

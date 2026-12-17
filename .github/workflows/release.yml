@@ -212,16 +212,30 @@ jobs:
             -arch ${{ matrix.arch }} `
             -o $outMsi
 
+      - name: Prepare bare Windows binary
+        shell: pwsh
+        run: |
+          $winArch = if ("${{ matrix.arch }}" -eq "x64") { "amd64" } else { "arm64" }
+          Copy-Item "target\\${{ matrix.target }}\\release\\yggdrasil.exe" "yggdrasil-windows-$winArch.exe"
+
       - name: Upload .msi artifact
         uses: actions/upload-artifact@v4
         with:
           name: yggdrasil-ng-msi-${{ matrix.arch }}
           path: "*.msi"
 
+      - name: Upload bare Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-ng-windows-${{ matrix.arch }}
+          path: "yggdrasil-windows-*.exe"
+
       - name: Attach to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: "*.msi"
+          files: |
+            *.msi
+            yggdrasil-windows-*.exe
 
   build-macos:
     runs-on: macos-latest
@@ -308,3 +322,93 @@ jobs:
           files: |
             yggdrasil-darwin-${{ matrix.arch }}
             *.pkg
+
+  finalize:
+    name: Generate & sign manifest.json
+    needs: [build-deb, build-bare, build-mips, build-msi, build-macos]
+    if: always() && (needs.build-deb.result == 'success' || needs.build-bare.result == 'success' || needs.build-mips.result == 'success' || needs.build-msi.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: yggdrasil-ng-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Build manifest.json and SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess
+
+          with open("crates/yggdrasil/Cargo.toml", "r", encoding="utf-8") as f:
+              m = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M)
+              version = m.group(1)
+
+          tag = os.environ["TAG"]
+          prerelease = "-" in version or "-" in tag.lstrip("v")
+          try:
+              out = subprocess.check_output(
+                  ["gh", "release", "view", tag, "--json", "isPrerelease", "--jq", ".isPrerelease"],
+                  text=True,
+              ).strip().lower()
+              if out in ("true", "false"):
+                  prerelease = out == "true"
+          except Exception:
+              pass
+
+          files = {}
+          sums = []
+          for name in sorted(os.listdir("artifacts")):
+              if not name.startswith("yggdrasil-"):
+                  continue
+              if name.endswith((".deb", ".msi", ".pkg", ".sig")):
+                  continue
+              path = os.path.join("artifacts", name)
+              if not os.path.isfile(path):
+                  continue
+              h = hashlib.sha256()
+              with open(path, "rb") as bf:
+                  for chunk in iter(lambda: bf.read(65536), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              files[name] = digest
+              sums.append(f"{digest}  {name}\n")
+
+          with open("manifest.json", "w", encoding="utf-8") as mf:
+              json.dump({"version": version, "tag": tag, "prerelease": prerelease, "files": files}, mf, indent=2)
+              mf.write("\n")
+
+          with open("SHA256SUMS", "w", encoding="utf-8") as sf:
+              sf.writelines(sums)
+          PY
+
+      - name: Sign manifest.json
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "WARNING: UPDATE_SIGNING_KEY secret is not set; skipping manifest signature"
+            exit 0
+          fi
+          if [ -f artifacts/yggdrasil-amd64 ]; then
+            chmod +x artifacts/yggdrasil-amd64
+            ./artifacts/yggdrasil-amd64 --sign-manifest manifest.json
+          else
+            cargo run -p yggdrasil --no-default-features -- --sign-manifest manifest.json
+          fi
+
+      - name: Attach manifest and checksums to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            manifest.json
+            SHA256SUMS
+            manifest.json.sig

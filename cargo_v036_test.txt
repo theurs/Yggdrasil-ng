@@ -1,0 +1,193 @@
+   Compiling yggdrasil v0.3.5 (C:\Users\user\V\8 rust\Yggdrasil-ng\crates\yggdrasil)
+warning: constant `RELAY_VERIFY_DELAY` is never used
+  --> crates\yggdrasil\src\jumper.rs:65:7
+   |
+65 | const RELAY_VERIFY_DELAY: Duration = Duration::from_secs(4);
+   |       ^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `est_rtt_ms` is never read
+   --> crates\yggdrasil\src\jumper.rs:150:5
+    |
+148 | struct ActiveRelay {
+    |        ----------- field in this struct
+149 |     uri: String,
+150 |     est_rtt_ms: u64,
+    |     ^^^^^^^^^^
+
+warning: `yggdrasil` (lib test) generated 2 warnings (2 duplicates)
+warning: `yggdrasil` (lib) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 47.34s
+     Running unittests src\lib.rs (target\debug\deps\yggdrasil-4be2df12730bbc82.exe)
+
+running 148 tests
+test address::tests::test_addr_for_key_basic ... ok
+test address::tests::test_address_display ... ok
+test address::tests::test_all_ones_key ... ok
+test address::tests::test_addr_roundtrip ... ok
+test address::tests::test_all_zeros_key ... ok
+test address::tests::test_get_key_produces_same_address ... ok
+test address::tests::test_known_key ... ok
+test address::tests::test_subnet_display ... ok
+test address::tests::test_subnet_for_key_basic ... ok
+test auto_peers::tests::cache_v1_migrates_to_v2_and_clears_inflated_rtts ... ok
+test address::tests::test_bloom_transform_via_subnet ... ok
+test auto_peers::tests::decode_chunked_handles_standard_chunks ... ok
+test address::tests::test_bloom_transform_equivalence ... ok
+test auto_peers::tests::effective_rtt_prefers_probe_cache_over_inflated_sig_latency ... ok
+test auto_peers::tests::offline_probe_batch_preserves_cache_and_cooldowns ... ok
+test auto_peers::tests::extract_peer_uris_skips_overlay_domains ... ok
+test auto_peers::tests::pending_auto_peers_prevent_duplicate_selection ... ok
+test auto_peers::tests::probe_success_preserves_post_connect_failure_streak ... ok
+test auto_peers::tests::prune_dead_peers_removes_stale_non_seeds_and_keeps_seeds ... ok
+test auto_peers::tests::extract_peer_uris_filters_offline_html_json_and_text ... ok
+test auto_peers::tests::resolve_cache_path_precedence ... ok
+test auto_peers::tests::shareable_public_uri_filters_passwords_and_private_ips ... ok
+test auto_peers::tests::upgrade_and_slowest_peer_selection_work_with_hysteresis ... ok
+test auto_peers::tests::upward_rtt_spike_is_smoothed_while_improvements_apply_immediately ... ok
+test auto_update::tests::asset_name_is_resolved_for_host_platform ... ok
+test auto_update::tests::interval_parser_accepts_units_and_rejects_too_short ... ok
+test auto_update::tests::semver_comparison_handles_stable_and_prerelease ... ok
+test admin::tests::cpu_sample_produces_non_negative_report ... ok
+test ckr::tests::test_disabled_config ... ok
+test ckr::tests::test_duplicate_route_rejected ... ok
+test ckr::tests::test_empty_config ... ok
+test auto_update::tests::manifest_signature_and_sha256_verification ... ok
+test ckr::tests::test_expand_cidrs_bare_ip_with_tilde_exclamation ... ok
+test ckr::tests::test_expand_cidrs_default_route_minus_rfc1918 ... ok
+test ckr::tests::test_expand_cidrs_exclude_applies_to_tilde ... ok
+test ckr::tests::test_expand_cidrs_exclude_fully_covers_include ... ok
+test ckr::tests::test_expand_cidrs_exclude_outside_include_ignored ... ok
+test auto_peers::tests::seed_peers_all_valid_and_load_save_roundtrip ... ok
+test ckr::tests::test_expand_cidrs_exclude_routes_via_cryptokey ... ok
+test ckr::tests::test_expand_cidrs_excludes_are_family_scoped ... ok
+test ckr::tests::test_expand_cidrs_inetv4_keyword ... ok
+test ckr::tests::test_expand_cidrs_inetv6_keyword ... ok
+test ckr::tests::test_expand_cidrs_ipv6_whole_space_and_top_edge ... ok
+test ckr::tests::test_expand_cidrs_multiple_excludes ... ok
+test ckr::tests::test_expand_cidrs_simple_exclude ... ok
+test ckr::tests::test_expand_cidrs_tilde_prefix ... ok
+test ckr::tests::test_expand_cidrs_tilde_with_exclude ... ok
+test ckr::tests::test_expand_cidrs_tilde_inetv4_keyword ... ok
+test ckr::tests::test_expand_cidrs_whitespace_trimming_with_tilde ... ok
+test ckr::tests::test_invalid_pubkey_rejected ... ok
+test ckr::tests::test_invalid_cidr_rejected ... ok
+test ckr::tests::test_ip_addresses_field_in_config ... ok
+test ckr::tests::test_ip_addresses_in_tunnel_routing_config_for_mobile ... ok
+test ckr::tests::test_ip_addresses_multiple_ipv4_ipv6_and_deprecated_precedence ... ok
+test ckr::tests::test_ipv4_route_lookup ... ok
+test ckr::tests::test_ipv6_route_lookup ... ok
+test ckr::tests::test_is_yggdrasil_destination ... ok
+test ckr::tests::test_longest_prefix_match ... ok
+test ckr::tests::test_lookup_is_longest_prefix_across_many_lengths ... ok
+test ckr::tests::test_merge_excludes_collapses_overlapping_and_adjacent ... ok
+test ckr::tests::test_multiple_subnets_per_key ... ok
+test ckr::tests::test_route_sorting_order ... ok
+test ckr::tests::test_self_routes_are_dropped ... ok
+test ckr::tests::test_wrong_length_pubkey_rejected ... ok
+test ckr::tests::test_yggdrasil_address_lookup_returns_none ... ok
+test ckr::tests::test_yggdrasil_destination_rejected ... ok
+test config::normalize_tests::auto_peers_defaults_and_validation ... ok
+test config::normalize_tests::auto_update_defaults_and_validation ... ok
+test config::normalize_tests::custom_node_info_table_passes_through ... ok
+test ckr::tests::test_default_route_minus_many_excludes ... ok
+test config::normalize_tests::empty_array_with_user_comment_is_preserved ... ok
+test config::normalize_tests::firewall_defaults_enabled_with_closed_ports ... ok
+test config::normalize_tests::invalid_toml_returns_parse_user_error ... ok
+test config::normalize_tests::empty_input_yields_template_minus_private_key ... ok
+test config::normalize_tests::jumper_defaults_and_validation ... ok
+test config::normalize_tests::multicast_config_parses_legacy_and_new_syntax ... ok
+test config::normalize_tests::apply_json_to_toml_preserves_comments_and_validates ... ok
+test config::normalize_tests::missing_firewall_section_is_added ... ok
+test config::normalize_tests::unknown_user_keys_are_kept ... ok
+test config::normalize_tests::user_inline_comment_is_preserved ... ok
+test config::normalize_tests::user_value_is_not_overwritten ... ok
+test ctl::tests::flex_column_never_shrinks_below_minimum ... ok
+test ctl::tests::flex_column_shrinks_to_terminal_width ... ok
+test ctl::tests::other_columns_are_never_truncated ... ok
+test ctl::tests::plain_table_ignores_terminal_width ... ok
+test config::normalize_tests::round_trip_full_config_is_stable ... ok
+test ctl::tests::table_untruncated_when_it_fits ... ok
+test ctl::tests::table_untruncated_when_not_a_terminal ... ok
+test firewall::tests::firewall_stats_track_checked_and_dropped ... ok
+test firewall::tests::gc_evicts_stale ... ok
+test firewall::tests::icmp_echo_default_allowed ... ok
+test firewall::tests::icmp_echo_disabled ... ok
+test firewall::tests::icmp_echo_reply_matches_outbound_request ... ok
+test firewall::tests::icmp_error_always_allowed ... ok
+test config::normalize_tests::validate_accepts_generated_config_and_rejects_bad_fields ... ok
+test firewall::tests::invalid_open_all_for_rejected ... ok
+test firewall::tests::ipv4_open_all_for_rejected ... ok
+test firewall::tests::malformed_packet_dropped ... ok
+test firewall::tests::non_first_fragment_dropped_on_inbound ... ok
+test firewall::tests::open_all_for_bypass ... ok
+test firewall::tests::open_tcp_allows_syn_and_subsequent_packets ... ok
+test firewall::tests::open_udp_allows_inbound ... ok
+test firewall::tests::tcp_inbound_ack_without_flow_dropped ... ok
+test firewall::tests::tcp_outbound_then_inbound_passes ... ok
+test firewall::tests::tcp_unsolicited_inbound_dropped ... ok
+test firewall::tests::udp_round_trip ... ok
+test ipv6rwc::tests::clamp_overlay_mtu_does_not_raise_above_current ... ok
+test ipv6rwc::tests::clamp_overlay_mtu_keeps_matching_jumbo ... ok
+test ipv6rwc::tests::clamp_overlay_mtu_lowers_to_stock_netbsd_tunmtu ... ok
+test ipv6rwc::tests::clamp_overlay_mtu_rejects_below_ipv6_minimum ... ok
+test ipv6rwc::tests::test_icmpv6_ptb_construction ... ok
+test jumper::tests::direct_worse_thresholds ... ok
+test jumper::tests::exponential_cooldown_scales_and_caps ... ok
+test jumper::tests::hmac_sha1_matches_rfc2202_vector ... ok
+test jumper::tests::legacy_header_json_compat ... ok
+test jumper::tests::native_signal_json_backward_compat ... ok
+test jumper::tests::relay_shortcut_matches_by_pubkey_and_checks_gain ... ok
+test jumper::tests::stun_roundtrip_v4_v6_with_integrity ... ok
+test jumper::tests::whitelist_matches_exact_and_subnet ... ok
+test links::tests::test_parse_duration_string_invalid ... ok
+test links::tests::test_parse_duration_string_plain_seconds ... ok
+test links::tests::test_parse_duration_string_units ... ok
+test links::tests::test_parse_link_options_maxbackoff_duration_string ... ok
+test links::tests::test_parse_link_options_maxbackoff_seconds ... ok
+test links::tests::test_parse_link_options_maxbackoff_too_small ... ok
+test links::tests::test_parse_link_options_sni_fallback_to_hostname ... ok
+test links::tests::test_parse_link_options_sni_ip_rejected ... ok
+test links::tests::test_parse_link_options_sni_hostname ... ok
+test links::tests::test_parse_link_options_sni_no_fallback_for_ip ... ok
+test multicast::tests::match_rules_filters_types_excludes_and_first_match ... ok
+test multicast::tests::known_virtual_names_detected ... ok
+test multicast::tests::multicast_peer_backoff_and_uri_reset ... ok
+test transport::quic::tests::test_quic_connection_limit ... ok
+test transport::quic::tests::test_quic_direct_on_unconnected_sockets ... ok
+test transport::quic::tests::test_udp_route_available_loopback ... ok
+test transport::tls::tests::test_ed25519_cert_contains_node_pubkey ... ok
+test transport::tls::tests::test_extract_from_non_ed25519_cert_returns_none ... ok
+test transport::ws::tests::test_ws_message_size_limit ... ok
+test transport::ws::tests::test_ws_roundtrip ... ok
+test transport::ws::tests::test_ws_server_requires_subprotocol ... ok
+test version::tests::test_check_invalid_version ... ok
+test version::tests::test_check_valid ... ok
+test transport::quic::tests::test_quic_roundtrip ... ok
+test version::tests::test_decode_wrong_password_fails ... ok
+test version::tests::test_encode_decode_no_password ... ok
+test version::tests::test_encode_decode_with_password ... ok
+test ckr::tests::test_subtract_many_matches_reference_exhaustively ... ok
+test transport::quic::tests::test_quic_no_stream_is_closed ... ok
+
+test result: ok. 148 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.25s
+
+     Running unittests src\main.rs (target\debug\deps\yggdrasil-de8b951d6ef265e0.exe)
+
+running 4 tests
+test tests::load_config_missing_errors_when_disabled ... ok
+test tests::requires_restart_distinguishes_hot_and_cold_changes ... ok
+test tests::load_config_generates_default_with_parent_dirs ... ok
+test tests::rolling_log_trims_and_recreates_deleted_file ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+   Doc-tests yggdrasil
+
+running 1 test
+test crates\yggdrasil\src\core.rs - core::Core::packet_conn (line 374) ... ignored
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+all doctests ran in 0.82s; merged doctests compilation took 0.59s

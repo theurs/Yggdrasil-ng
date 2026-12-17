@@ -204,6 +204,7 @@ return view.extend({
 
 		var cfg = res.config;
 		cfg.auto_peers = cfg.auto_peers || {};
+		cfg.auto_update = cfg.auto_update || {};
 		cfg.firewall = cfg.firewall || {};
 		cfg.jumper = cfg.jumper || {};
 		this._cfg = cfg;
@@ -226,6 +227,7 @@ return view.extend({
 		s.tab('peers', tr('Peers & AutoPeers'));
 		s.tab('firewall', tr('Firewall'));
 		s.tab('jumper', tr('Jumper & Multicast'));
+		s.tab('auto_update', tr('AutoUpdate'));
 		if (cfg.tunnel_routing)
 			s.tab('ckr', tr('CKR (Tunnel Routing)'));
 		s.tab('raw', tr('Raw TOML'));
@@ -267,6 +269,17 @@ return view.extend({
 		addList(s, 'jumper', 'jmp_stun_servers', cfg.jumper, 'stun_servers', tr('STUN servers'));
 		addList(s, 'jumper', 'jmp_whitelist', cfg.jumper, 'whitelist', tr('Jumper whitelist'));
 		addJson(s, 'jumper', 'multicast_interfaces', cfg, 'multicast_interfaces', tr('Multicast interfaces (JSON)'), '', []);
+
+		// AutoUpdate
+		addFlag(s, 'auto_update', 'au_enable', cfg.auto_update, 'enable', tr('Enable AutoUpdate'));
+		var chOpt = s.taboption('auto_update', form.ListValue, 'au_channel', tr('Release channel'));
+		chOpt.value('stable', 'stable');
+		chOpt.value('prerelease', 'prerelease');
+		chOpt.cfgvalue = function() { return cfg.auto_update.channel || 'stable'; };
+		chOpt.write = function(sid, val) { cfg.auto_update.channel = val || 'stable'; };
+		addText(s, 'auto_update', 'au_interval', cfg.auto_update, 'check_interval', tr('Check interval'), tr('e.g. 168h, 24h, 5m'), { optional: false });
+		addList(s, 'auto_update', 'au_sources', cfg.auto_update, 'sources', tr('Update sources (URLs)'));
+		addText(s, 'auto_update', 'au_pubkey', cfg.auto_update, 'public_key', tr('Public key override (hex)'), tr('Leave empty to use built-in release key'));
 
 		// CKR
 		if (cfg.tunnel_routing) {

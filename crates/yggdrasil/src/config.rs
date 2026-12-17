@@ -197,6 +197,10 @@ pub struct Config {
     /// Built-in NAT traversal (yggdrasil-jumper) configuration.
     #[serde(default)]
     pub jumper: JumperConfig,
+
+    /// Automatic binary self-update configuration.
+    #[serde(default)]
+    pub auto_update: AutoUpdateConfig,
 }
 
 /// Built-in P2P NAT traversal configuration.
@@ -283,6 +287,58 @@ impl Default for JumperConfig {
             avoid_redundant_peering: true,
             retry_cooldown_secs: default_jumper_retry_cooldown(),
             priority: 0,
+        }
+    }
+}
+
+/// Automatic signed binary self-update configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoUpdateConfig {
+    /// Enable automatic background update checks (default: true).
+    #[serde(default = "default_true")]
+    pub enable: bool,
+
+    /// Release channel: `"stable"` (default) or `"prerelease"`.
+    #[serde(default = "default_auto_update_channel")]
+    pub channel: String,
+
+    /// How often to check for updates (e.g. `"168h"`, `"24h"`, `"5m"`; min 60s).
+    #[serde(default = "default_auto_update_interval")]
+    pub check_interval: String,
+
+    /// Ordered list of base release URLs (GitHub Releases + mirrors).
+    #[serde(default = "default_auto_update_sources")]
+    pub sources: Vec<String>,
+
+    /// Optional Ed25519 public key override (64 hex chars). Empty = built-in key.
+    #[serde(default)]
+    pub public_key: String,
+}
+
+fn default_auto_update_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_auto_update_interval() -> String {
+    "168h".to_string()
+}
+
+fn default_auto_update_sources() -> Vec<String> {
+    vec![
+        "https://github.com/theurs/Yggdrasil-ng/releases".to_string(),
+        "https://theurs.github.io/Yggdrasil-ng/releases".to_string(),
+        "https://ygg-ng.dns.army/releases".to_string(),
+    ]
+}
+
+impl Default for AutoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            channel: default_auto_update_channel(),
+            check_interval: default_auto_update_interval(),
+            sources: default_auto_update_sources(),
+            public_key: String::new(),
         }
     }
 }
@@ -488,6 +544,7 @@ impl Default for Config {
             group_password: String::new(),
             auto_peers: AutoPeersConfig::default(),
             jumper: JumperConfig::default(),
+            auto_update: AutoUpdateConfig::default(),
         }
     }
 }
@@ -820,6 +877,35 @@ impl Config {
             }
         }
 
+        if !matches!(self.auto_update.channel.as_str(), "stable" | "prerelease") {
+            return Err(format!(
+                "auto_update: channel must be 'stable' or 'prerelease', got '{}'",
+                self.auto_update.channel
+            ));
+        }
+        crate::auto_update::parse_update_interval(&self.auto_update.check_interval)?;
+        for src in &self.auto_update.sources {
+            let parsed = url::Url::parse(src)
+                .map_err(|e| format!("auto_update: invalid source URL '{}': {}", src, e))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err(format!(
+                    "auto_update: source URL '{}' must be http:// or https:// with a host",
+                    src
+                ));
+            }
+        }
+        if !self.auto_update.public_key.trim().is_empty() {
+            let bytes = hex::decode(self.auto_update.public_key.trim())
+                .map_err(|e| format!("auto_update: invalid public_key hex: {}", e))?;
+            if bytes.len() != 32 {
+                return Err("auto_update: public_key must be 32 bytes (64 hex chars)".to_string());
+            }
+            let arr: [u8; 32] = bytes.try_into().unwrap();
+            if !ironwood::is_public_key_valid(&arr) {
+                return Err("auto_update: public_key is not a valid Ed25519 key".to_string());
+            }
+        }
+
         #[cfg(feature = "ckr")]
         if self.tunnel_routing.enable {
             let effective_key = if !self.private_key.is_empty() {
@@ -1049,6 +1135,28 @@ mod normalize_tests {
         assert!(out.contains("[node_info]"));
         assert!(out.contains("name = \"foo\""));
         assert!(out.contains("# set by ansible"));
+    }
+
+    #[test]
+    fn auto_update_defaults_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.auto_update.enable);
+        assert_eq!(cfg.auto_update.channel, "stable");
+        assert_eq!(cfg.auto_update.check_interval, "168h");
+        assert!(cfg
+            .auto_update
+            .sources
+            .iter()
+            .any(|s| s.contains("ygg-ng.dns.army")));
+
+        let self_key = [0u8; 32];
+        let mut bad_chan = cfg.clone();
+        bad_chan.auto_update.channel = "nightly".to_string();
+        assert!(bad_chan.validate(&self_key).is_err());
+
+        let mut bad_int = cfg.clone();
+        bad_int.auto_update.check_interval = "10s".to_string();
+        assert!(bad_int.validate(&self_key).is_err());
     }
 
     #[test]

@@ -213,6 +213,16 @@ pub async fn run_ctl(
             ]);
         }
 
+        "update" => {
+            print_kv(response, &[
+                ("Updated", "updated"),
+                ("Restarting", "restarting"),
+                ("Current version", "current_version"),
+                ("Target version", "target_version"),
+                ("Message", "message"),
+            ]);
+        }
+
         "getdebug" => {
             print_kv(response, &[
                 ("Tree nodes known",      "tree_node_count"),

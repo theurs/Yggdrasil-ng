@@ -43,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
+    yggdrasil::auto_update::cleanup_old_binary();
     let args: Vec<String> = std::env::args().collect();
 
     let mut opts = Options::new();
@@ -60,6 +61,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     opts.optopt("", "logto", "Log to a file instead of stderr", "FILE");
     opts.optopt("", "peers-cache", "Path to auto-peers cache file (overrides config/default)", "FILE");
     opts.optmulti("p", "peer", "Peer URI to connect to on startup (repeatable)", "URI");
+    opts.optflag("", "update", "Check for signed binary update and install if available");
+    opts.optflag("", "gen-update-key", "Generate Ed25519 keypair for signed auto-updates");
+    opts.optopt("", "sign-manifest", "Sign manifest JSON using UPDATE_SIGNING_KEY env var", "FILE");
     #[cfg(feature = "ctl")]
     opts.optopt("e", "endpoint", "Admin socket address (default: tcp://localhost:9001)", "URI");
     #[cfg(feature = "ctl")]
@@ -87,6 +91,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     if matches.opt_present("version") {
         println!("yggdrasil {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if matches.opt_present("gen-update-key") {
+        yggdrasil::auto_update::print_generated_keypair();
+        return Ok(());
+    }
+
+    if let Some(manifest_path) = matches.opt_str("sign-manifest") {
+        if let Err(e) = yggdrasil::auto_update::sign_manifest_file(std::path::Path::new(&manifest_path)) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
         return Ok(());
     }
 
@@ -249,6 +266,24 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize logging
     init_logging(&loglevel, logto.as_deref());
+
+    if matches.opt_present("update") {
+        let cfg = if !autoconf && !config_path.is_empty() && std::path::Path::new(&config_path).exists() {
+            load_config(&config_path, false)?
+        } else {
+            Config::default()
+        };
+        match yggdrasil::auto_update::check_and_apply_once(&cfg.auto_update, true).await {
+            Ok(rep) => {
+                println!("{}", rep.message);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Update failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Load config (auto-generate default yggdrasil.toml when -c was not passed,
     // except for read-only inspection flags like --address / --subnet).
@@ -497,6 +532,9 @@ async fn run_node(
     opts.optflag("a", "address", "");
     opts.optflag("s", "subnet", "");
     opts.optflag("n", "no-replace", "");
+    opts.optflag("", "update", "");
+    opts.optflag("", "gen-update-key", "");
+    opts.optopt("", "sign-manifest", "", "FILE");
     opts.optflag("h", "help", "");
     opts.optflag("v", "version", "");
     #[cfg(feature = "ctl")]
@@ -543,6 +581,7 @@ async fn run_node(
     let mut last_failed_bytes: Option<Vec<u8>> = None;
     let mut ephemeral_key: Option<SigningKey> = None;
     let mut notified_systemd = false;
+    let mut restart_for_update = false;
 
     loop {
         let signing_key = resolve_signing_key(&current_config, &mut ephemeral_key)?;
@@ -695,6 +734,17 @@ async fn run_node(
             None
         };
 
+        let mut auto_update_mgr = if current_config.auto_update.enable {
+            Some(yggdrasil::auto_update::AutoUpdateManager::spawn(
+                core.clone(),
+                current_config.auto_update.clone(),
+                core.update_restart_sender(),
+            ))
+        } else {
+            None
+        };
+        let mut update_restart_rx = core.subscribe_update_restart();
+
     tracing::info!("Yggdrasil NG started");
 
     // Tell systemd we're ready (Type=notify) once on initial startup.
@@ -718,6 +768,12 @@ async fn run_node(
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     break;
+                }
+                _ = update_restart_rx.changed() => {
+                    if *update_restart_rx.borrow() {
+                        restart_for_update = true;
+                        break;
+                    }
                 }
                 _ = poll_interval.tick(), if !autoconf => {
                     let bytes = match tokio::fs::read(&config_path).await {
@@ -837,16 +893,37 @@ async fn run_node(
                         }
                     }
 
+                    if current_config.auto_update != new_cfg.auto_update {
+                        if let Some(mgr) = auto_update_mgr.take() {
+                            mgr.stop(&core).await;
+                        }
+                        if new_cfg.auto_update.enable {
+                            auto_update_mgr = Some(yggdrasil::auto_update::AutoUpdateManager::spawn(
+                                core.clone(),
+                                new_cfg.auto_update.clone(),
+                                core.update_restart_sender(),
+                            ));
+                        } else {
+                            tracing::info!("AutoUpdate disabled by config reload");
+                        }
+                    }
+
                     current_config = new_cfg;
                     tracing::info!("Configuration reloaded");
                 }
             }
         }
 
-        if next_config_on_restart.is_some() {
+        if restart_for_update {
+            tracing::info!("Restarting into updated binary...");
+        } else if next_config_on_restart.is_some() {
             tracing::info!("Restarting node with updated configuration...");
         } else {
             tracing::info!("Shutting down...");
+        }
+
+        if let Some(mgr) = auto_update_mgr.take() {
+            mgr.stop(&core).await;
         }
 
         #[cfg(feature = "jumper")]
@@ -886,11 +963,17 @@ async fn run_node(
         }
         core.close().await.ok();
 
-        if let Some(next) = next_config_on_restart {
+        if restart_for_update {
+            break;
+        } else if let Some(next) = next_config_on_restart {
             current_config = next;
         } else {
             break;
         }
+    }
+
+    if restart_for_update {
+        yggdrasil::auto_update::restart_after_update(is_service);
     }
 
     tracing::info!("Goodbye!");
@@ -1176,8 +1259,8 @@ fn print_ctl_commands() {
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    getDump [seconds=1]  (1s CPU, thread, frame/s & router activity dump)");
-    println!("  Peer management:");
-    println!("    addPeer uri=<URI>, removePeer uri=<URI>");
+    println!("  Peer management & updates:");
+    println!("    addPeer uri=<URI>, removePeer uri=<URI>, update");
     println!("  Remote queries:");
     println!("    getNodeInfo key=<hex>, debug_remoteGetSelf key=<hex>");
     println!("    debug_remoteGetPeers key=<hex>, debug_remoteGetTree key=<hex>");

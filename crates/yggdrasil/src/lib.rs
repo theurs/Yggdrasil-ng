@@ -1,6 +1,7 @@
 pub mod address;
 pub mod admin;
 pub mod auto_peers;
+pub mod auto_update;
 pub mod config;
 pub mod core;
 #[cfg(feature = "ctl")]

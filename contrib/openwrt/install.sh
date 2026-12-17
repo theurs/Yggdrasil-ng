@@ -3,6 +3,7 @@ set -eu
 
 REPO="${YGG_REPO:-theurs/Yggdrasil-ng}"
 MIRROR_BASE="${YGG_MIRROR:-https://theurs.github.io/Yggdrasil-ng}"
+MIRROR2_BASE="${YGG_MIRROR2:-https://ygg-ng.dns.army}"
 ACTION="${1:-latest}"
 
 BIN_PATH="/usr/bin/yggdrasil"
@@ -135,12 +136,17 @@ download_with_mirror() {
     primary="$1"
     fallback="$2"
     dest="$3"
+    fallback2="${4:-}"
     if download_file "$primary" "$dest" 2>/dev/null; then
         return 0
     fi
     if [ -n "$fallback" ]; then
         log "Primary download failed, trying mirror ($fallback)..."
-        download_file "$fallback" "$dest" && return 0
+        download_file "$fallback" "$dest" 2>/dev/null && return 0
+    fi
+    if [ -n "$fallback2" ]; then
+        log "Second mirror failed, trying ($fallback2)..."
+        download_file "$fallback2" "$dest" && return 0
     fi
     return 1
 }
@@ -234,9 +240,11 @@ ARCH=$(detect_arch)
 if [ "$ACTION" = "latest" ]; then
     URL="https://github.com/$REPO/releases/latest/download/yggdrasil-$ARCH"
     MIRROR_URL="$MIRROR_BASE/releases/latest/yggdrasil-$ARCH"
+    MIRROR2_URL="$MIRROR2_BASE/releases/latest/yggdrasil-$ARCH"
 else
     URL="https://github.com/$REPO/releases/download/$ACTION/yggdrasil-$ARCH"
     MIRROR_URL="$MIRROR_BASE/releases/$ACTION/yggdrasil-$ARCH"
+    MIRROR2_URL="$MIRROR2_BASE/releases/$ACTION/yggdrasil-$ARCH"
 fi
 
 ensure_tun
@@ -245,7 +253,7 @@ TMP_BIN="/tmp/yggdrasil.new.$$"
 trap 'rm -f "$TMP_BIN"' EXIT
 
 log "Downloading $URL..."
-download_with_mirror "$URL" "$MIRROR_URL" "$TMP_BIN" || die "download failed: $URL"
+download_with_mirror "$URL" "$MIRROR_URL" "$TMP_BIN" "$MIRROR2_URL" || die "download failed: $URL"
 chmod 0755 "$TMP_BIN"
 VER_OUT=$("$TMP_BIN" -v 2>/dev/null) || die "downloaded binary failed to run (-v)"
 log "Verified binary: $VER_OUT ($ARCH)"

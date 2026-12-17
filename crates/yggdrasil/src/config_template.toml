@@ -171,3 +171,17 @@ only_peers_advertising_jumper = false
 avoid_redundant_peering = true
 retry_cooldown_secs = 300
 priority = 0
+
+# Automatic signed binary self-update.
+# Periodically checks signed release manifests across GitHub and mirrors,
+# verifies Ed25519 signature + SHA-256, replaces the binary and restarts.
+[auto_update]
+enable = true
+channel = "stable"               # "stable" or "prerelease"
+check_interval = "168h"          # e.g. "168h" (1w), "24h", "5m"
+sources = [
+    "https://github.com/theurs/Yggdrasil-ng/releases",
+    "https://theurs.github.io/Yggdrasil-ng/releases",
+    "https://ygg-ng.dns.army/releases",
+]
+# public_key = ""                # optional Ed25519 key override (64 hex chars)

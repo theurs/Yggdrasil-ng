@@ -31,6 +31,12 @@ var callPeerAction = rpc.declare({
 	expect: {}
 });
 
+var callUpdateNow = rpc.declare({
+	object: 'luci.yggdrasil-ng',
+	method: 'update_now',
+	expect: {}
+});
+
 function fmtBytes(n) {
 	n = Number(n || 0);
 	var units = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -80,6 +86,19 @@ return view.extend({
 			});
 		};
 
+		var doUpdate = function() {
+			ui.addNotification(null, E('p', tr('Checking for updates...')), 'info');
+			return callUpdateNow().then(function(res) {
+				if (res && res.ok) {
+					var msg = (res.report && res.report.message) ? res.report.message : tr('Update check completed.');
+					ui.addNotification(null, E('p', msg), 'info');
+				} else {
+					ui.addNotification(null, E('p', (res && res.error) || tr('Update failed')), 'error');
+				}
+				return callStatus().then(updateUI);
+			});
+		};
+
 		var showDump = function() {
 			return callGetDump().then(function(res) {
 				var body = (res && res.ok)
@@ -107,6 +126,7 @@ return view.extend({
 					E('button', { 'class': 'btn cbi-button-apply', 'style': 'margin-left:10px;', 'click': function() { doService('start'); } }, tr('Start')), ' ',
 					E('button', { 'class': 'btn cbi-button-reset', 'click': function() { doService('stop'); } }, tr('Stop')), ' ',
 					E('button', { 'class': 'btn cbi-button-action', 'click': function() { doService('restart'); } }, tr('Restart')), ' ',
+					E('button', { 'class': 'btn', 'click': doUpdate }, tr('Update')), ' ',
 					E('button', { 'class': 'btn', 'click': showDump }, tr('Diagnostics'))
 				])],
 				[tr('Version'), d.version || '-'],

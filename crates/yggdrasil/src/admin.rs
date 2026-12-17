@@ -198,7 +198,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "getdump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "update", "getdebug", "getdump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
         })),
 
         "getself" => {
@@ -586,6 +586,11 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
         }
 
         "getdump" => handle_get_dump(req, core).await,
+
+        "update" => {
+            let rep = core.trigger_update().await?;
+            Ok(serde_json::to_value(rep).unwrap_or_default())
+        }
 
         other => Err(format!(
             "unknown action '{}', try 'list' for help",

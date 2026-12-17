@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
 use ironwood::{Addr, AtomicU64, Config as IwConfig, EncryptedPacketConn, PacketConn};
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::address::{addr_for_key, subnet_for_key, Address, Subnet};
@@ -82,6 +82,10 @@ pub struct Core {
     /// after the adapter is created; `None` means there is no TUN.
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
     public_relays: ArcSwap<Vec<PublicRelayInfo>>,
+    update_tx: std::sync::Mutex<
+        Option<mpsc::Sender<oneshot::Sender<Result<crate::auto_update::UpdateReport, String>>>>,
+    >,
+    update_restart_tx: watch::Sender<bool>,
     external_ifaces_tx: watch::Sender<Vec<NetworkInterface>>,
     external_ifaces_rx: watch::Receiver<Vec<NetworkInterface>>,
 }
@@ -144,6 +148,7 @@ impl Core {
 
         // Create external interface watch channel (for Android multicast support)
         let (external_ifaces_tx, external_ifaces_rx) = watch::channel(Vec::new());
+        let (update_restart_tx, _) = watch::channel(false);
 
         let cancel = CancellationToken::new();
 
@@ -199,6 +204,8 @@ impl Core {
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
             public_relays: ArcSwap::from_pointee(Vec::new()),
+            update_tx: std::sync::Mutex::new(None),
+            update_restart_tx,
             external_ifaces_tx,
             external_ifaces_rx,
         });
@@ -582,6 +589,45 @@ impl Core {
     /// Read the current snapshot of shareable public relays.
     pub fn get_public_relays(&self) -> Vec<PublicRelayInfo> {
         (**self.public_relays.load()).clone()
+    }
+
+    pub(crate) fn set_update_tx(
+        &self,
+        tx: Option<mpsc::Sender<oneshot::Sender<Result<crate::auto_update::UpdateReport, String>>>>,
+    ) {
+        *self.update_tx.lock().unwrap() = tx;
+    }
+
+    pub fn update_restart_sender(&self) -> watch::Sender<bool> {
+        self.update_restart_tx.clone()
+    }
+
+    pub fn subscribe_update_restart(&self) -> watch::Receiver<bool> {
+        self.update_restart_tx.subscribe()
+    }
+
+    pub async fn trigger_update(&self) -> Result<crate::auto_update::UpdateReport, String> {
+        let tx = self.update_tx.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(reply_tx)
+                .await
+                .map_err(|_| "auto_update task stopped".to_string())?;
+            return reply_rx
+                .await
+                .map_err(|_| "auto_update reply dropped".to_string())?;
+        }
+
+        let cfg = self.config.load().auto_update.clone();
+        let rep = crate::auto_update::check_and_apply_once(&cfg, true).await?;
+        if rep.updated {
+            let rt = self.update_restart_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = rt.send(true);
+            });
+        }
+        Ok(rep)
     }
 
     /// Get link-level peer info merged with ironwood RTT/cost (for admin getPeers).
