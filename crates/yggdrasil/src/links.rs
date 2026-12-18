@@ -1602,25 +1602,29 @@ async fn dial_stream_measured(
                 .1
                 .peer_certificates()
                 .and_then(|certs| certs.first().cloned());
+            let ws_start = Instant::now();
             let ws = tokio::time::timeout(
                 UPGRADE_TIMEOUT,
                 ws::ws_client_handshake(Box::new(tls_stream), bare_host, port, path, remote_addr, peer_cert),
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
-            return Ok((Stream::Ws(ws), connect_rtt_ms));
+            let ws_rtt_ms = ws_start.elapsed().as_millis().max(1) as u64;
+            return Ok((Stream::Ws(ws), connect_rtt_ms.max(ws_rtt_ms)));
         }
         Ok((Stream::TlsClient(tls_stream), connect_rtt_ms))
     } else {
         #[cfg(feature = "ws")]
         if use_ws {
+            let ws_start = Instant::now();
             let ws = tokio::time::timeout(
                 UPGRADE_TIMEOUT,
                 ws::ws_client_handshake(Box::new(stream), bare_host, port, path, remote_addr, None),
             )
             .await
             .map_err(|_| "WebSocket handshake timed out".to_string())??;
-            return Ok((Stream::Ws(ws), connect_rtt_ms));
+            let ws_rtt_ms = ws_start.elapsed().as_millis().max(1) as u64;
+            return Ok((Stream::Ws(ws), connect_rtt_ms.max(ws_rtt_ms)));
         }
         Ok((Stream::Tcp(stream), connect_rtt_ms))
     }

@@ -57,7 +57,7 @@ const STABLE_SURPLUS_GRACE_SECS: f64 = 120.0;
 const OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_PROBE_LIMIT: usize = 6;
 const CACHE_FILENAME: &str = "auto_peers.json";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 /// Built-in fallback list of public peers (diverse regions and schemes).
 /// Used on cold start or when all remote peer list URLs are unreachable.

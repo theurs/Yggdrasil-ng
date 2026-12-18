@@ -501,6 +501,8 @@ async fn run_manager(
         Arc::new(Mutex::new(HashMap::new()));
     let attempt_in_progress: Arc<Mutex<HashSet<[u8; 32]>>> =
         Arc::new(Mutex::new(HashSet::new()));
+    let monitor_in_progress: Arc<Mutex<HashSet<[u8; 32]>>> =
+        Arc::new(Mutex::new(HashSet::new()));
     let session_cooldowns: Arc<Mutex<HashMap<[u8; 32], Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -991,7 +993,7 @@ async fn run_manager(
                     });
                 }
 
-                // 5. Continuous monitoring of active shortcuts.
+                // 5. Continuous monitoring of active shortcuts (spawned so pex_rx keeps receiving Pongs).
                 {
                     let keys_to_check: Vec<[u8; 32]> = active_shortcuts
                         .lock()
@@ -1007,17 +1009,31 @@ async fn run_manager(
                         .collect();
 
                     for peer_key in keys_to_check {
-                        monitor_one_shortcut(
-                            &core,
-                            peer_key,
-                            &active_shortcuts,
-                            &pending_pings,
-                            &cache,
-                            &cache_dirty,
-                            &session_cooldowns,
-                            &cancel,
-                        )
-                        .await;
+                        if !monitor_in_progress.lock().await.insert(peer_key) {
+                            continue;
+                        }
+                        let core_m = core.clone();
+                        let sc_m = active_shortcuts.clone();
+                        let pp_m = pending_pings.clone();
+                        let cache_m = cache.clone();
+                        let dirty_m = cache_dirty.clone();
+                        let cd_m = session_cooldowns.clone();
+                        let mip_m = monitor_in_progress.clone();
+                        let cancel_m = cancel.clone();
+                        tokio::spawn(async move {
+                            monitor_one_shortcut(
+                                &core_m,
+                                peer_key,
+                                &sc_m,
+                                &pp_m,
+                                &cache_m,
+                                &dirty_m,
+                                &cd_m,
+                                &cancel_m,
+                            )
+                            .await;
+                            mip_m.lock().await.remove(&peer_key);
+                        });
                     }
                 }
 
@@ -1453,6 +1469,13 @@ async fn try_optimize_session(
             teardown_shortcut(core, peer_key, old, cancel).await;
         }
         core.set_active_relay_rtt(peer_key, Some(actual_ms));
+        tracing::info!(
+            "PEX activated 1-hop relay to {} via {} (measured {}ms vs baseline {}ms)",
+            addr_for_key(&peer_key),
+            addr_for_key(&hop.key),
+            actual_ms,
+            baseline_ms
+        );
         active_shortcuts.lock().await.insert(
             peer_key,
             ActiveShortcut::DirectRelay {
@@ -1541,6 +1564,11 @@ async fn try_optimize_session(
     pending_circuit_acks.lock().await.remove(&flow_id);
 
     let Ok(Ok((true, last_cid))) = ack_res else {
+        tracing::debug!(
+            "PEX circuit setup for {} via {} failed/timed out awaiting CircuitAck",
+            addr_for_key(&peer_key),
+            addr_for_key(&first_hop)
+        );
         core.relay_circuits().remove(first_hop, cid_0);
         dial_cancel.cancel();
         session_cooldowns
@@ -1565,6 +1593,13 @@ async fn try_optimize_session(
     });
 
     if !ok {
+        tracing::debug!(
+            "PEX dropping {}-hop circuit for {} (measured {:?} vs baseline {}ms)",
+            nodes.len().saturating_sub(2),
+            addr_for_key(&peer_key),
+            actual,
+            baseline_ms
+        );
         core.relay_circuits().remove(first_hop, cid_0);
         if let Ok(b) = serde_json::to_vec(&PexMsg::CircuitClose {
             v: PEX_VERSION,
@@ -1827,7 +1862,7 @@ async fn monitor_one_shortcut(
     session_cooldowns: &Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     cancel: &CancellationToken,
 ) {
-    let ping_res = measure_pex_rtt(core, peer_key, pending_pings, false, PingRoute::Active).await;
+    let ping_res = measure_pex_rtt(core, peer_key, pending_pings, true, PingRoute::Active).await;
     let mut remove_sc = false;
     let mut drop_uri: Option<String> = None;
 
