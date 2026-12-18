@@ -727,7 +727,8 @@ impl Config {
     pub fn normalize_config_text(user_toml: &str) -> Result<String, NormalizeError> {
         use toml_edit::DocumentMut;
 
-        let mut user_doc: DocumentMut = user_toml.parse().map_err(NormalizeError::ParseUser)?;
+        let cleaned = repair_stuck_config_lines(user_toml);
+        let mut user_doc: DocumentMut = cleaned.parse().map_err(NormalizeError::ParseUser)?;
         // Strip the {{PRIVATE_KEY}} placeholder so absent user keys stay empty
         // (genconf is the path that mints keys; normalize must be deterministic).
         let template_text = CONFIG_TEMPLATE.replace("{{PRIVATE_KEY}}", "");
@@ -735,6 +736,7 @@ impl Config {
             template_text.parse().map_err(NormalizeError::ParseTemplate)?;
 
         merge_missing(user_doc.as_table_mut(), template_doc.as_table());
+        ensure_table_blank_lines(user_doc.as_table_mut());
         Ok(user_doc.to_string())
     }
 
@@ -867,18 +869,36 @@ pub enum NormalizeError {
 /// in a clone of the template entry (with its leading comment decor). For
 /// keys present on both sides as tables, recurse. Never overwrite the user's
 /// values, never delete unknown keys.
+fn clear_table_positions(item: &mut toml_edit::Item) {
+    match item {
+        toml_edit::Item::Table(tbl) => {
+            tbl.set_position(None);
+            for (_, v) in tbl.iter_mut() {
+                clear_table_positions(v);
+            }
+        }
+        toml_edit::Item::ArrayOfTables(aot) => {
+            for tbl in aot.iter_mut() {
+                tbl.set_position(None);
+                for (_, v) in tbl.iter_mut() {
+                    clear_table_positions(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn merge_missing(into: &mut toml_edit::Table, from: &toml_edit::Table) {
     for (key, template_item) in from.iter() {
         match into.get_mut(key) {
             None => {
                 let had_entries = !into.is_empty();
                 let mut item = template_item.clone();
+                clear_table_positions(&mut item);
                 if had_entries {
                     if let Some(tbl) = item.as_table_mut() {
-                        let prefix = tbl.decor().prefix().and_then(|s| s.as_str()).unwrap_or("").to_string();
-                        if !prefix.starts_with('\n') && !prefix.starts_with("\r\n") {
-                            tbl.decor_mut().set_prefix(format!("\n{prefix}"));
-                        }
+                        ensure_leading_blank_line(tbl.decor_mut());
                     }
                 }
                 into.insert(key, item);
@@ -897,6 +917,87 @@ fn merge_missing(into: &mut toml_edit::Table, from: &toml_edit::Table) {
                 }
                 // Arrays-of-tables and scalars: leave the user's choice alone.
             }
+        }
+    }
+}
+
+/// Remove misplaced commented template lines left behind by older templates
+/// (e.g. `# cache_file = ""` glued after `[jumper] priority = 0` or `# public_key = ""`
+/// glued before `[pex]`). Properly placed lines inside `[pex]` / `[auto_update]` are kept.
+fn repair_stuck_config_lines(input: &str) -> String {
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    let next_nonempty_starts_with = |start: usize, prefix: &str| -> bool {
+        lines[start..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .is_some_and(|l| l.starts_with(prefix))
+    };
+
+    let mut out = String::with_capacity(input.len());
+    let mut skipped_prev = false;
+
+    for (i, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let misplaced_cache = trimmed.starts_with("# cache_file = \"\"")
+            && trimmed.contains("empty = auto (next to auto_peers cache)")
+            && !next_nonempty_starts_with(i + 1, "max_hops");
+        let misplaced_pubkey = trimmed.starts_with("# public_key = \"\"")
+            && trimmed.contains("optional Ed25519 key override (64 hex chars)")
+            && !next_nonempty_starts_with(i + 1, "sources");
+
+        if misplaced_cache || misplaced_pubkey {
+            skipped_prev = true;
+            continue;
+        }
+
+        if skipped_prev
+            && trimmed.is_empty()
+            && (out.ends_with("\n\n") || out.ends_with("\r\n\r\n"))
+        {
+            skipped_prev = false;
+            continue;
+        }
+        skipped_prev = false;
+        out.push_str(line);
+    }
+
+    out
+}
+
+fn ensure_leading_blank_line(decor: &mut toml_edit::Decor) {
+    let prefix = decor.prefix().and_then(|s| s.as_str()).unwrap_or("");
+    if !prefix.starts_with('\n') && !prefix.starts_with("\r\n") {
+        decor.set_prefix(format!("\n{prefix}"));
+    }
+}
+
+/// Ensure every top-level section after the first serialized entry has a leading blank line.
+fn ensure_table_blank_lines(table: &mut toml_edit::Table) {
+    let has_root_values = table.iter().any(|(_, v)| v.is_value());
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+    let mut need_blank_line = has_root_values;
+    for key in keys {
+        match table.get_mut(&key) {
+            Some(toml_edit::Item::Table(tbl)) => {
+                if need_blank_line {
+                    ensure_leading_blank_line(tbl.decor_mut());
+                }
+                need_blank_line = true;
+            }
+            Some(toml_edit::Item::ArrayOfTables(aot)) => {
+                if need_blank_line {
+                    if let Some(first) = aot.get_mut(0) {
+                        ensure_leading_blank_line(first.decor_mut());
+                    }
+                }
+                need_blank_line = true;
+            }
+            _ => {}
         }
     }
 }
@@ -1534,11 +1635,43 @@ mod normalize_tests {
     fn normalize_keeps_commented_keys_inside_own_sections_with_blank_line_gap() {
         let user = "[jumper]\npriority = 0\n";
         let out = Config::normalize_config_text(user).unwrap();
-        assert!(!out.contains("priority = 0\n# cache_file"));
-        assert!(out.contains("priority = 0\n\n"));
-        let pex_pos = out.find("[pex]").unwrap();
-        let cache_pos = out.find("# cache_file = \"\"").unwrap();
-        let bw_pos = out.find("[bandwidth]").unwrap();
+        let norm = out.replace("\r\n", "\n");
+        assert!(!norm.contains("priority = 0\n# cache_file"));
+        assert!(norm.contains("retry_cooldown_secs = 300\n\n"));
+        let pex_pos = norm.find("[pex]").unwrap();
+        let cache_pos = norm.find("# empty = auto (next to auto_peers cache)").unwrap();
+        let bw_pos = norm.find("[bandwidth]").unwrap();
         assert!(cache_pos > pex_pos && cache_pos < bw_pos);
+    }
+
+    #[test]
+    fn normalize_repairs_previously_glued_template_comments() {
+        let broken = concat!(
+            "private_key = \"\"\n\n",
+            "[node_info]\n\n",
+            "[jumper]\n",
+            "enable = true\n",
+            "legacy_compat = true\n",
+            "listen_port = 4701\n",
+            "allow_ipv4 = true\n",
+            "allow_ipv6 = true\n",
+            "stun_servers = []\n",
+            "only_peers_advertising_jumper = false\n",
+            "avoid_redundant_peering = true\n",
+            "retry_cooldown_secs = 300\n",
+            "priority = 0\n",
+            "# cache_file = \"\"                # empty = auto (next to auto_peers cache)\n",
+            "# Bandwidth shaping/policing limits in Mbit/s (0 = unlimited).\n",
+            "[bandwidth]\n",
+            "enable = true\n",
+        );
+        let fixed = Config::normalize_config_text(broken).unwrap();
+        let fixed_lf = fixed.replace("\r\n", "\n");
+        assert!(!fixed_lf.contains("priority = 0\n# cache_file"));
+        assert!(
+            fixed_lf.contains("priority = 0\n\n# Bandwidth"),
+            "ACTUAL fixed_lf:\n{fixed_lf}"
+        );
+        assert_eq!(Config::normalize_config_text(&fixed).unwrap(), fixed);
     }
 }
