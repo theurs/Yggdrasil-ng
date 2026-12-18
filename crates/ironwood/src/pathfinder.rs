@@ -225,26 +225,41 @@ impl Pathfinder {
         _path_timeout: Duration,
     ) -> (bool, Option<super::traffic::TrafficPacket>) {
         if let Some(info) = self.paths.get_mut(&source) {
-            if notify_seq <= info.seq {
+            let waiting_rumor = if let Some(rumor) = self.rumors.get_mut(&xformed_source) {
+                let had_traffic = rumor.traffic.is_some();
+                if rumor
+                    .traffic
+                    .as_ref()
+                    .is_some_and(|t| t.payload.is_empty())
+                {
+                    rumor.traffic = None;
+                }
+                had_traffic
+            } else {
+                false
+            };
+
+            if notify_seq <= info.seq && !(waiting_rumor && info.seq > 0) {
                 return (false, None); // seq not strictly greater
             }
-            // Storm prevention: for a *working* path, don't reset if coords are unchanged.
-            // This avoids: working → lookup → same-path notify → reset timer → working …
-            // For a *broken* path we DO accept same coords with higher seq: the destination
-            // is at the same tree position, but routing might now succeed through different
-            // (non-zombie) intermediate peers.
-            if !info.broken && info.path == notify_path {
+            // Storm prevention: for a *working* signed path, don't reset if coords are unchanged,
+            // unless an active rumor (e.g. RWC looking up the key) is waiting on PathNotifyCallback.
+            // Unsigned learn_path_from_traffic entries (info.seq == 0) must always be superseded
+            // by a signed PathNotify so PathNotifyCallback can fire for upper layers.
+            if info.seq > 0 && !info.broken && info.path == notify_path && !waiting_rumor {
                 return (false, None); // working path, coords unchanged — nothing to update
             }
             let was_broken = info.broken;
             info.path = notify_path;
-            info.seq = notify_seq;
+            if notify_seq > info.seq {
+                info.seq = notify_seq;
+            }
             info.broken = false;
             info.last_refresh = Instant::now();
             if was_broken {
                 tracing::debug!(
                     "PathNotify: un-broke path to {:02x?} seq={} path={:?}",
-                    &source[..8], notify_seq, &info.path
+                    &source[..8], info.seq, &info.path
                 );
             }
             return (true, info.cached_traffic.take());
@@ -277,6 +292,13 @@ impl Pathfinder {
                 {
                     rumor.traffic.take()
                 } else {
+                    if rumor
+                        .traffic
+                        .as_ref()
+                        .is_some_and(|t| t.payload.is_empty())
+                    {
+                        rumor.traffic = None;
+                    }
                     None
                 }
             });
@@ -553,5 +575,33 @@ mod tests {
             pf.rumors[&xform].send_time.is_none(),
             "maintenance retry must not extend rumor lifetime"
         );
+    }
+
+    #[test]
+    fn signed_notify_supersedes_learned_path_even_with_same_coords() {
+        let crypto = make_crypto();
+        let mut pf = Pathfinder::new(&crypto);
+        let src = [7u8; 32];
+        let xform = [8u8; 32];
+        let partial = [9u8; 32];
+
+        // 1. Unsigned traffic (e.g. TYPE_SESSION_PROTO) populates paths with seq=0.
+        pf.learn_path_from_traffic(&src, &[1, 2, 3]);
+        assert_eq!(pf.paths[&src].seq, 0);
+
+        // 2. Upper layer issues SendLookup(partial_key) creating an empty-payload rumor.
+        pf.ensure_rumor(xform);
+        pf.cache_rumor_traffic(&xform, super::super::traffic::TrafficPacket::new([0u8; 32], partial, Vec::new()));
+
+        // 3. Signed PathNotify arrives with the exact same coords: must be accepted so
+        // PathNotifyCallback fires and seq is upgraded from 0.
+        let (accepted, _) = pf.accept_notify(src, xform, 100, vec![1, 2, 3], Duration::from_secs(60));
+        assert!(accepted, "signed PathNotify must supersede seq=0 learned path");
+        assert_eq!(pf.paths[&src].seq, 100);
+        assert!(pf.rumors[&xform].traffic.is_none(), "empty SendLookup rumor must be cleared");
+
+        // 4. Subsequent duplicate PathNotify with no waiting rumor is still throttled.
+        let (accepted2, _) = pf.accept_notify(src, xform, 101, vec![1, 2, 3], Duration::from_secs(60));
+        assert!(!accepted2, "working signed path with unchanged coords should still be deduplicated");
     }
 }

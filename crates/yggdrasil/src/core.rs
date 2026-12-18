@@ -530,6 +530,14 @@ impl Core {
     /// Handle one inbound protocol message. Runs on the dedicated proto task,
     /// off the traffic read path, so blocking here is harmless.
     async fn handle_inbound_proto(&self, from_key: [u8; 32], payload: &[u8]) {
+        let rwc = {
+            let slot = self.path_notify_slot.lock().unwrap();
+            slot.clone()
+        };
+        if let Some(rwc) = rwc {
+            rwc.update_key(from_key).await;
+        }
+
         // Each query below is a round-trip to the single router actor task, so
         // only ask for what this particular message will use.
         let needs = crate::proto::proto_needs(payload);
