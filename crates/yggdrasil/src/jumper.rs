@@ -1504,7 +1504,7 @@ async fn run_punch_and_bridge(
     let bridge_start = Instant::now();
     let bridge_cancel_check = bridge_cancel.clone();
     let res = links::handle_connection_cancellable(
-        LinkType::Ephemeral,
+        LinkType::DirectP2P,
         opts,
         Stream::Quic(qs),
         core,

@@ -294,6 +294,20 @@ impl EncryptedPacketConn {
             .handle_conn_with_datagrams(key, conn, prio, dgram)
             .await
     }
+
+    /// Accept a peer connection with optional datagrams and direct-only isolation.
+    pub async fn handle_conn_with_options(
+        &self,
+        key: Addr,
+        conn: Box<dyn crate::types::AsyncConn>,
+        prio: u8,
+        dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
+        direct_only: bool,
+    ) -> Result<()> {
+        self.inner
+            .handle_conn_with_options(key, conn, prio, dgram, direct_only)
+            .await
+    }
 }
 
 /// Background reader loop: reads from inner PacketConn, decrypts via sessions, delivers.

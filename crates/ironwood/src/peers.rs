@@ -52,6 +52,7 @@ pub(crate) struct PeerHandle {
     pub key: PublicKey,
     pub port: PeerPort,
     pub prio: u8,
+    pub direct_only: bool,
     pub order: u64,
     /// Channel for protocol-level frames only (announces, sig, bloom, keepalive).
     pub tx: mpsc::Sender<PeerMessage>,
@@ -71,6 +72,7 @@ impl PeerHandle {
             key: self.key,
             port: self.port,
             prio: self.prio,
+            direct_only: self.direct_only,
             order: self.order,
         }
     }
@@ -103,6 +105,7 @@ impl Peers {
         &mut self,
         key: PublicKey,
         prio: u8,
+        direct_only: bool,
         tx: mpsc::Sender<PeerMessage>,
         cancel: CancellationToken,
         pmtu: u64,
@@ -135,6 +138,7 @@ impl Peers {
             key,
             port,
             prio,
+            direct_only,
             order,
             tx,
             cancel,
@@ -152,6 +156,7 @@ impl Peers {
                 key,
                 port,
                 prio,
+                direct_only,
                 order,
                 tx: handle.tx.clone(),
                 cancel: handle.cancel.clone(),

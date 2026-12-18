@@ -128,6 +128,7 @@ pub(crate) struct PeerEntry {
     pub key: PublicKey,
     pub port: PeerPort,
     pub prio: u8,
+    pub direct_only: bool,
     pub order: u64,
 }
 
@@ -391,6 +392,9 @@ impl Router {
     fn update_ancestries(&mut self) {
         let peer_keys: Vec<PublicKey> = self.peers.keys().copied().collect();
         for pkey in peer_keys {
+            if !self.has_routable_peer(&pkey) {
+                continue;
+            }
             let anc = self.get_ancestry(&pkey);
             let old = self.ancs.get(&pkey);
             let diff = old.map_or(true, |o| o != &anc);
@@ -426,6 +430,9 @@ impl Router {
         for (peer_key, bloom) in to_send {
             if let Some(peers) = self.peers.get(&peer_key) {
                 for (_, entry) in peers {
+                    if entry.direct_only {
+                        continue;
+                    }
                     actions.push(RouterAction::SendBloom {
                         peer_id: entry.id,
                         bloom: bloom.clone(),
@@ -445,14 +452,20 @@ impl Router {
         let mut actions = Vec::new();
         let key = entry.key;
         let peer_id = entry.id;
+        let direct_only = entry.direct_only;
+        let had_routable = self.has_routable_peer(&key);
 
         if !self.peers.contains_key(&key) {
             self.peers.insert(key, HashMap::default());
             self.sent.insert(key, HashSet::default());
             self.ports.insert(entry.port, key);
-            self.blooms.add_info(key);
-        } else {
-            // Send already-sent announcements to new connection
+        }
+
+        if !direct_only {
+            if !had_routable {
+                self.blooms.add_info(key);
+            }
+            // Send already-sent announcements to new routable connection
             if let Some(sent_keys) = self.sent.get(&key) {
                 let sent_keys: Vec<PublicKey> = sent_keys.iter().copied().collect();
                 for k in sent_keys {
@@ -486,12 +499,14 @@ impl Router {
             },
         });
 
-        // Send bloom
-        if let Some(bloom) = self.blooms.get_send_bloom(&key) {
-            actions.push(RouterAction::SendBloom {
-                peer_id,
-                bloom,
-            });
+        // Send bloom (routable peers only)
+        if !direct_only {
+            if let Some(bloom) = self.blooms.get_send_bloom(&key) {
+                actions.push(RouterAction::SendBloom {
+                    peer_id,
+                    bloom,
+                });
+            }
         }
 
         actions
@@ -517,10 +532,16 @@ impl Router {
                 self.cache.remove(&key);
                 self.blooms.remove_info(&key);
                 self.relay_pins.retain(|_, pin| pin.relay != key);
+            } else if !peers.values().any(|e| !e.direct_only) {
+                self.blooms.remove_info(&key);
+                self.ancs.remove(&key);
             } else {
-                // Resend bloom to remaining peers
+                // Resend bloom to remaining routable peers
                 if let Some(bloom) = self.blooms.get_send_bloom(&key) {
                     for (_, entry) in peers.iter() {
+                        if entry.direct_only {
+                            continue;
+                        }
                         actions.push(RouterAction::SendBloom {
                             peer_id: entry.id,
                             bloom: bloom.clone(),
@@ -682,6 +703,14 @@ impl Router {
     /// Handle an announcement from a peer.
     pub fn handle_announce(&mut self,peer_id: PeerId, peer_key: &PublicKey, ann: &RouterAnnounce) -> Vec<RouterAction> {
         self.counters.announce_in.fetch_add(1, Ordering::Relaxed);
+        if self
+            .peers
+            .get(peer_key)
+            .and_then(|m| m.get(&peer_id))
+            .is_some_and(|e| e.direct_only)
+        {
+            return Vec::new();
+        }
         let mut actions = Vec::new();
 
         if self.update(ann) {
@@ -775,13 +804,16 @@ impl Router {
         let self_info_parent = self.infos.get(&self_key).map(|i| i.parent).unwrap_or(self_key);
 
         // Check current parent
-        if self.peers.contains_key(&self_info_parent) {
+        if self.has_routable_peer(&self_info_parent) {
             let (root, dists, valid) = self.get_root_and_dists(&self_key);
             // Only retain the current path when it reaches a confirmed root.
             if valid && root < best_root {
                 let mut cost = u64::MAX;
                 if let Some(peers) = self.peers.get(&self_info_parent) {
                     for (_, entry) in peers {
+                        if entry.direct_only {
+                            continue;
+                        }
                         let dist_to_root = dists.get(&root).copied().unwrap_or(u64::MAX);
                         let c = dist_to_root.saturating_mul(self.get_cost(entry.id));
                         if c < cost {
@@ -798,7 +830,7 @@ impl Router {
         // Check all peers with responses
         let response_keys: Vec<PublicKey> = self.responses.keys().copied().collect();
         for pk in response_keys {
-            if !self.infos.contains_key(&pk) {
+            if !self.has_routable_peer(&pk) || !self.infos.contains_key(&pk) {
                 continue;
             }
             let (p_root, p_dists, valid) = self.get_root_and_dists(&pk);
@@ -812,6 +844,9 @@ impl Router {
             let mut cost = u64::MAX;
             if let Some(peers) = self.peers.get(&pk) {
                 for (_, entry) in peers {
+                    if entry.direct_only {
+                        continue;
+                    }
                     // +1 for the hop to the peer, otherwise a root peer always costs 0.
                     let dist_to_root = p_dists.get(&p_root).map_or(u64::MAX, |d| d + 1);
                     let c = dist_to_root.saturating_mul(self.get_cost(entry.id));
@@ -932,6 +967,9 @@ impl Router {
 
         let peer_keys: Vec<PublicKey> = self.sent.keys().copied().collect();
         for peer_key in peer_keys {
+            if !self.has_routable_peer(&peer_key) {
+                continue;
+            }
             let peer_anc = self.get_ancestry(&peer_key);
 
             let mut to_send = Vec::new();
@@ -956,9 +994,12 @@ impl Router {
                 .filter_map(|k| self.infos.get(k).map(|info| info.get_announce(*k).to_wire()))
                 .collect();
 
-            // Send to all peer connections
+            // Send to all routable peer connections
             if let Some(peers) = self.peers.get(&peer_key) {
                 for (_, entry) in peers {
+                    if entry.direct_only {
+                        continue;
+                    }
                     for ann in &anns {
                         tracing::debug!(
                             "Sending announce to peer {:?}: key={:?} parent={:?} seq={}",
@@ -1104,7 +1145,9 @@ impl Router {
             if dist < best_dist {
                 if let Some(peers) = self.peers.get(k) {
                     for (_, entry) in peers {
-                        candidates.push(entry.clone());
+                        if !entry.direct_only {
+                            candidates.push(entry.clone());
+                        }
                     }
                 }
             }
@@ -1258,7 +1301,7 @@ impl Router {
     pub fn route_traffic(&mut self, mut tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
         if tr.dest != self.crypto.public_key && !tr.payload.is_empty() {
             if let Some(relay_key) = self.active_relay_pin(&tr.source, &tr.dest) {
-                if let Some(peer_id) = self.best_peer_for_key(&relay_key) {
+                if let Some(peer_id) = self.best_routable_peer_for_key(&relay_key) {
                     tr.watermark = u64::MAX;
                     return vec![RouterAction::SendTraffic {
                         peer_id,
@@ -1347,7 +1390,7 @@ impl Router {
         let targets = self.blooms.get_multicast_targets(from_key, &lookup.dest, &self.bloom_transform);
         tracing::debug!("Lookup multicast to {} targets", targets.len());
         for target_key in targets {
-            if let Some(peer_id) = self.best_peer_for_key(&target_key) {
+            if let Some(peer_id) = self.best_routable_peer_for_key(&target_key) {
                 actions.push(RouterAction::SendPathLookup {
                     peer_id,
                     lookup: lookup.clone(),
@@ -1577,11 +1620,27 @@ impl Router {
         None
     }
 
+    fn has_routable_peer(&self, key: &PublicKey) -> bool {
+        self.peers
+            .get(key)
+            .is_some_and(|peers| peers.values().any(|e| !e.direct_only))
+    }
+
+    fn best_routable_peer_for_key(&self, key: &PublicKey) -> Option<PeerId> {
+        self.peers.get(key).and_then(|peers| {
+            peers
+                .values()
+                .filter(|e| !e.direct_only)
+                .min_by_key(|e| e.prio)
+                .map(|e| e.id)
+        })
+    }
+
     fn best_peer_for_key(&self, key: &PublicKey) -> Option<PeerId> {
         self.peers.get(key).and_then(|peers| {
             peers
                 .values()
-                .min_by_key(|e| e.prio)
+                .min_by_key(|e| (e.prio, !e.direct_only))
                 .map(|e| e.id)
         })
     }
@@ -1723,6 +1782,7 @@ mod tests {
             key,
             port: id as PeerPort,
             prio: 0,
+            direct_only: false,
             order: id,
         });
         id
@@ -1828,7 +1888,7 @@ mod tests {
     /// Make `key` a directly connected peer with the given link latency and a
     /// pending response, i.e. a parent candidate for select_parent.
     fn set_candidate(router: &mut Router, key: PublicKey, id: PeerId, lag_ms: u64) {
-        let entry = PeerEntry { id, key, port: id as PeerPort, prio: 0, order: id };
+        let entry = PeerEntry { id, key, port: id as PeerPort, prio: 0, direct_only: false, order: id };
         router.peers.entry(key).or_default().insert(id, entry);
         router.lags.insert(id, Duration::from_millis(lag_ms));
         router
@@ -1894,10 +1954,67 @@ mod tests {
         set_info(&mut router, parent, unknown);
         router.peers.entry(parent).or_default().insert(
             1,
-            PeerEntry { id: 1, key: parent, port: 1, prio: 0, order: 1 },
+            PeerEntry { id: 1, key: parent, port: 1, prio: 0, direct_only: false, order: 1 },
         );
 
         assert_eq!(router.select_parent(), (self_key, self_key));
+    }
+
+    #[test]
+    fn direct_only_peer_isolated_from_tree_bloom_and_transit() {
+        let keys = sorted_keys(4);
+        let root = pub_key(&keys[0]);
+        let direct_peer = pub_key(&keys[1]);
+        let dest = pub_key(&keys[2]);
+        let mut router = Router::new(Crypto::new(keys[3].clone()), &crate::config::Config::default());
+        let self_key = router.crypto.public_key;
+
+        set_info(&mut router, root, root);
+        set_info(&mut router, direct_peer, root);
+        router.infos.get_mut(&direct_peer).unwrap().port = 1;
+        set_info(&mut router, dest, direct_peer);
+        router.infos.get_mut(&dest).unwrap().port = 2;
+        set_info(&mut router, self_key, self_key);
+
+        let add_actions = router.add_peer(PeerEntry {
+            id: 99,
+            key: direct_peer,
+            port: 99,
+            prio: 0,
+            direct_only: true,
+            order: 1,
+        });
+        assert!(
+            !add_actions
+                .iter()
+                .any(|a| matches!(a, RouterAction::SendBloom { .. } | RouterAction::SendAnnounce { .. })),
+            "direct_only peer must not receive blooms or announces"
+        );
+        assert!(!router.blooms.blooms.contains_key(&direct_peer));
+
+        router.lags.insert(99, Duration::from_millis(1));
+        router
+            .responses
+            .insert(direct_peer, SigResState { seq: 1, nonce: 0, port: 0, psig: [0u8; 64] });
+        assert_eq!(
+            router.select_parent(),
+            (self_key, self_key),
+            "direct_only peer must not be chosen as tree parent"
+        );
+
+        let mut wm = u64::MAX;
+        assert_eq!(
+            router.lookup(&[1, 2], &mut wm),
+            None,
+            "direct_only peer must not be used for transit routing"
+        );
+
+        let direct_pkt = crate::traffic::TrafficPacket::new(self_key, direct_peer, vec![1, 2, 3]);
+        let send_actions = router.send_traffic(direct_pkt);
+        assert!(matches!(
+            send_actions.as_slice(),
+            [RouterAction::SendTraffic { peer_id: 99, .. }]
+        ));
     }
 
     #[test]

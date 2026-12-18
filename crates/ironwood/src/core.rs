@@ -926,6 +926,20 @@ impl PacketConnImpl {
         prio: u8,
         dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
     ) -> Result<()> {
+        self.handle_conn_with_options(key, conn, prio, dgram, false)
+            .await
+    }
+
+    /// Accept a peer connection with optional datagrams and direct-only isolation
+    /// (skips spanning tree parent selection, bloom/announces, and transit routing).
+    pub async fn handle_conn_with_options(
+        &self,
+        key: Addr,
+        conn: Box<dyn AsyncConn>,
+        prio: u8,
+        dgram: Option<Arc<dyn crate::types::DatagramChannel>>,
+        direct_only: bool,
+    ) -> Result<()> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(Error::Closed);
         }
@@ -951,6 +965,7 @@ impl PacketConnImpl {
             peers.allocate_peer(
                 peer_key,
                 prio,
+                direct_only,
                 writer_tx.clone(),
                 peer_cancel.clone(),
                 self.config.peer_max_message_size,

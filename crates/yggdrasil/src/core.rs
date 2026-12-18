@@ -661,8 +661,21 @@ impl Core {
         priority: u8,
         dgram: Option<Arc<dyn ironwood::DatagramChannel>>,
     ) -> Result<(), ironwood::Error> {
+        self.handle_conn_with_options(key, conn, priority, dgram, false)
+            .await
+    }
+
+    /// Handle a new peer connection with optional datagrams and direct-only isolation.
+    pub async fn handle_conn_with_options(
+        &self,
+        key: [u8; 32],
+        conn: Box<dyn ironwood::types::AsyncConn>,
+        priority: u8,
+        dgram: Option<Arc<dyn ironwood::DatagramChannel>>,
+        direct_only: bool,
+    ) -> Result<(), ironwood::Error> {
         self.inner
-            .handle_conn_with_datagrams(Addr(key), conn, priority, dgram)
+            .handle_conn_with_options(Addr(key), conn, priority, dgram, direct_only)
             .await
     }
 

@@ -184,6 +184,7 @@ const FAILED_ATTEMPT_WINDOW: Duration = Duration::from_secs(60); // Track failur
 pub enum LinkType {
     Persistent,
     Ephemeral,
+    DirectP2P,
     Incoming,
 }
 
@@ -1395,7 +1396,8 @@ pub(crate) async fn handle_connection_cancellable(
 
     // Register in active links (rejects duplicate key+direction)
     let inbound = link_type == LinkType::Incoming;
-    let ephemeral = link_type == LinkType::Ephemeral;
+    let ephemeral = matches!(link_type, LinkType::Ephemeral | LinkType::DirectP2P);
+    let direct_only = link_type == LinkType::DirectP2P;
     let (conn_id, rx_counter, tx_counter, conn_cancel) = match active
         .register(uri.to_string(), inbound, ephemeral, remote_meta.public_key, priority)
         .await
@@ -1430,7 +1432,7 @@ pub(crate) async fn handle_connection_cancellable(
                 None => std::future::pending::<()>().await,
             }
         } => Err("temporarily paused".to_string()),
-        res = core.handle_conn_with_datagrams(remote_meta.public_key, Box::new(counting_stream), priority, dgram) => {
+        res = core.handle_conn_with_options(remote_meta.public_key, Box::new(counting_stream), priority, dgram, direct_only) => {
             res.map_err(|e| format!("ironwood: {}", e))
         }
     };
