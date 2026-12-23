@@ -183,6 +183,9 @@ yggdrasil getTree
 - `getLookup key=<hex>` - Show cached lookup for a key
 - `forceLookup key=<hex>` - Force a new path lookup
 
+*Diagnostics:*
+- `dump [file=<PATH>] [sample_ms=<MS>]` - Write CPU/state diagnostic JSON dump
+
 By default, control commands connect to `tcp://localhost:9001`. You can specify a different address:
 
 ```bash
