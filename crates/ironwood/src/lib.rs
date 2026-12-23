@@ -1,6 +1,7 @@
 pub mod types;
 pub mod config;
 pub mod core;
+pub mod diag;
 
 pub(crate) mod crypto;
 pub(crate) mod wire;

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
@@ -39,10 +40,17 @@ pub struct Core {
     pub(crate) tls_server_config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
     pub(crate) tls_client_config: Arc<RwLock<Arc<rustls::ClientConfig>>>,
     pub(crate) tls_cert_expiry: Arc<RwLock<time::OffsetDateTime>>,
-    proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
+    pub(crate) proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
     /// Queue of inbound protocol messages, drained by a dedicated task so that
     /// handling them never blocks the traffic read path.
-    proto_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    pub(crate) proto_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    pub(crate) core_read_empty: AtomicU64,
+    pub(crate) core_read_traffic: AtomicU64,
+    pub(crate) core_read_proto: AtomicU64,
+    pub(crate) core_read_other: AtomicU64,
+    pub(crate) proto_in_dropped: AtomicU64,
+    pub(crate) proto_in_handled: AtomicU64,
+    pub(crate) core_write_traffic: AtomicU64,
     pub(crate) multicast: Mutex<Option<Arc<Multicast>>>,
     /// Name and MTU of the TUN interface, as assigned by the OS. Filled in
     /// after the adapter is created; `None` means there is no TUN.
@@ -146,6 +154,13 @@ impl Core {
             tls_cert_expiry,
             proto_tx,
             proto_in_tx,
+            core_read_empty: AtomicU64::new(0),
+            core_read_traffic: AtomicU64::new(0),
+            core_read_proto: AtomicU64::new(0),
+            core_read_other: AtomicU64::new(0),
+            proto_in_dropped: AtomicU64::new(0),
+            proto_in_handled: AtomicU64::new(0),
+            core_write_traffic: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
             external_ifaces_tx,
@@ -190,14 +205,17 @@ impl Core {
         loop {
             let (n, addr) = self.inner.read_from(buf).await?;
             if n == 0 {
+                self.core_read_empty.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             tracing::debug!("Core read: {n} bytes with {} from {}", buf[0], &addr);
             match buf[0] {
                 TYPE_SESSION_TRAFFIC => {
+                    self.core_read_traffic.fetch_add(1, Ordering::Relaxed);
                     return Ok((1..n, addr));
                 }
                 TYPE_SESSION_PROTO => {
+                    self.core_read_proto.fetch_add(1, Ordering::Relaxed);
                     // Hand the message off to the proto task. This must never
                     // block: proto handling talks to the router actor and can
                     // wait on session setup, while this loop is the only source
@@ -208,6 +226,7 @@ impl Core {
                         .try_send((addr.0, buf[1..n].to_vec()))
                         .is_err()
                     {
+                        self.proto_in_dropped.fetch_add(1, Ordering::Relaxed);
                         tracing::debug!("proto queue full, dropping message from {}", &addr);
                     }
 
@@ -215,6 +234,7 @@ impl Core {
                     continue;
                 }
                 _ => {
+                    self.core_read_other.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -224,6 +244,7 @@ impl Core {
     /// Handle one inbound protocol message. Runs on the dedicated proto task,
     /// off the traffic read path, so blocking here is harmless.
     async fn handle_inbound_proto(&self, from_key: [u8; 32], payload: &[u8]) {
+        self.proto_in_handled.fetch_add(1, Ordering::Relaxed);
         // Each query below is a round-trip to the single router actor task, so
         // only ask for what this particular message will use.
         let needs = crate::proto::proto_needs(payload);
@@ -261,6 +282,7 @@ impl Core {
 
     /// Write a traffic packet to ironwood, prepending the session type byte.
     pub async fn write_to(&self, buf: &[u8], addr: &Addr) -> Result<usize, ironwood::Error> {
+        self.core_write_traffic.fetch_add(1, Ordering::Relaxed);
         let mut payload = Vec::with_capacity(1 + buf.len());
         payload.push(TYPE_SESSION_TRAFFIC);
         payload.extend_from_slice(buf);

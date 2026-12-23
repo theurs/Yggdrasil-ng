@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crypto_box::SalsaBox;
 
 use crate::crypto::{Crypto, PublicKey};
+use crate::diag::{inc, EncryptedCountersRaw, EncryptedDiag};
 use crate::types::Error;
 use crate::wire;
 
@@ -416,35 +417,38 @@ impl SessionInfo {
     }
 
     /// Phase 3 of split recv: update nonce, maybe ratchet, update stats.
-    pub fn recv_finalize(&mut self, snap: &RecvSnapshot, inner_key: [u8; 32], payload_len: u64) {
+    /// Returns true if a ratchet occurred.
+    pub fn recv_finalize(&mut self, snap: &RecvSnapshot, inner_key: [u8; 32], payload_len: u64) -> bool {
         // If a ratchet occurred between snapshot and finalize, the key epochs shifted.
         // The decrypted data is still valid, but we must not update nonces for a stale epoch.
         if self.remote_key_seq != snap.remote_key_seq {
             self.rx += payload_len;
             self.last_activity = Instant::now();
-            return;
+            return false;
         }
 
-        match snap.case {
+        let ratcheted = match snap.case {
             DecryptCase::CurrentToRecv => {
                 self.recv_nonce = snap.nonce;
+                false
             }
             DecryptCase::NextToSend => {
                 self.next_send_nonce = snap.nonce;
-                self.maybe_ratchet_on_recv(inner_key, snap.nonce);
+                self.maybe_ratchet_on_recv(inner_key, snap.nonce)
             }
             DecryptCase::NextToRecv => {
                 self.next_recv_nonce = snap.nonce;
-                self.maybe_ratchet_on_recv(inner_key, snap.nonce);
+                self.maybe_ratchet_on_recv(inner_key, snap.nonce)
             }
-        }
+        };
 
         self.rx += payload_len;
         self.last_activity = Instant::now();
+        ratcheted
     }
 
     /// Possibly ratchet keys when receiving from remote's "next" key.
-    fn maybe_ratchet_on_recv(&mut self, inner_key: CurvePublicKey, nonce: u64) {
+    fn maybe_ratchet_on_recv(&mut self, inner_key: CurvePublicKey, nonce: u64) -> bool {
         let should_rotate = self
             .rotated
             .map_or(true, |t| t.elapsed() > Duration::from_secs(60));
@@ -468,7 +472,9 @@ impl SessionInfo {
 
             self.fix_shared(nonce, 0);
             self.rotated = Some(Instant::now());
+            return true;
         }
+        false
     }
 
     /// Check if the session has timed out.
@@ -592,15 +598,32 @@ pub(crate) struct ConcurrentSessionManager {
     /// into every handshake signature so sessions only form between peers that
     /// share the same password.
     group_auth: GroupAuth,
+    counters: Arc<EncryptedCountersRaw>,
 }
 
 impl ConcurrentSessionManager {
-    pub fn new(group_auth: GroupAuth) -> Self {
+    pub fn new(group_auth: GroupAuth, counters: Arc<EncryptedCountersRaw>) -> Self {
         Self {
             sessions: std::sync::RwLock::new(HashMap::default()),
             buffers: std::sync::Mutex::new(HashMap::default()),
             group_auth,
+            counters,
         }
+    }
+
+    pub fn diag_stats(&self) -> EncryptedDiag {
+        let (sessions_locked, sessions_len) = match self.sessions.try_read() {
+            Ok(m) => (false, Some(m.len())),
+            Err(std::sync::TryLockError::Poisoned(e)) => (false, Some(e.into_inner().len())),
+            Err(std::sync::TryLockError::WouldBlock) => (true, None),
+        };
+        let (buffers_locked, buffers_len) = match self.buffers.try_lock() {
+            Ok(m) => (false, Some(m.len())),
+            Err(std::sync::TryLockError::Poisoned(e)) => (false, Some(e.into_inner().len())),
+            Err(std::sync::TryLockError::WouldBlock) => (true, None),
+        };
+        self.counters
+            .snapshot(sessions_locked, sessions_len, buffers_locked, buffers_len)
     }
 
     /// Dispatch incoming data by message type (no locking at this level).
@@ -616,23 +639,38 @@ impl ConcurrentSessionManager {
         }
 
         match data[0] {
-            SESSION_TYPE_DUMMY => Vec::new(),
+            SESSION_TYPE_DUMMY => {
+                inc(&self.counters.rx_dummy);
+                Vec::new()
+            }
             SESSION_TYPE_INIT => {
+                inc(&self.counters.rx_init);
                 match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
                     Ok(init) => self.handle_init(from, &init, our_ed_priv),
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        inc(&self.counters.init_decrypt_err);
+                        Vec::new()
+                    }
                 }
             }
             SESSION_TYPE_ACK => {
+                inc(&self.counters.rx_ack);
                 match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
                     Ok(ack) => self.handle_ack(from, &ack, our_ed_priv),
-                    Err(_) => Vec::new(),
+                    Err(_) => {
+                        inc(&self.counters.ack_decrypt_err);
+                        Vec::new()
+                    }
                 }
             }
             SESSION_TYPE_TRAFFIC => {
+                inc(&self.counters.rx_traffic);
                 self.handle_traffic(from, data, our_ed_priv)
             }
-            _ => Vec::new(),
+            _ => {
+                inc(&self.counters.rx_unknown);
+                Vec::new()
+            }
         }
     }
 
@@ -645,6 +683,7 @@ impl ConcurrentSessionManager {
         };
 
         let Some(session_arc) = session_arc else {
+            inc(&self.counters.traffic_no_session);
             tracing::debug!("encrypted: no session for {:?}, sending throwaway Init", hex::encode(&from[..4]));
             let (current_pub, _) = new_box_keys();
             let (next_pub, _) = new_box_keys();
@@ -661,13 +700,17 @@ impl ConcurrentSessionManager {
             match info.recv_snapshot(data) {
                 Ok(snap) => snap,
                 Err(RecvSnapshotError::SendInit { send_pub, next_pub, local_key_seq }) => {
+                    inc(&self.counters.traffic_snapshot_send_init);
                     let init = SessionInit::new(&send_pub, &next_pub, local_key_seq);
                     return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
                         Ok(data) => vec![OutAction::SendToInner { dest: *from, data }],
                         Err(_) => Vec::new(),
                     };
                 }
-                Err(RecvSnapshotError::Drop) => return Vec::new(),
+                Err(RecvSnapshotError::Drop) => {
+                    inc(&self.counters.traffic_snapshot_drop);
+                    return Vec::new();
+                }
             }
         };
 
@@ -675,6 +718,7 @@ impl ConcurrentSessionManager {
         let (payload, inner_key) = match decrypt_outside_lock(&snap, data) {
             Ok(result) => result,
             Err(RecvAction::SendInit) => {
+                inc(&self.counters.traffic_decrypt_err);
                 let info = session_arc.lock().unwrap();
                 let init = SessionInit::new(&info.send_pub, &info.next_pub, info.local_key_seq);
                 return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
@@ -682,13 +726,18 @@ impl ConcurrentSessionManager {
                     Err(_) => Vec::new(),
                 };
             }
-            Err(RecvAction::Drop) => return Vec::new(),
+            Err(RecvAction::Drop) => {
+                inc(&self.counters.traffic_decrypt_drop);
+                return Vec::new();
+            }
         };
 
         // Phase 3: finalize under lock
         {
             let mut info = session_arc.lock().unwrap();
-            info.recv_finalize(&snap, inner_key, payload.len() as u64);
+            if info.recv_finalize(&snap, inner_key, payload.len() as u64) {
+                inc(&self.counters.ratchets);
+            }
         }
 
         vec![OutAction::Deliver {
@@ -1090,8 +1139,8 @@ mod tests {
         let (priv_a, pub_a, curve_priv_a) = make_keys();
         let (priv_b, pub_b, curve_priv_b) = make_keys();
 
-        let mgr_a = ConcurrentSessionManager::new(GroupAuth::default());
-        let mgr_b = ConcurrentSessionManager::new(GroupAuth::default());
+        let mgr_a = ConcurrentSessionManager::new(GroupAuth::default(), Arc::new(EncryptedCountersRaw::default()));
+        let mgr_b = ConcurrentSessionManager::new(GroupAuth::default(), Arc::new(EncryptedCountersRaw::default()));
 
         // A writes to B (triggers buffer + init)
         let actions = mgr_a.write_to(&pub_b, b"hello from A", &priv_a);
@@ -1137,8 +1186,8 @@ mod tests {
         let (priv_a, pub_a, curve_priv_a) = make_keys();
         let (priv_b, pub_b, curve_priv_b) = make_keys();
 
-        let mgr_a = ConcurrentSessionManager::new(GroupAuth::default());
-        let mgr_b = ConcurrentSessionManager::new(GroupAuth::default());
+        let mgr_a = ConcurrentSessionManager::new(GroupAuth::default(), Arc::new(EncryptedCountersRaw::default()));
+        let mgr_b = ConcurrentSessionManager::new(GroupAuth::default(), Arc::new(EncryptedCountersRaw::default()));
 
         // Establish session: A→B init, B→A ack
         let a_actions = mgr_a.write_to(&pub_b, b"msg1", &priv_a);

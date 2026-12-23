@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::bloom::BloomFilter;
 use crate::config::Config;
 use crate::crypto::{Crypto, PublicKey};
+use crate::diag::{add, inc, DiagCounters, IronwoodDiag};
 use crate::peers::{
     dispatch_actions, peer_reader, peer_writer, LastWrite, PeerMessage, Peers, ReadDeadline, SigReqSent,
 };
@@ -147,6 +148,7 @@ pub(crate) enum RouterMsg {
 #[derive(Clone)]
 pub(crate) struct RouterHandle {
     tx: mpsc::Sender<RouterMsg>,
+    diag: Arc<DiagCounters>,
 }
 
 impl RouterHandle {
@@ -156,6 +158,7 @@ impl RouterHandle {
         match self.tx.try_send(msg) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(msg)) => {
+                inc(&self.diag.router_send_overflow_spawns);
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     let _ = tx.send(msg).await;
@@ -163,6 +166,11 @@ impl RouterHandle {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
+    }
+
+    pub fn chan_usage(&self) -> (usize, usize) {
+        let max = self.tx.max_capacity();
+        (max.saturating_sub(self.tx.capacity()), max)
     }
 
     /// Blocking send: wait until the message is enqueued.
@@ -202,6 +210,29 @@ impl RouterHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.tx.send(RouterMsg::TreeCoordinates { reply: tx }).await;
         rx.await.unwrap_or_default()
+    }
+
+    pub async fn query_debug_snapshot_timeout(
+        &self,
+        delivery_queue_bytes: u64,
+        timeout: Duration,
+    ) -> Option<DebugSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        let send_res = tokio::time::timeout(
+            timeout,
+            self.tx.send(RouterMsg::GetDebugSnapshot {
+                delivery_queue_bytes,
+                reply: tx,
+            }),
+        )
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
+            return None;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(snap)) => Some(snap),
+            _ => None,
+        }
     }
 
     pub async fn query_debug_snapshot(&self, delivery_queue_bytes: u64) -> DebugSnapshot {
@@ -262,6 +293,35 @@ impl RouterHandle {
 /// The router actor: owns the Router exclusively, processes messages from
 /// the channel, runs periodic maintenance, and dispatches resulting actions.
 /// Replaces both the old `Arc<Mutex<Router>>` and `maintenance_loop`.
+fn record_router_msg(diag: &DiagCounters, msg: &RouterMsg) {
+    inc(&diag.router_msgs_total);
+    let m = &diag.router_msgs;
+    match msg {
+        RouterMsg::AddPeer { .. } => inc(&m.add_peer),
+        RouterMsg::RemovePeer { .. } => inc(&m.remove_peer),
+        RouterMsg::HandleRequest { .. } => inc(&m.handle_request),
+        RouterMsg::HandleResponse { .. } => inc(&m.handle_response),
+        RouterMsg::HandleAnnounce { .. } => inc(&m.handle_announce),
+        RouterMsg::HandleBloom { .. } => inc(&m.handle_bloom),
+        RouterMsg::HandleTraffic { .. } => inc(&m.handle_traffic),
+        RouterMsg::SendTraffic { .. } => inc(&m.send_traffic),
+        RouterMsg::HandleLookup { .. } => inc(&m.handle_lookup),
+        RouterMsg::HandleNotify { .. } => inc(&m.handle_notify),
+        RouterMsg::HandleBroken { .. } => inc(&m.handle_broken),
+        RouterMsg::SendLookup { .. } => inc(&m.send_lookup),
+        RouterMsg::ForceRefresh => inc(&m.force_refresh),
+        RouterMsg::ForceLookup { .. } => inc(&m.force_lookup),
+        RouterMsg::GetPeers { .. }
+        | RouterMsg::GetTree { .. }
+        | RouterMsg::GetPaths { .. }
+        | RouterMsg::RoutingEntries { .. }
+        | RouterMsg::TreeCoordinates { .. }
+        | RouterMsg::GetDebugSnapshot { .. }
+        | RouterMsg::GetRoutingPeerKeys { .. }
+        | RouterMsg::CountLookupTargets { .. } => inc(&m.query),
+    }
+}
+
 async fn router_actor(
     mut router: Router,
     mut rx: mpsc::Receiver<RouterMsg>,
@@ -269,6 +329,7 @@ async fn router_actor(
     delivery_queue: Arc<DeliveryQueue>,
     traffic_tx: mpsc::Sender<TrafficPacket>,
     path_notify_cb: Option<Arc<dyn Fn(PublicKey) + Send + Sync>>,
+    diag: Arc<DiagCounters>,
     cancel: CancellationToken,
 ) {
     // Coarse cadence for periodic housekeeping (60s status log, 4-min refresh,
@@ -301,9 +362,12 @@ async fn router_actor(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep_until(next_maint) => {
+                let started = std::time::Instant::now();
+                inc(&diag.router_maint_idle_ticks);
                 let wall_now = std::time::SystemTime::now();
                 if let Ok(elapsed) = wall_now.duration_since(last_wall) {
                     if elapsed >= WALL_JUMP_THRESHOLD {
+                        inc(&diag.router_wall_jump_refreshes);
                         tracing::info!(
                             "wall-clock jumped {}s between maintenance passes (suspend/Doze resume) — forcing router refresh",
                             elapsed.as_secs()
@@ -314,24 +378,31 @@ async fn router_actor(
                 last_wall = wall_now;
 
                 router.expire_infos();
+                inc(&diag.router_maint_runs);
                 let actions = router.do_maintenance();
+                add(&diag.router_maint_actions, actions.len() as u64);
                 if !actions.is_empty() {
                     dispatch_actions(actions, &peers, &delivery_queue, &traffic_tx, &path_notify_cb).await;
                 }
+                add(&diag.router_busy_us, started.elapsed().as_micros() as u64);
                 next_maint = tokio::time::Instant::now() + IDLE_MAINT_INTERVAL;
             }
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
+                let started = std::time::Instant::now();
+                record_router_msg(&diag, &msg);
                 let topology = is_topology_msg(&msg);
                 handle_router_msg(
                     &mut router, msg, &peers, &delivery_queue,
                     &traffic_tx, &path_notify_cb,
                 ).await;
+                add(&diag.router_busy_us, started.elapsed().as_micros() as u64);
                 // Pull the next maintenance pass forward so the tree recompute
                 // and re-announce happen promptly after a topology change.
                 if topology {
                     let soon = tokio::time::Instant::now() + MAINT_DEBOUNCE;
                     if soon < next_maint {
+                        inc(&diag.router_maint_reschedules);
                         next_maint = soon;
                     }
                 }
@@ -573,6 +644,8 @@ pub struct PacketConnImpl {
     config: Config,
     /// Handle to the router actor (replaces Arc<Mutex<Router>>).
     pub(crate) router_handle: RouterHandle,
+    /// Lock-free diagnostic counters.
+    pub(crate) diag: Arc<DiagCounters>,
     /// The peer manager (shared with peer tasks).
     peers: Arc<Mutex<Peers>>,
     /// Delivery queue for receive buffering with backpressure.
@@ -592,8 +665,9 @@ impl PacketConnImpl {
     pub fn new(secret: SigningKey, config: Config) -> Self {
         let crypto = Crypto::new(secret.clone());
         let pub_key = crypto.public_key;
+        let diag = Arc::new(DiagCounters::new());
         let router = Router::new(crypto, &config);
-        let peers = Arc::new(Mutex::new(Peers::new()));
+        let peers = Arc::new(Mutex::new(Peers::new(diag.clone())));
         let delivery_queue = DeliveryQueue::new(config.peer_max_message_size);
         let (traffic_tx, traffic_rx) = mpsc::channel(RECV_CHANNEL_SIZE);
         let cancel = CancellationToken::new();
@@ -601,7 +675,10 @@ impl PacketConnImpl {
 
         // Create router actor channel and spawn actor task
         let (router_tx, router_rx) = mpsc::channel(ROUTER_CHANNEL_SIZE);
-        let router_handle = RouterHandle { tx: router_tx };
+        let router_handle = RouterHandle {
+            tx: router_tx,
+            diag: diag.clone(),
+        };
 
         let actor_handle = {
             let peers = peers.clone();
@@ -609,9 +686,10 @@ impl PacketConnImpl {
             let traffic_tx = traffic_tx.clone();
             let cancel = cancel.clone();
             let path_notify_cb = path_notify_cb.clone();
+            let diag = diag.clone();
             tokio::spawn(router_actor(
                 router, router_rx, peers, delivery_queue, traffic_tx,
-                path_notify_cb, cancel,
+                path_notify_cb, diag, cancel,
             ))
         };
 
@@ -620,6 +698,7 @@ impl PacketConnImpl {
             pub_key,
             config,
             router_handle,
+            diag,
             peers,
             delivery_queue,
             traffic_rx: Mutex::new(traffic_rx),
@@ -718,6 +797,7 @@ impl crate::types::PacketConn for PacketConnImpl {
         let port = handle.port;
         let traffic_queue = handle.traffic_queue.clone();
         let traffic_notify = handle.traffic_notify.clone();
+        let peer_counters = handle.counters.clone();
 
         // Register with router actor and wait for completion.
         // This ensures the peer is in the router before the reader starts.
@@ -765,6 +845,8 @@ impl crate::types::PacketConn for PacketConnImpl {
             read_deadline.clone(),
             last_write.clone(),
             sig_req_sent.clone(),
+            peer_counters.clone(),
+            self.diag.clone(),
             writer_cancel,
         ));
 
@@ -785,6 +867,8 @@ impl crate::types::PacketConn for PacketConnImpl {
             read_deadline,
             last_write,
             sig_req_sent,
+            peer_counters,
+            self.diag.clone(),
         )
         .await;
 
@@ -957,6 +1041,33 @@ impl PacketConnImpl {
         self.router_handle
             .query_debug_snapshot(delivery_queue_bytes)
             .await
+    }
+
+    /// Collect non-blocking diagnostic dump (atomics + try_lock + timed router query).
+    pub async fn diag_collect(&self, router_timeout: Duration) -> IronwoodDiag {
+        let global = self.diag.snapshot_global();
+        let now_ms = global.uptime_ms;
+        let (router_chan_used, router_chan_max) = self.router_handle.chan_usage();
+        let delivery_queue = self.delivery_queue.try_diag();
+        let (peers_locked, peers) = match self.peers.try_lock() {
+            Ok(p) => (false, p.try_diag(now_ms)),
+            Err(_) => (true, Vec::new()),
+        };
+        let router_snapshot = self
+            .router_handle
+            .query_debug_snapshot_timeout(delivery_queue.queue.bytes, router_timeout)
+            .await;
+        IronwoodDiag {
+            global,
+            router_chan_used,
+            router_chan_max,
+            delivery_queue,
+            peers_locked,
+            peers,
+            router_snapshot_timed_out: router_snapshot.is_none(),
+            router_snapshot,
+            encrypted: None,
+        }
     }
 
     /// Get routing peer keys (direct neighbors in spanning tree).

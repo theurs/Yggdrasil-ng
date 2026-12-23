@@ -184,7 +184,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
         })),
 
         "getself" => {
@@ -406,6 +406,37 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
                 "peer_latencies": peer_latencies,
                 "peers_down": peers_down,
                 "sessions": sessions_json,
+            }))
+        }
+
+        "dump" => {
+            let default_path = {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                format!("/tmp/yggdrasil-dump-{}.json", ts)
+            };
+            let file_path = req
+                .arguments
+                .get("file")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_path)
+                .to_string();
+            let sample_ms = match req.arguments.get("sample_ms") {
+                Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(1000),
+                Some(serde_json::Value::String(s)) => s
+                    .parse::<u64>()
+                    .map_err(|_| "invalid 'sample_ms' argument")?,
+                None => 1000,
+                _ => return Err("invalid 'sample_ms' argument".to_string()),
+            };
+            let bytes = crate::diag::write_dump(core, &file_path, sample_ms).await?;
+            Ok(serde_json::json!({ 
+                "file": file_path,
+                "bytes": bytes,
+                "sample_ms": sample_ms.min(10_000),
             }))
         }
 

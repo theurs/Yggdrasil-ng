@@ -537,6 +537,43 @@ impl ActiveLinks {
         inner.connections.values().any(|c| &c.key == key)
     }
 
+    /// Non-blocking snapshot of active links and ban list counts for diagnostics.
+    pub fn try_diag(&self) -> serde_json::Value {
+        let (active_locked, connections) = match self.inner.try_lock() {
+            Ok(inner) => (
+                false,
+                inner
+                    .connections
+                    .values()
+                    .map(|c| {
+                        serde_json::json!({
+                            "uri": c.uri,
+                            "inbound": c.inbound,
+                            "key": hex::encode(c.key),
+                            "rx_bytes": c.rx.load(Ordering::Relaxed),
+                            "tx_bytes": c.tx.load(Ordering::Relaxed),
+                            "rx_rate": c.rx_rate.load(Ordering::Relaxed),
+                            "tx_rate": c.tx_rate.load(Ordering::Relaxed),
+                            "uptime_secs": c.up.elapsed().as_secs_f64(),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(_) => (true, Vec::new()),
+        };
+        let (ban_locked, ban_entries) = match self.ban_list.0.try_lock() {
+            Ok(m) => (false, Some(m.len())),
+            Err(_) => (true, None),
+        };
+        serde_json::json!({
+            "active_locked": active_locked,
+            "active_count": if active_locked { serde_json::Value::Null } else { serde_json::json!(connections.len()) },
+            "connections": connections,
+            "ban_locked": ban_locked,
+            "ban_entries": ban_entries,
+        })
+    }
+
     /// Get a snapshot of all active connections for the admin API.
     pub async fn get_peers(&self) -> Vec<LinkPeerInfo> {
         let inner = self.inner.lock().await;

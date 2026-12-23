@@ -1,6 +1,6 @@
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap as HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,36 @@ struct BufferedPacket {
     time: Instant,
 }
 
+#[derive(Default)]
+struct RwcCounters {
+    rx_packets: AtomicU64,
+    rx_bytes: AtomicU64,
+    rx_dropped_mtu: AtomicU64,
+    tx_packets: AtomicU64,
+    tx_bytes: AtomicU64,
+    update_key_calls: AtomicU64,
+    update_key_writes: AtomicU64,
+    cleanup_runs: AtomicU64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RwcDiag {
+    pub key_to_info_len: usize,
+    pub addr_to_info_len: usize,
+    pub subnet_to_info_len: usize,
+    pub buffers_locked: bool,
+    pub addr_buffer_len: Option<usize>,
+    pub subnet_buffer_len: Option<usize>,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub rx_dropped_mtu: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub update_key_calls: u64,
+    pub update_key_writes: u64,
+    pub cleanup_runs: u64,
+}
+
 /// Bridges IPv6 traffic (TUN) with the ironwood-based Core.
 /// When the `ckr` feature is enabled, also handles IPv4 and CKR-routed traffic.
 pub struct ReadWriteCloser {
@@ -51,6 +81,7 @@ pub struct ReadWriteCloser {
     #[cfg(feature = "ckr")]
     ckr: Option<CryptoKey>,
     firewall: Option<Arc<Firewall>>,
+    counters: RwcCounters,
 }
 
 #[derive(Clone)]
@@ -103,7 +134,33 @@ impl ReadWriteCloser {
             #[cfg(feature = "ckr")]
             ckr,
             firewall,
+            counters: RwcCounters::default(),
         })
+    }
+
+    /// Non-blocking snapshot of RWC maps, buffers, and counters.
+    pub fn diag_stats(&self) -> RwcDiag {
+        let lookups = self.lookups.load();
+        let (buffers_locked, addr_buffer_len, subnet_buffer_len) = match self.buffers.try_lock() {
+            Ok(b) => (false, Some(b.addr_buffer.len()), Some(b.subnet_buffer.len())),
+            Err(_) => (true, None, None),
+        };
+        RwcDiag {
+            key_to_info_len: lookups.key_to_info.len(),
+            addr_to_info_len: lookups.addr_to_info.len(),
+            subnet_to_info_len: lookups.subnet_to_info.len(),
+            buffers_locked,
+            addr_buffer_len,
+            subnet_buffer_len,
+            rx_packets: self.counters.rx_packets.load(Ordering::Relaxed),
+            rx_bytes: self.counters.rx_bytes.load(Ordering::Relaxed),
+            rx_dropped_mtu: self.counters.rx_dropped_mtu.load(Ordering::Relaxed),
+            tx_packets: self.counters.tx_packets.load(Ordering::Relaxed),
+            tx_bytes: self.counters.tx_bytes.load(Ordering::Relaxed),
+            update_key_calls: self.counters.update_key_calls.load(Ordering::Relaxed),
+            update_key_writes: self.counters.update_key_writes.load(Ordering::Relaxed),
+            cleanup_runs: self.counters.cleanup_runs.load(Ordering::Relaxed),
+        }
     }
 
     /// Read a packet from the network (Core) destined for the TUN.
@@ -155,6 +212,7 @@ impl ReadWriteCloser {
             // ironwood cap from construction.
             let overlay_mtu = self.mtu.load(Ordering::Relaxed) as u64;
             if n as u64 > overlay_mtu {
+                self.counters.rx_dropped_mtu.fetch_add(1, Ordering::Relaxed);
                 if is_ip6 {
                     let ptb = build_icmpv6_ptb(packet, overlay_mtu as u32);
                     if let Some(ptb) = ptb {
@@ -230,11 +288,15 @@ impl ReadWriteCloser {
             break range;
         };
 
+        self.counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.counters.rx_bytes.fetch_add(range.len() as u64, Ordering::Relaxed);
         Ok(&buf[range])
     }
 
     /// Write a packet from the TUN to the network (Core).
     pub async fn write(&self, buf: &[u8]) -> Result<usize, String> {
+        self.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.counters.tx_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
         let is_ip6 = buf.first().map_or(false, |b| b & 0xf0 == 0x60);
 
         // Firewall: observe outbound IPv6 flows so matching inbound replies pass.
@@ -345,6 +407,7 @@ impl ReadWriteCloser {
 
     /// Update key mappings when we learn about a key (from ironwood path notify or packet receipt).
     pub async fn update_key(&self, key: [u8; 32]) {
+        self.counters.update_key_calls.fetch_add(1, Ordering::Relaxed);
         // Fast path: if key is already known and fresh, skip the write entirely.
         // The lock-free `ArcSwap::load` makes this nearly free on the hot path.
         {
@@ -364,6 +427,7 @@ impl ReadWriteCloser {
         // Update lookup maps via clone-and-swap (writer mutex serializes concurrent updaters).
         {
             let _w = self.lookups_write.lock().unwrap();
+            self.counters.update_key_writes.fetch_add(1, Ordering::Relaxed);
             let mut new = (**self.lookups.load()).clone();
             let info = KeyInfo {
                 address,
@@ -401,6 +465,7 @@ impl ReadWriteCloser {
 
     /// Clean up expired entries from the key store.
     pub async fn cleanup(&self) {
+        self.counters.cleanup_runs.fetch_add(1, Ordering::Relaxed);
         // Remove expired key infos
         {
             let _w = self.lookups_write.lock().unwrap();

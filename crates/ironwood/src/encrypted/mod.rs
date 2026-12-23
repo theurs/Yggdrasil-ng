@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::core::PacketConnImpl;
+use crate::diag::{add, inc, EncryptedCountersRaw, IronwoodDiag};
 use crate::types::{Addr, Error, Result};
 
 use self::crypto::{ed25519_private_to_curve25519, CurvePrivateKey, GroupAuth};
@@ -50,6 +51,8 @@ pub struct EncryptedPacketConn {
     signing_key: SigningKey,
     /// Session manager with per-session locking (shared with reader task).
     sessions: Arc<ConcurrentSessionManager>,
+    /// Lock-free encrypted layer counters.
+    enc_counters: Arc<EncryptedCountersRaw>,
     /// Channel for delivering decrypted traffic to read_from.
     recv_rx: Mutex<mpsc::Receiver<DecryptedMessage>>,
     recv_tx: mpsc::Sender<DecryptedMessage>,
@@ -71,7 +74,8 @@ impl EncryptedPacketConn {
         // PacketConn. Empty/absent password yields a disabled GroupAuth.
         let group_auth = GroupAuth::new(config.group_password.as_deref().unwrap_or(&[]));
         let inner = Arc::new(PacketConnImpl::new(secret.clone(), config));
-        let sessions = Arc::new(ConcurrentSessionManager::new(group_auth));
+        let enc_counters = Arc::new(EncryptedCountersRaw::default());
+        let sessions = Arc::new(ConcurrentSessionManager::new(group_auth, enc_counters.clone()));
         let (recv_tx, recv_rx) = mpsc::channel(RECV_CHANNEL_SIZE);
         let cancel = CancellationToken::new();
 
@@ -79,6 +83,7 @@ impl EncryptedPacketConn {
         let reader_handle = {
             let inner = inner.clone();
             let sessions = sessions.clone();
+            let enc_counters = enc_counters.clone();
             let recv_tx = recv_tx.clone();
             let cancel = cancel.clone();
             let signing_key = secret.clone();
@@ -86,6 +91,7 @@ impl EncryptedPacketConn {
             tokio::spawn(encrypted_reader_loop(
                 inner,
                 sessions,
+                enc_counters,
                 recv_tx,
                 cancel,
                 signing_key,
@@ -104,6 +110,7 @@ impl EncryptedPacketConn {
             inner,
             signing_key: secret,
             sessions,
+            enc_counters,
             recv_rx: Mutex::new(recv_rx),
             recv_tx,
             closed: AtomicBool::new(false),
@@ -166,6 +173,19 @@ impl EncryptedPacketConn {
         self.inner.get_debug_snapshot().await
     }
 
+    /// Collect non-blocking diagnostic dump including encrypted session counters.
+    pub async fn diag_collect(&self, router_timeout: std::time::Duration) -> IronwoodDiag {
+        let mut diag = self.inner.diag_collect(router_timeout).await;
+        diag.encrypted = Some(self.sessions.diag_stats());
+        diag
+    }
+
+    /// Current decrypted receive channel usage: `(used, max)`.
+    pub fn recv_chan_usage(&self) -> (usize, usize) {
+        let max = self.recv_tx.max_capacity();
+        (max.saturating_sub(self.recv_tx.capacity()), max)
+    }
+
     /// Count how many on-tree peers' bloom filters cover the given destination key.
     /// Returns (xformed_key, multicast_count).
     pub async fn count_lookup_targets(&self, dest: crate::crypto::PublicKey) -> (crate::crypto::PublicKey, usize) {
@@ -206,6 +226,7 @@ async fn session_cleanup_loop(sessions: Arc<ConcurrentSessionManager>, cancel: C
 async fn encrypted_reader_loop(
     inner: Arc<PacketConnImpl>,
     sessions: Arc<ConcurrentSessionManager>,
+    enc_counters: Arc<EncryptedCountersRaw>,
     recv_tx: mpsc::Sender<DecryptedMessage>,
     cancel: CancellationToken,
     signing_key: SigningKey,
@@ -227,6 +248,9 @@ async fn encrypted_reader_loop(
             Err(_) => break,
         };
 
+        inc(&enc_counters.read_packets);
+        add(&enc_counters.read_bytes, n as u64);
+
         let from_key = from_addr.0;
 
         // Decrypt via session manager (per-session locking, no global mutex)
@@ -236,10 +260,12 @@ async fn encrypted_reader_loop(
         for action in actions {
             match action {
                 OutAction::SendToInner { dest, data } => {
+                    inc(&enc_counters.out_send_to_inner);
                     tracing::debug!("encrypted_reader: sending {} bytes to inner (session msg)", data.len());
                     let _ = inner.write_to(&data, &Addr(dest)).await;
                 }
                 OutAction::Deliver { source, data } => {
+                    inc(&enc_counters.out_deliver);
                     tracing::debug!("encrypted_reader: delivering {} bytes from {:?}", data.len(), hex::encode(&source[..4]));
                     let msg = DecryptedMessage { source, data };
                     if recv_tx.send(msg).await.is_err() {
@@ -284,6 +310,9 @@ impl crate::types::PacketConn for EncryptedPacketConn {
             return Err(Error::OversizedMessage);
         }
 
+        inc(&self.enc_counters.write_packets);
+        add(&self.enc_counters.write_bytes, buf.len() as u64);
+
         let dest = addr.0;
 
         let actions = self.sessions.write_to(&dest, buf, &self.signing_key);
@@ -291,9 +320,11 @@ impl crate::types::PacketConn for EncryptedPacketConn {
         for action in actions {
             match action {
                 OutAction::SendToInner { dest, data } => {
+                    inc(&self.enc_counters.out_send_to_inner);
                     self.inner.write_to(&data, &Addr(dest)).await?;
                 }
                 OutAction::Deliver { source, data } => {
+                    inc(&self.enc_counters.out_deliver);
                     let msg = DecryptedMessage { source, data };
                     let _ = self.recv_tx.send(msg).await;
                 }

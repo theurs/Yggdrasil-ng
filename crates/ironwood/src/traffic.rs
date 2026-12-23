@@ -548,6 +548,17 @@ impl PacketQueue {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// Snapshot queue occupancy for diagnostics.
+    pub fn stats(&self) -> crate::diag::QueueDiag {
+        crate::diag::QueueDiag {
+            locked: false,
+            bytes: self.size,
+            packets: self.count,
+            flows: self.flows.len(),
+            active_flows: self.active.len(),
+        }
+    }
 }
 
 /// DeliveryQueue manages the packet queue with receive-ready counting.
@@ -590,6 +601,22 @@ impl DeliveryQueue {
     /// Get the current number of bytes queued (snapshot).
     pub fn queue_size(&self) -> u64 {
         self.queue.lock().unwrap().size()
+    }
+
+    /// Non-blocking snapshot of the delivery queue for diagnostics.
+    pub fn try_diag(&self) -> crate::diag::DeliveryQueueDiag {
+        let queue = match self.queue.try_lock() {
+            Ok(q) => q.stats(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().stats(),
+            Err(std::sync::TryLockError::WouldBlock) => crate::diag::QueueDiag {
+                locked: true,
+                ..Default::default()
+            },
+        };
+        crate::diag::DeliveryQueueDiag {
+            queue,
+            recv_ready: self.recv_ready.load(Ordering::Relaxed),
+        }
     }
 
     /// Called by read_from() before waiting on channel. Returns Some(packet)

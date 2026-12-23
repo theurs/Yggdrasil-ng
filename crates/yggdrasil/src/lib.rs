@@ -4,6 +4,7 @@ pub mod config;
 pub mod core;
 #[cfg(feature = "ctl")]
 pub mod ctl;
+pub mod diag;
 #[cfg(feature = "ckr")]
 pub mod ckr;
 pub mod firewall;
