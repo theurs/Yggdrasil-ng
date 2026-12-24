@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use ed25519_dalek::SigningKey;
 use ironwood::{Addr, Config as IwConfig, EncryptedPacketConn, PacketConn};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
@@ -33,8 +34,8 @@ pub struct Core {
     pub(crate) public_key: [u8; 32],
     pub(crate) address: Address,
     pub(crate) subnet: Subnet,
-    pub(crate) allowed_keys: HashSet<[u8; 32]>,
-    pub(crate) config: Config,
+    pub(crate) allowed_keys: ArcSwap<HashSet<[u8; 32]>>,
+    pub(crate) config: ArcSwap<Config>,
     pub(crate) path_notify_slot: PathNotifySlot,
     pub(crate) proto_handler: Arc<ProtoHandler>,
     pub(crate) tls_server_config: Arc<RwLock<Arc<rustls::ServerConfig>>>,
@@ -145,8 +146,8 @@ impl Core {
             public_key,
             address,
             subnet,
-            allowed_keys,
-            config,
+            allowed_keys: ArcSwap::from_pointee(allowed_keys),
+            config: ArcSwap::from_pointee(config),
             path_notify_slot,
             proto_handler,
             tls_server_config,
@@ -264,7 +265,7 @@ impl Core {
             Vec::new()
         };
         let our_key = self.public_key;
-        let nodeinfo_json = self.config.node_info_json();
+        let nodeinfo_json = self.node_info_json();
 
         if let Some((target, response)) = self.proto_handler.handle_proto_message(
             from_key,
@@ -341,10 +342,35 @@ impl Core {
 
     /// Check if a public key is allowed to connect.
     pub fn is_key_allowed(&self, key: &[u8; 32]) -> bool {
-        if self.allowed_keys.is_empty() {
+        let allowed = self.allowed_keys.load();
+        if allowed.is_empty() {
             return true;
         }
-        self.allowed_keys.contains(key)
+        allowed.contains(key)
+    }
+
+    /// Return current node_info as JSON string.
+    pub fn node_info_json(&self) -> String {
+        self.config.load().node_info_json()
+    }
+
+    /// Update `node_info` and `node_info_privacy` on the fly.
+    pub fn set_node_info(&self, node_info: toml::Value, node_info_privacy: bool) {
+        let mut cfg = (**self.config.load()).clone();
+        cfg.node_info = node_info;
+        cfg.node_info_privacy = node_info_privacy;
+        self.config.store(Arc::new(cfg));
+    }
+
+    /// Replace allowed public keys on the fly and disconnect disallowed inbound peers.
+    pub async fn set_allowed_keys(&self, keys: HashSet<[u8; 32]>) {
+        self.allowed_keys.store(Arc::new(keys.clone()));
+        self.active_links.disconnect_disallowed_inbound(&keys).await;
+    }
+
+    /// Update the closed-network group password for subsequent encrypted handshakes.
+    pub fn set_group_password(&self, password: &str) {
+        self.inner.set_group_password(password.as_bytes());
     }
 
     /// Handle a new peer connection (delegate to ironwood).
@@ -369,12 +395,19 @@ impl Core {
 
     /// Start listeners and connect to configured peers.
     pub async fn start(self: &Arc<Self>) {
-        let config = self.config.clone();
+        let config = self.config.load_full();
 
+        let mut bound = 0usize;
         for addr in &config.listen {
-            if let Err(e) = self.listen(addr).await {
-                tracing::error!("Failed to listen on {}: {}", addr, e);
+            match self.listen(addr).await {
+                Ok(()) => bound += 1,
+                Err(e) => {
+                    tracing::warn!("Failed to listen on {}: {}", addr, e);
+                }
             }
+        }
+        if !config.listen.is_empty() && bound == 0 {
+            tracing::error!("Failed to bind any configured listen address");
         }
 
         // Connect to configured peers in the background. Per-peer DNS resolution (see Links::add_peer) has no timeout of its own,
@@ -395,6 +428,12 @@ impl Core {
     pub async fn listen(&self, addr: &str) -> Result<(), String> {
         let mut links = self.links.lock().await;
         links.listen(addr).await
+    }
+
+    /// Stop listening on the given address.
+    pub async fn remove_listener(&self, addr: &str) -> Result<(), String> {
+        let mut links = self.links.lock().await;
+        links.remove_listener(addr).await
     }
 
     /// Add a persistent peer.
@@ -513,6 +552,17 @@ impl Core {
         *slot = Some((name.to_string(), mtu));
     }
 
+    /// Replace Core's internal config snapshot (used on config reload).
+    pub fn set_inner_config(&self, cfg: Config) {
+        self.config.store(Arc::new(cfg));
+    }
+
+    /// Clear TUN info (e.g. when `if_name` is changed to `"none"` on reload).
+    pub fn clear_tun_info(&self) {
+        let mut slot = self.tun_info.lock().unwrap();
+        *slot = None;
+    }
+
     /// Get TUN adapter status: (enabled, name, mtu). Without a TUN — disabled
     /// via `if_name = "none"`, or built without the `tun` feature — the name
     /// is empty, the MTU is 0 and `enabled` is false.
@@ -534,7 +584,7 @@ impl Core {
     /// If external interfaces have been provided via `update_network_interfaces()`,
     /// they will be used instead of `getifaddrs()` (needed on Android).
     pub async fn start_multicast(self: &Arc<Self>) -> Result<(), String> {
-        let config = self.config.multicast_interfaces.clone();
+        let config = self.config.load().multicast_interfaces.clone();
         if config.is_empty() {
             return Err("no multicast interfaces configured".to_string());
         }
@@ -553,6 +603,25 @@ impl Core {
         Ok(())
     }
 
+    /// Restart multicast peer discovery with a new interface configuration.
+    pub async fn restart_multicast(
+        self: &Arc<Self>,
+        interfaces: Vec<crate::config::MulticastInterfaceConfig>,
+    ) -> Result<(), String> {
+        {
+            let mut cfg = (**self.config.load()).clone();
+            cfg.multicast_interfaces = interfaces;
+            self.config.store(Arc::new(cfg));
+        }
+        self.close_multicast().await;
+        if self.config.load().multicast_interfaces.iter().any(|c| c.beacon || c.listen) {
+            self.start_multicast().await
+        } else {
+            tracing::info!("Multicast peer discovery disabled");
+            Ok(())
+        }
+    }
+
     /// Provide network interface info from an external source (e.g. Android ConnectivityManager).
     ///
     /// When set, multicast discovery uses these interfaces instead of `getifaddrs()`.
@@ -563,9 +632,12 @@ impl Core {
 
     /// Stop multicast peer discovery (if running).
     pub async fn close_multicast(&self) {
-        let slot = self.multicast.lock().await;
-        if let Some(m) = slot.as_ref() {
-            m.close();
+        let old = {
+            let mut slot = self.multicast.lock().await;
+            slot.take()
+        };
+        if let Some(m) = old {
+            m.shutdown().await;
         }
     }
 

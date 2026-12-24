@@ -53,11 +53,17 @@ impl GroupAuth {
     }
 
     /// The signature preimage: the 32-byte secret, or an empty slice if disabled.
+    #[cfg(test)]
     pub fn preimage(&self) -> &[u8] {
         match &self.secret {
             Some(s) => &s[..],
             None => &[],
         }
+    }
+
+    /// Return a copy of the 32-byte secret, if enabled.
+    pub fn secret(&self) -> Option<[u8; 32]> {
+        self.secret
     }
 }
 

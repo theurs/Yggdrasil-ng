@@ -10,6 +10,7 @@
 //!
 //! Outbound is always allowed; observe-only.
 
+use arc_swap::ArcSwap;
 use ipnet::{IpNet, Ipv6Net};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::Ipv6Addr;
@@ -91,17 +92,16 @@ struct Parsed {
     icmp_type: u8,
 }
 
-pub struct Firewall {
+struct FirewallRules {
     enable: bool,
     open_tcp: FxHashSet<u16>,
     open_udp: FxHashSet<u16>,
     open_all_for: Vec<Ipv6Net>,
     allow_icmp_echo: bool,
-    table: Mutex<FxHashMap<FlowKey, FlowEntry>>,
 }
 
-impl Firewall {
-    pub fn new(cfg: &FirewallConfig) -> Result<Self, String> {
+impl FirewallRules {
+    fn from_config(cfg: &FirewallConfig) -> Result<Self, String> {
         let mut subnets = Vec::with_capacity(cfg.open_all_for.len());
         for s in &cfg.open_all_for {
             let net = IpNet::from_str(s.as_str())
@@ -123,13 +123,38 @@ impl Firewall {
             open_udp: cfg.open_udp.iter().copied().collect(),
             open_all_for: subnets,
             allow_icmp_echo: cfg.allow_icmp_echo,
+        })
+    }
+}
+
+pub struct Firewall {
+    rules: ArcSwap<FirewallRules>,
+    table: Mutex<FxHashMap<FlowKey, FlowEntry>>,
+}
+
+impl Firewall {
+    pub fn new(cfg: &FirewallConfig) -> Result<Self, String> {
+        let rules = FirewallRules::from_config(cfg)?;
+        Ok(Self {
+            rules: ArcSwap::from_pointee(rules),
             table: Mutex::new(FxHashMap::default()),
         })
     }
 
+    /// Replace firewall rules atomically, preserving the conntrack table
+    /// while enabled. Clears conntrack when disabled.
+    pub fn update(&self, cfg: &FirewallConfig) -> Result<(), String> {
+        let rules = FirewallRules::from_config(cfg)?;
+        if !rules.enable {
+            self.table.lock().unwrap().clear();
+        }
+        self.rules.store(Arc::new(rules));
+        Ok(())
+    }
+
     #[inline]
     pub fn enabled(&self) -> bool {
-        self.enable
+        self.rules.load().enable
     }
 
     /// Spawn a periodic background task that evicts stale conntrack entries.
@@ -198,9 +223,11 @@ impl Firewall {
             None => return false,
         };
 
+        let rules = self.rules.load();
+
         // 1. open_all_for bypass
         let src = Ipv6Addr::from(p.src_ip);
-        for net in &self.open_all_for {
+        for net in &rules.open_all_for {
             if net.contains(&src) {
                 return true;
             }
@@ -214,7 +241,7 @@ impl Firewall {
                 return true;
             }
             if p.icmp_type == ICMP_ECHO_REQUEST {
-                if self.allow_icmp_echo {
+                if rules.allow_icmp_echo {
                     return true;
                 }
                 // fall through to conntrack — caller might have initiated
@@ -247,7 +274,7 @@ impl Firewall {
             PROTO_TCP => {
                 let is_syn = (p.tcp_flags & TCP_FLAG_SYN) != 0
                     && (p.tcp_flags & TCP_FLAG_ACK) == 0;
-                if is_syn && self.open_tcp.contains(&p.dst_port) {
+                if is_syn && rules.open_tcp.contains(&p.dst_port) {
                     let now = Instant::now();
                     let mut t = self.table.lock().unwrap();
                     t.insert(
@@ -261,7 +288,7 @@ impl Firewall {
                 }
             }
             PROTO_UDP => {
-                if self.open_udp.contains(&p.dst_port) {
+                if rules.open_udp.contains(&p.dst_port) {
                     let now = Instant::now();
                     let mut t = self.table.lock().unwrap();
                     t.insert(

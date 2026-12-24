@@ -390,6 +390,77 @@ fn normalize_subnet_entries(entries: &[String]) -> Vec<String> {
     normalized
 }
 
+/// Validate CKR configuration (routes, pubkeys, exclusions, and TUN IP CIDRs)
+/// without installing system routes or modifying runtime state.
+pub fn validate_tunnel_routing(
+    config: &TunnelRoutingConfig,
+    self_key: &[u8; 32],
+) -> Result<(), String> {
+    if !config.enable {
+        return Ok(());
+    }
+
+    // Validate remote subnets, pubkeys, duplicates, and Yggdrasil prefix guard.
+    CryptoKey::new(config, self_key)?;
+
+    // Validate legacy ipv4_address only when it would actually be applied.
+    if !config.ipv4_address.is_empty() && config.ip_addresses.iter().all(|s| s.is_empty()) {
+        validate_ipv4_cidr(&config.ipv4_address)?;
+    }
+
+    // Validate ip_addresses entries using the same rules as TunAdapter::new.
+    for cidr in &config.ip_addresses {
+        if cidr.is_empty() {
+            continue;
+        }
+        if cidr.contains(':') {
+            let parts: Vec<&str> = cidr.split('/').collect();
+            if parts.len() != 1 && parts.len() != 2 {
+                return Err(format!(
+                    "invalid IPv6 CIDR in ip_addresses '{}': expected addr or addr/prefix",
+                    cidr
+                ));
+            }
+            let _: Ipv6Addr = parts[0].parse().map_err(|e| {
+                format!("invalid IPv6 in ip_addresses '{}': {}", cidr, e)
+            })?;
+            if parts.len() == 2 {
+                let prefix: u8 = parts[1].parse().map_err(|e| {
+                    format!("invalid IPv6 prefix in ip_addresses '{}': {}", cidr, e)
+                })?;
+                if prefix > 128 {
+                    return Err(format!("IPv6 prefix length {} exceeds 128 in '{}'", prefix, cidr));
+                }
+            }
+        } else {
+            validate_ipv4_cidr(cidr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_ipv4_cidr(cidr: &str) -> Result<(), String> {
+    let parts: Vec<&str> = cidr.split('/').collect();
+    let (addr_str, prefix_str) = if parts.len() == 1 {
+        (parts[0], "32")
+    } else if parts.len() == 2 {
+        (parts[0], parts[1])
+    } else {
+        return Err(format!("invalid IPv4 CIDR '{}': expected addr or addr/prefix", cidr));
+    };
+    let _: Ipv4Addr = addr_str
+        .parse()
+        .map_err(|e| format!("invalid IPv4 address '{}': {}", addr_str, e))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|e| format!("invalid prefix length '{}': {}", prefix_str, e))?;
+    if prefix > 32 {
+        return Err(format!("prefix length {} exceeds 32", prefix));
+    }
+    Ok(())
+}
+
 fn parse_pubkey(hex_str: &str) -> Result<[u8; 32], String> {
     let bytes =
         hex::decode(hex_str).map_err(|e| format!("invalid public key hex '{}': {}", hex_str, e))?;

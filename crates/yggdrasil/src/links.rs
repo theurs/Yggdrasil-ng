@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{ AtomicUsize, Ordering};
@@ -431,6 +431,7 @@ struct ActiveConn {
     last_rx: usize,
     last_tx: usize,
     up: Instant,
+    cancel: CancellationToken,
 }
 
 impl ActiveLinks {
@@ -446,7 +447,14 @@ impl ActiveLinks {
         }
     }
 
-    async fn register(&self, uri: String, inbound: bool, key: [u8; 32], priority: u8) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
+    async fn register(
+        &self,
+        uri: String,
+        inbound: bool,
+        key: [u8; 32],
+        priority: u8,
+        cancel: CancellationToken,
+    ) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
         let mut inner = self.inner.lock().await;
         // Reject duplicate: same key + same direction
         if inner.connections.values().any(|c| c.key == key && c.inbound == inbound) {
@@ -470,11 +478,38 @@ impl ActiveLinks {
                 last_rx: 0,
                 last_tx: 0,
                 up: Instant::now(),
+                cancel,
             },
         );
         drop(inner);
         let _ = self.peer_tx.send(PeerEvent::Connected { key, uri, inbound });
         Some((id, rx, tx))
+    }
+
+    /// Disconnect all active inbound connections whose key is not in `allowed`.
+    /// Empty `allowed` means all keys are permitted.
+    pub async fn disconnect_disallowed_inbound(&self, allowed: &HashSet<[u8; 32]>) {
+        if allowed.is_empty() {
+            return;
+        }
+        let to_cancel: Vec<CancellationToken> = {
+            let inner = self.inner.lock().await;
+            inner
+                .connections
+                .values()
+                .filter(|c| c.inbound && !allowed.contains(&c.key))
+                .map(|c| c.cancel.clone())
+                .collect()
+        };
+        if !to_cancel.is_empty() {
+            tracing::info!(
+                "Disconnecting {} inbound peer(s) disallowed by updated allowed_public_keys",
+                to_cancel.len()
+            );
+            for token in to_cancel {
+                token.cancel();
+            }
+        }
     }
 
     async fn unregister(&self, id: u64) {
@@ -861,6 +896,23 @@ impl Links {
         });
 
         self.listeners.insert(addr_str, (cancel, handle));
+        Ok(())
+    }
+
+    /// Stop a listener by its exact configured address string.
+    pub async fn remove_listener(&mut self, addr: &str) -> Result<(), String> {
+        let Some((cancel, mut handle)) = self.listeners.remove(addr) else {
+            return Err(format!("listener not found: {}", addr));
+        };
+        cancel.cancel();
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+        tracing::info!("Stopped listener {}", addr);
         Ok(())
     }
 
@@ -1266,8 +1318,15 @@ pub(crate) async fn handle_connection(
 
     // Register in active links (rejects duplicate key+direction)
     let inbound = link_type == LinkType::Incoming;
+    let conn_cancel = CancellationToken::new();
     let (conn_id, rx_counter, tx_counter) = match active
-        .register(uri.to_string(), inbound, remote_meta.public_key, priority)
+        .register(
+            uri.to_string(),
+            inbound,
+            remote_meta.public_key,
+            priority,
+            conn_cancel.clone(),
+        )
         .await
     {
         Some(r) => r,
@@ -1279,11 +1338,15 @@ pub(crate) async fn handle_connection(
     // Wrap stream to count bytes
     let counting_stream = CountingStream::new(stream, rx_counter, tx_counter);
 
-    // Hand off to ironwood (blocks until peer disconnects)
-    let result = core
-        .handle_conn(remote_meta.public_key, Box::new(counting_stream), priority)
-        .await
-        .map_err(|e| format!("ironwood: {}", e));
+    // Hand off to ironwood (blocks until peer disconnects or is evicted on reload)
+    let result = tokio::select! {
+        res = core.handle_conn(remote_meta.public_key, Box::new(counting_stream), priority) => {
+            res.map_err(|e| format!("ironwood: {}", e))
+        }
+        _ = conn_cancel.cancelled() => {
+            Err("disconnected: key no longer allowed".to_string())
+        }
+    };
 
     // Unregister when done
     active.unregister(conn_id).await;
@@ -1473,6 +1536,43 @@ fn parse_duration_string(s: &str) -> Result<Duration, String> {
     }
 
     Ok(Duration::from_secs(total_secs))
+}
+
+/// Validate a peer or listen URI without opening sockets or performing DNS lookups.
+pub(crate) fn validate_link_uri(uri: &str, is_listen: bool) -> Result<(), String> {
+    let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
+    let scheme = url.scheme();
+    match scheme {
+        "tcp" | "tls" => {}
+        #[cfg(feature = "ws")]
+        "ws" | "wss" => {}
+        #[cfg(not(feature = "ws"))]
+        "ws" | "wss" => {
+            return Err("ws/wss support not compiled in (enable the `ws` feature)".to_string())
+        }
+        #[cfg(feature = "quic")]
+        "quic" => {}
+        #[cfg(not(feature = "quic"))]
+        "quic" => {
+            return Err("quic support not compiled in (enable the `quic` feature)".to_string())
+        }
+        _ => return Err(format!("unsupported scheme: {}", scheme)),
+    }
+
+    if is_listen {
+        if url.host_str().is_none() {
+            return Err("missing host".to_string());
+        }
+        if url.port().is_none() && url.port_or_known_default().is_none() {
+            return Err("missing port".to_string());
+        }
+    } else {
+        url.host_str().ok_or("missing host")?;
+        url.port_or_known_default().ok_or("missing port")?;
+    }
+
+    parse_link_options(&url)?;
+    Ok(())
 }
 
 /// Parse link options from a URL's query parameters.

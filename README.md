@@ -110,7 +110,7 @@ yggdrasil [options]
 | `-s, --subnet` | Print the IPv6 subnet for the given config and exit |
 | `-l, --loglevel LEVEL` | Log level: error, warn, info, debug, trace (default: info) |
 | `-n, --no-replace` | With `--genconf FILE`, skip if the file already exists |
-| `--logto FILE` | Log to a file instead of stderr (appends) |
+| `--logto FILE` | Log to a file instead of stderr (trimmed to half when exceeding `log_max_bytes`) |
 | `--service` | Run as a Windows service (Windows only) |
 | `-h, --help` | Print help message |
 | `-v, --version` | Print version |
@@ -213,6 +213,9 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `node_info` | table | Custom node metadata (TOML table) |
 | `node_info_privacy` | bool | Hide node info from other nodes (default: false) |
 | `allowed_public_keys` | array | Whitelist of allowed peer keys (empty = allow all) |
+| `auto_reload_interval` | integer | Config file auto-reload check interval in seconds (default: 5, `0` = disabled) |
+| `log_max_bytes` | integer | Max `--logto` log file size in bytes before trimming to half (default: 1048576 / 1 MiB, `0` = unlimited) |
+| `[firewall]` | table | Built-in stateful firewall; enabled by default with only ICMPv6 echo (ping) allowed inbound |
 | `[tunnel_routing]` | table | CKR tunnel routing config (`ckr` feature, enabled by default) — see [docs/CKR.md](docs/CKR.md) |
 
 **Example minimal configuration:**

@@ -134,8 +134,8 @@ pub struct Multicast {
     cancel: CancellationToken,
     interfaces: Arc<Mutex<HashMap<String, InterfaceState>>>,
     listeners: Arc<Mutex<HashMap<String, ListenerInfo>>>,
-    _monitor_handle: tokio::task::JoinHandle<()>,
-    _receiver_handle: tokio::task::JoinHandle<()>,
+    monitor_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    receiver_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Multicast {
@@ -200,14 +200,37 @@ impl Multicast {
             cancel,
             interfaces,
             listeners,
-            _monitor_handle: monitor_handle,
-            _receiver_handle: receiver_handle,
+            monitor_handle: Mutex::new(Some(monitor_handle)),
+            receiver_handle: Mutex::new(Some(receiver_handle)),
         })
     }
 
     /// Stop the multicast discovery engine.
     pub fn close(&self) {
         self.cancel.cancel();
+    }
+
+    /// Stop the multicast discovery engine, cancel all beacon listeners, and
+    /// wait briefly for background tasks to drop their sockets.
+    pub async fn shutdown(&self) {
+        self.cancel.cancel();
+        {
+            let mut lsns = self.listeners.lock().await;
+            for (_, info) in lsns.drain() {
+                info.cancel.cancel();
+            }
+        }
+        for slot in [&self.monitor_handle, &self.receiver_handle] {
+            if let Some(mut handle) = slot.lock().await.take() {
+                if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
     }
 
     /// Get the list of active multicast interfaces (for admin API).

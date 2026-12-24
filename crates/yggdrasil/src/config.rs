@@ -5,7 +5,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 /// Per-interface multicast discovery configuration.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MulticastInterfaceConfig {
     /// Glob pattern to match network interface names.
     /// Accepts the legacy name `regex` for backwards compatibility
@@ -111,16 +111,26 @@ pub struct Config {
     /// from the per-peer/per-multicast `password`, which gates direct peering.
     #[serde(default)]
     pub group_password: String,
+
+    /// Interval in seconds to check the config file for changes and auto-reload.
+    /// Set to 0 to disable automatic config reloading.
+    #[serde(default = "default_auto_reload_interval")]
+    pub auto_reload_interval: u64,
+
+    /// Maximum size of the log file (`--logto`) in bytes. When exceeded, the
+    /// file is trimmed down to half. Set to 0 to disable the limit.
+    #[serde(default = "default_log_max_bytes")]
+    pub log_max_bytes: u64,
 }
 
-/// Built-in stateful firewall configuration. Default-off; when enabled,
-/// inbound mesh traffic is dropped unless it matches an outbound flow
-/// (stateful return), comes from `open_all_for`, or hits an open port.
-/// Outbound is always allowed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Built-in stateful firewall configuration. Enabled by default with only
+/// ICMPv6 echo (ping) allowed inbound; other inbound mesh traffic is dropped
+/// unless it matches an outbound flow (stateful return), comes from
+/// `open_all_for`, or hits an open port. Outbound is always allowed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallConfig {
-    /// Master switch. False = no filtering (preserves legacy behavior).
-    #[serde(default)]
+    /// Master switch. True by default; set to false to disable filtering.
+    #[serde(default = "default_true")]
     pub enable: bool,
 
     /// Inbound TCP destination ports that are open to the mesh.
@@ -144,7 +154,7 @@ pub struct FirewallConfig {
 impl Default for FirewallConfig {
     fn default() -> Self {
         Self {
-            enable: false,
+            enable: true,
             open_tcp: Vec::new(),
             open_udp: Vec::new(),
             open_all_for: Vec::new(),
@@ -156,7 +166,7 @@ impl Default for FirewallConfig {
 /// Crypto-Key Routing (CKR) tunnel configuration.
 /// Maps IP subnets to Yggdrasil node public keys for VPN tunneling.
 #[cfg(feature = "ckr")]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelRoutingConfig {
     /// Enable or disable tunnel routing.
     #[serde(default)]
@@ -230,12 +240,20 @@ fn default_node_info() -> toml::Value {
     toml::Value::Table(toml::map::Map::new())
 }
 
+fn default_auto_reload_interval() -> u64 {
+    5
+}
+
+fn default_log_max_bytes() -> u64 {
+    1024 * 1024
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             private_key: String::new(),
             peers: Vec::new(),
-            listen: vec!["tcp://[::]:0".to_string()],
+            listen: vec!["tcp://0.0.0.0:0".to_string(), "tcp://[::]:0".to_string()],
             admin_listen: "tcp://localhost:9001".to_string(),
             if_name: default_if_name(),
             if_mtu: default_mtu(),
@@ -248,6 +266,8 @@ impl Default for Config {
             tunnel_routing: TunnelRoutingConfig::default(),
             firewall: FirewallConfig::default(),
             group_password: String::new(),
+            auto_reload_interval: default_auto_reload_interval(),
+            log_max_bytes: default_log_max_bytes(),
         }
     }
 }
@@ -366,11 +386,77 @@ impl Config {
             .collect()
     }
 
+    /// Parse `allowed_public_keys` strictly, returning an error if any entry is invalid.
+    pub fn allowed_keys_strict(&self) -> Result<std::collections::HashSet<[u8; 32]>, String> {
+        let mut out = std::collections::HashSet::with_capacity(self.allowed_public_keys.len());
+        for s in &self.allowed_public_keys {
+            let bytes = hex::decode(s)
+                .map_err(|e| format!("invalid allowed_public_keys entry '{}': {}", s, e))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "allowed_public_keys entry '{}' must be 32 bytes, got {}",
+                    s,
+                    bytes.len()
+                ));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            out.insert(arr);
+        }
+        Ok(out)
+    }
+
+    /// Validate all reloadable fields before applying a new config.
+    pub fn validate(&self, self_key: &[u8; 32]) -> Result<(), String> {
+        if !self.private_key.is_empty() {
+            self.signing_key()?;
+        }
+
+        if !self.admin_listen.is_empty() && self.admin_listen != "none" {
+            let addr = self
+                .admin_listen
+                .strip_prefix("tcp://")
+                .ok_or_else(|| format!("admin_listen must start with tcp://, got: {}", self.admin_listen))?;
+            if addr.is_empty() {
+                return Err("admin_listen address is empty".to_string());
+            }
+        }
+
+        for uri in &self.peers {
+            crate::links::validate_link_uri(uri, false)
+                .map_err(|e| format!("invalid peer '{}': {}", uri, e))?;
+        }
+
+        for addr in &self.listen {
+            crate::links::validate_link_uri(addr, true)
+                .map_err(|e| format!("invalid listen '{}': {}", addr, e))?;
+        }
+
+        self.allowed_keys_strict()?;
+
+        // Always validate firewall rules (including open_all_for CIDRs).
+        crate::firewall::Firewall::new(&self.firewall)?;
+
+        #[cfg(feature = "ckr")]
+        if self.tunnel_routing.enable {
+            crate::ckr::validate_tunnel_routing(&self.tunnel_routing, self_key)?;
+        }
+        #[cfg(not(feature = "ckr"))]
+        let _ = self_key;
+
+        Ok(())
+    }
+
     /// Get node info as JSON string (for protocol responses).
     /// Automatically adds build info if node_info_privacy is false.
     pub fn node_info_json(&self) -> String {
+        Self::node_info_json_for(&self.node_info, self.node_info_privacy)
+    }
+
+    /// Build node info JSON string from explicit `node_info` and `node_info_privacy`.
+    pub fn node_info_json_for(node_info: &toml::Value, privacy: bool) -> String {
         // Start with user-provided config
-        let mut json_value = toml_to_json(&self.node_info);
+        let mut json_value = toml_to_json(node_info);
 
         // Ensure we have an object to work with
         let map = match json_value {
@@ -387,7 +473,7 @@ impl Config {
         };
 
         // If privacy is disabled, add build info automatically
-        if !self.node_info_privacy {
+        if !privacy {
             map.insert("buildname".to_string(), serde_json::Value::String(env!("CARGO_PKG_NAME").to_string()));
             map.insert("buildversion".to_string(), serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()));
             map.insert("buildplatform".to_string(), serde_json::Value::String(std::env::consts::OS.to_string()));
@@ -454,7 +540,7 @@ mod normalize_tests {
         let out = Config::normalize_config_text(input).unwrap();
         assert!(out.contains("[firewall]"), "[firewall] not added:\n{out}");
         assert!(
-            out.contains("enable = false"),
+            out.contains("enable = true"),
             "firewall defaults missing:\n{out}"
         );
         assert!(out.contains("open_tcp"), "open_tcp missing:\n{out}");

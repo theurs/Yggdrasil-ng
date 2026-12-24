@@ -202,6 +202,12 @@ impl EncryptedPacketConn {
     pub fn force_refresh(&self) {
         self.inner.force_refresh();
     }
+
+    /// Update the closed-network group password for subsequent handshakes.
+    /// An empty password disables the gate (open network).
+    pub fn set_group_password(&self, password: &[u8]) {
+        self.sessions.set_group_auth(GroupAuth::new(password));
+    }
 }
 
 /// Background reader loop: reads from inner PacketConn, decrypts via sessions, delivers.

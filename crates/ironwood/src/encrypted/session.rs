@@ -597,7 +597,7 @@ pub(crate) struct ConcurrentSessionManager {
     /// Optional closed-network group password. When set, its preimage is folded
     /// into every handshake signature so sessions only form between peers that
     /// share the same password.
-    group_auth: GroupAuth,
+    group_auth: std::sync::RwLock<GroupAuth>,
     counters: Arc<EncryptedCountersRaw>,
 }
 
@@ -606,9 +606,17 @@ impl ConcurrentSessionManager {
         Self {
             sessions: std::sync::RwLock::new(HashMap::default()),
             buffers: std::sync::Mutex::new(HashMap::default()),
-            group_auth,
+            group_auth: std::sync::RwLock::new(group_auth),
             counters,
         }
+    }
+
+    fn group_preimage(&self) -> Option<[u8; 32]> {
+        self.group_auth.read().unwrap().secret()
+    }
+
+    pub fn set_group_auth(&self, group_auth: GroupAuth) {
+        *self.group_auth.write().unwrap() = group_auth;
     }
 
     pub fn diag_stats(&self) -> EncryptedDiag {
@@ -645,7 +653,9 @@ impl ConcurrentSessionManager {
             }
             SESSION_TYPE_INIT => {
                 inc(&self.counters.rx_init);
-                match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
+                let preimage = self.group_preimage();
+                let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
+                match SessionInit::decrypt(data, our_curve_priv, from, preimage) {
                     Ok(init) => self.handle_init(from, &init, our_ed_priv),
                     Err(_) => {
                         inc(&self.counters.init_decrypt_err);
@@ -655,7 +665,9 @@ impl ConcurrentSessionManager {
             }
             SESSION_TYPE_ACK => {
                 inc(&self.counters.rx_ack);
-                match SessionInit::decrypt(data, our_curve_priv, from, self.group_auth.preimage()) {
+                let preimage = self.group_preimage();
+                let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
+                match SessionInit::decrypt(data, our_curve_priv, from, preimage) {
                     Ok(ack) => self.handle_ack(from, &ack, our_ed_priv),
                     Err(_) => {
                         inc(&self.counters.ack_decrypt_err);
@@ -682,13 +694,16 @@ impl ConcurrentSessionManager {
             map.get(from).cloned()
         };
 
+        let preimage = self.group_preimage();
+        let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
+
         let Some(session_arc) = session_arc else {
             inc(&self.counters.traffic_no_session);
             tracing::debug!("encrypted: no session for {:?}, sending throwaway Init", hex::encode(&from[..4]));
             let (current_pub, _) = new_box_keys();
             let (next_pub, _) = new_box_keys();
             let init = SessionInit::new(&current_pub, &next_pub, 0);
-            return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
+            return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, preimage) {
                 Ok(data) => vec![OutAction::SendToInner { dest: *from, data }],
                 Err(_) => Vec::new(),
             };
@@ -702,7 +717,7 @@ impl ConcurrentSessionManager {
                 Err(RecvSnapshotError::SendInit { send_pub, next_pub, local_key_seq }) => {
                     inc(&self.counters.traffic_snapshot_send_init);
                     let init = SessionInit::new(&send_pub, &next_pub, local_key_seq);
-                    return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
+                    return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, preimage) {
                         Ok(data) => vec![OutAction::SendToInner { dest: *from, data }],
                         Err(_) => Vec::new(),
                     };
@@ -721,7 +736,7 @@ impl ConcurrentSessionManager {
                 inc(&self.counters.traffic_decrypt_err);
                 let info = session_arc.lock().unwrap();
                 let init = SessionInit::new(&info.send_pub, &info.next_pub, info.local_key_seq);
-                return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, self.group_auth.preimage()) {
+                return match init.encrypt(our_ed_priv, from, SESSION_TYPE_INIT, preimage) {
                     Ok(data) => vec![OutAction::SendToInner { dest: *from, data }],
                     Err(_) => Vec::new(),
                 };
@@ -798,6 +813,8 @@ impl ConcurrentSessionManager {
         our_ed_priv: &ed25519_dalek::SigningKey,
     ) -> Vec<OutAction> {
         let mut actions = Vec::new();
+        let preimage = self.group_preimage();
+        let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
 
         // Try read-lock first: existing session?
         let existing = {
@@ -815,7 +832,7 @@ impl ConcurrentSessionManager {
 
             // Send ack
             let ack_init = SessionInit::new(&info.send_pub, &info.next_pub, info.local_key_seq);
-            if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, self.group_auth.preimage()) {
+            if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, preimage) {
                 actions.push(OutAction::SendToInner { dest: *from, data });
             }
         } else {
@@ -831,7 +848,7 @@ impl ConcurrentSessionManager {
                 }
                 info.handle_update(init);
                 let ack_init = SessionInit::new(&info.send_pub, &info.next_pub, info.local_key_seq);
-                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, self.group_auth.preimage()) {
+                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, preimage) {
                     actions.push(OutAction::SendToInner { dest: *from, data });
                 }
             } else {
@@ -854,7 +871,7 @@ impl ConcurrentSessionManager {
                 drop(map);
 
                 // Send ack
-                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, self.group_auth.preimage()) {
+                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, preimage) {
                     actions.push(OutAction::SendToInner { dest: *from, data });
                 }
             }
@@ -911,7 +928,9 @@ impl ConcurrentSessionManager {
                     &info.next_pub,
                     info.local_key_seq,
                 );
-                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, self.group_auth.preimage()) {
+                let preimage = self.group_preimage();
+                let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
+                if let Ok(data) = ack_init.encrypt(our_ed_priv, from, SESSION_TYPE_ACK, preimage) {
                     actions.push(OutAction::SendToInner { dest: *from, data });
                 }
 
@@ -980,8 +999,10 @@ impl ConcurrentSessionManager {
         });
 
         buf.data = Some(msg.to_vec());
+        let preimage = self.group_preimage();
+        let preimage = preimage.as_ref().map_or(&[][..], |s| &s[..]);
 
-        if let Ok(data) = buf.init.encrypt(our_ed_priv, dest, SESSION_TYPE_INIT, self.group_auth.preimage()) {
+        if let Ok(data) = buf.init.encrypt(our_ed_priv, dest, SESSION_TYPE_INIT, preimage) {
             actions.push(OutAction::SendToInner {
                 dest: *dest,
                 data,

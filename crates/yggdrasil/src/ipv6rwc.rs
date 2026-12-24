@@ -79,8 +79,8 @@ pub struct ReadWriteCloser {
     /// interface MTU after the kernel may have clamped `if_mtu`.
     mtu: AtomicU32,
     #[cfg(feature = "ckr")]
-    ckr: Option<CryptoKey>,
-    firewall: Option<Arc<Firewall>>,
+    ckr: ArcSwap<Option<Arc<CryptoKey>>>,
+    firewall: ArcSwap<Option<Arc<Firewall>>>,
     counters: RwcCounters,
 }
 
@@ -110,10 +110,10 @@ impl ReadWriteCloser {
         let ckr = ckr_config
             .filter(|c| c.enable)
             .map(|c| {
-                CryptoKey::new(c, core.public_key()).unwrap_or_else(|e| {
+                Arc::new(CryptoKey::new(c, core.public_key()).unwrap_or_else(|e| {
                     tracing::error!("Failed to configure CKR: {}", e);
                     panic!("CKR configuration error: {}", e);
-                })
+                }))
             });
 
         Arc::new(Self {
@@ -132,8 +132,8 @@ impl ReadWriteCloser {
             }),
             mtu: AtomicU32::new(mtu.clamp(1280, 65535) as u32),
             #[cfg(feature = "ckr")]
-            ckr,
-            firewall,
+            ckr: ArcSwap::from_pointee(ckr),
+            firewall: ArcSwap::from_pointee(firewall),
             counters: RwcCounters::default(),
         })
     }
@@ -187,7 +187,9 @@ impl ReadWriteCloser {
             let is_ip6 = packet[0] & 0xf0 == 0x60;
 
             #[cfg(feature = "ckr")]
-            let ckr_active = self.ckr.is_some();
+            let ckr = self.ckr.load_full();
+            #[cfg(feature = "ckr")]
+            let ckr_active = ckr.is_some();
             #[cfg(not(feature = "ckr"))]
             let ckr_active = false;
 
@@ -227,12 +229,12 @@ impl ReadWriteCloser {
 
             // CKR path: dual-mode validation
             #[cfg(feature = "ckr")]
-            if let Some(ref ckr) = self.ckr {
+            if let Some(ref ckr) = *ckr {
                 let accepted = self.ckr_read_validate(ckr, packet, is_ip4, is_ip6, &from_key).await;
                 if !accepted {
                     continue;
                 }
-                if let Some(fw) = &self.firewall {
+                if let Some(fw) = self.firewall.load().as_ref() {
                     if fw.enabled() && is_ip6 && !fw.check_inbound(packet) {
                         tracing::debug!("RWC firewall: drop inbound (CKR path)");
                         continue;
@@ -277,7 +279,7 @@ impl ReadWriteCloser {
                 continue;
             }
 
-            if let Some(fw) = &self.firewall {
+            if let Some(fw) = self.firewall.load().as_ref() {
                 if fw.enabled() && !fw.check_inbound(packet) {
                     tracing::debug!("RWC firewall: drop inbound");
                     continue;
@@ -302,7 +304,7 @@ impl ReadWriteCloser {
         // Firewall: observe outbound IPv6 flows so matching inbound replies pass.
         // Outbound is never blocked.
         if is_ip6 {
-            if let Some(fw) = &self.firewall {
+            if let Some(fw) = self.firewall.load().as_ref() {
                 if fw.enabled() {
                     fw.observe_outbound(buf);
                 }
@@ -311,7 +313,7 @@ impl ReadWriteCloser {
 
         // CKR path: handle IPv4 and non-Yggdrasil IPv6 destinations
         #[cfg(feature = "ckr")]
-        if let Some(ref ckr) = self.ckr {
+        if let Some(ref ckr) = *self.ckr.load_full() {
             let is_ip4 = buf.first().map_or(false, |b| b & 0xf0 == 0x40);
             if !is_ip4 && !is_ip6 {
                 return Ok(buf.len()); // silently drop non-IP
@@ -519,6 +521,37 @@ impl ReadWriteCloser {
     pub fn set_mtu(&self, mtu: u64) {
         let mtu = clamp_overlay_mtu(self.mtu.load(Ordering::Relaxed) as u64, mtu);
         self.mtu.store(mtu as u32, Ordering::Relaxed);
+    }
+
+    /// Reset the overlay MTU cap (e.g. before recreating a TUN with a higher `if_mtu`).
+    pub fn reset_mtu(&self, mtu: u64) {
+        self.mtu.store(mtu.clamp(1280, 65535) as u32, Ordering::Relaxed);
+    }
+
+    /// Atomically replace the CKR routing table.
+    #[cfg(feature = "ckr")]
+    pub fn set_ckr(&self, ckr: Option<CryptoKey>) {
+        self.ckr.store(Arc::new(ckr.map(Arc::new)));
+    }
+
+    /// Hot-reload firewall config. Preserves the conntrack table when staying enabled.
+    pub fn update_firewall(&self, cfg: &crate::config::FirewallConfig) -> Result<(), String> {
+        if cfg.enable {
+            let cur = self.firewall.load_full();
+            if let Some(fw) = cur.as_ref() {
+                fw.update(cfg)?;
+                return Ok(());
+            }
+            let fw = Arc::new(Firewall::new(cfg)?);
+            fw.spawn_gc();
+            self.firewall.store(Arc::new(Some(fw)));
+        } else {
+            if let Some(fw) = self.firewall.load_full().as_ref() {
+                let _ = fw.update(cfg);
+            }
+            self.firewall.store(Arc::new(None));
+        }
+        Ok(())
     }
 
     // --- CKR helper methods ---

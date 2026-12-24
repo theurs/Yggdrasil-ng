@@ -38,7 +38,7 @@ peers = []
 # Examples:
 #   "tcp://[::]:12345"
 #   "tls://[::]:443?password=s3cr3t"
-listen = ["tcp://0.0.0.0:0"]
+listen = ["tcp://0.0.0.0:0", "tcp://[::]:0"]
 
 # Listen address for the admin socket.
 # This is used by yggdrasil to query and control the node by default.
@@ -63,6 +63,14 @@ if_mtu = 65535
 # empty = open network. This is independent of the per-peer/per-multicast
 # `password` above, which only authenticates direct links.
 # group_password = ""
+
+# Interval in seconds to check this config file for changes and auto-reload.
+# Set to 0 to disable automatic config reloading.
+auto_reload_interval = 5
+
+# Maximum size of the log file (--logto) in bytes. When exceeded, the file is
+# trimmed down to half. Set to 0 to disable the limit. Default: 1048576 (1 MiB).
+log_max_bytes = 1048576
 
 # Custom node info that is advertised to other nodes.
 # This can be any TOML table, e.g. { name = "my-node", location = "earth" }
@@ -112,14 +120,13 @@ listen = true
 # [tunnel_routing.remote_subnets]
 # "peer_public_key_hex" = ["10.99.0.0/24", "fd03:1:2:3::/64", "~inetv4", "inetv6", "!172.16.0.0/12"]
 
-# Built-in stateful firewall. Default policy when enabled: drop inbound
-# from the mesh unless it's a reply to outbound traffic, comes from a
-# whitelisted source subnet, or hits an explicitly opened port. Outbound
-# is always allowed. Default off so servers reachable only via Yggdrasil
-# keep working after upgrade.
+# Built-in stateful firewall. Default policy: drop inbound from the mesh
+# unless it's a reply to outbound traffic, comes from a whitelisted source
+# subnet, hits an explicitly opened port, or is an ICMPv6 echo request (ping).
+# Outbound is always allowed.
 [firewall]
-enable = false
-open_tcp = [22, 80, 443]
-open_udp = [53]
+enable = true
+open_tcp = []
+open_udp = []
 # open_all_for = ["200:abcd:1234::/48"]   # trusted friend subnets
 allow_icmp_echo = true
