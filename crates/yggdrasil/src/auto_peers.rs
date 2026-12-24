@@ -521,6 +521,9 @@ async fn supervisor_loop(
     let mut offline = false;
     let mut last_latency_opt = Instant::now();
     let mut scan_improved = false;
+    let mut peer_events = core.subscribe_peer_events();
+    let mut events_open = true;
+    let mut key_to_uri: HashMap<[u8; 32], String> = HashMap::new();
     #[cfg(feature = "auto-peers")]
     let mut last_fetch_attempt: Option<Instant> = None;
 
@@ -536,47 +539,72 @@ async fn supervisor_loop(
     // Initial tick runs quickly so a fresh node without peers connects right away.
     let mut first_tick = true;
 
-    loop {
+    'outer: loop {
         if !first_tick {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = settings_rx.changed() => {
-                    if res.is_err() {
+            let next_tick = tokio::time::Instant::now() + TICK_INTERVAL;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break 'outer,
+                    res = settings_rx.changed() => {
+                        if res.is_err() {
+                            break 'outer;
+                        }
+                        let new_settings = settings_rx.borrow().clone();
+                        if new_settings.cache_path != settings.cache_path {
+                            if db_dirty {
+                                let _ = db.save_atomic(&settings.cache_path);
+                                db_dirty = false;
+                            }
+                            db = PeerDb::load(&new_settings.cache_path);
+                        }
+                        dlog.reconfigure(new_settings.debug_log_path.clone(), new_settings.log_max_bytes);
+                        // Promote any auto peer that became a manual peer without dropping it.
+                        for m in &new_settings.manual_peers {
+                            active_auto.remove(m);
+                        }
+                        // If auto_peers turned off (or closed-network/whitelist enabled), drop auto peers immediately.
+                        if !new_settings.enabled && !active_auto.is_empty() {
+                            tracing::info!("auto_peers disabled — removing {} managed peer(s)", active_auto.len());
+                            for uri in active_auto.drain() {
+                                dlog.write(&format!("ev=rm uri={} reason=disabled", uri));
+                                let _ = core.remove_peer(&uri).await;
+                                rt.remove(&uri);
+                            }
+                            pending_replace = None;
+                        }
+                        dlog.write(&format!(
+                            "ev=cfg enabled={} target={} man={} cache={}",
+                            new_settings.enabled as u8,
+                            new_settings.target_count,
+                            new_settings.manual_peers.len(),
+                            new_settings.cache_path.display()
+                        ));
+                        settings = new_settings;
                         break;
                     }
-                    let new_settings = settings_rx.borrow().clone();
-                    if new_settings.cache_path != settings.cache_path {
-                        if db_dirty {
-                            let _ = db.save_atomic(&settings.cache_path);
-                            db_dirty = false;
+                    ev = peer_events.recv(), if events_open => {
+                        match ev {
+                            Ok(crate::links::PeerEvent::Connected { key, uri, inbound: false }) => {
+                                key_to_uri.insert(key, uri);
+                            }
+                            Ok(crate::links::PeerEvent::Disconnected { key }) => {
+                                // Catch rapid disconnects that reconnect before the next 15s poll tick.
+                                if let Some(uri) = key_to_uri.get(&key) {
+                                    let in_grace = grace_until.map_or(false, |g| Instant::now() < g);
+                                    if !in_grace && (active_auto.contains(uri) || settings.manual_peers.contains(uri)) {
+                                        rt.entry(uri.clone()).or_default().disconnects.push_back(Instant::now());
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                events_open = false;
+                            }
                         }
-                        db = PeerDb::load(&new_settings.cache_path);
                     }
-                    dlog.reconfigure(new_settings.debug_log_path.clone(), new_settings.log_max_bytes);
-                    // Promote any auto peer that became a manual peer without dropping it.
-                    for m in &new_settings.manual_peers {
-                        active_auto.remove(m);
-                    }
-                    // If auto_peers turned off (or closed-network/whitelist enabled), drop auto peers immediately.
-                    if !new_settings.enabled && !active_auto.is_empty() {
-                        tracing::info!("auto_peers disabled — removing {} managed peer(s)", active_auto.len());
-                        for uri in active_auto.drain() {
-                            dlog.write(&format!("ev=rm uri={} reason=disabled", uri));
-                            let _ = core.remove_peer(&uri).await;
-                            rt.remove(&uri);
-                        }
-                        pending_replace = None;
-                    }
-                    dlog.write(&format!(
-                        "ev=cfg enabled={} target={} man={} cache={}",
-                        new_settings.enabled as u8,
-                        new_settings.target_count,
-                        new_settings.manual_peers.len(),
-                        new_settings.cache_path.display()
-                    ));
-                    settings = new_settings;
+                    _ = tokio::time::sleep_until(next_tick) => break,
                 }
-                _ = tokio::time::sleep(TICK_INTERVAL) => {}
             }
         } else {
             first_tick = false;
@@ -644,6 +672,11 @@ async fn supervisor_loop(
 
         // Snapshot current peers from Core.
         let peers_snap = core.get_peers().await;
+        for p in &peers_snap {
+            if !p.inbound && p.up {
+                key_to_uri.insert(p.key, p.uri.clone());
+            }
+        }
         let peer_by_uri: HashMap<&str, &crate::links::LinkPeerInfo> = peers_snap
             .iter()
             .map(|p| (p.uri.as_str(), p))
@@ -698,7 +731,12 @@ async fn supervisor_loop(
                 if st.was_up {
                     st.up_since = None;
                     st.down_since = Some(now_inst);
-                    if !in_grace {
+                    // Avoid double-counting if PeerEvent::Disconnected already recorded this drop.
+                    let already_recorded = st
+                        .disconnects
+                        .back()
+                        .map_or(false, |t| now_inst.duration_since(*t) < TICK_INTERVAL);
+                    if !in_grace && !already_recorded {
                         st.disconnects.push_back(now_inst);
                     }
                 } else if st.down_since.is_none() {
@@ -858,10 +896,14 @@ async fn supervisor_loop(
         let mut bad_auto: Vec<(String, &'static str)> = Vec::new();
 
         for uri in &tracked_uris {
+            let is_manual = manual_set.contains(uri.as_str());
+            if !is_manual && !active_auto.contains(uri) {
+                // Removed earlier in this tick (e.g. by pending_replace).
+                continue;
+            }
             let st = rt.entry(uri.clone()).or_default();
             let info = peer_by_uri.get(uri.as_str()).copied();
             let is_up = info.map_or(false, |p| p.up);
-            let is_manual = manual_set.contains(uri.as_str());
 
             let flapping = st.disconnects.len() >= FLAP_THRESHOLD;
             let dead = !is_up
@@ -948,7 +990,6 @@ async fn supervisor_loop(
         let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
         let exclude_hosts: HashSet<String> =
             tracked_uris.iter().map(|u| uri_host_key(u)).collect();
-        let mut probed_this_tick = false;
 
         let current_total = healthy_manual + active_auto.len();
         if current_total < settings.target_count {
@@ -960,7 +1001,6 @@ async fn supervisor_loop(
                 let batch =
                     pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, false);
                 if !batch.is_empty() {
-                    probed_this_tick = true;
                     let results = tcp_probe_batch(&batch).await;
                     let (dirty, _) =
                         apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
@@ -1000,7 +1040,7 @@ async fn supervisor_loop(
         } else {
             // Quiet background scan of unprobed/stale eligible peers (1 batch per tick)
             // so the whole DB gets measured without starving unseen peers.
-            if !in_grace && !probed_this_tick {
+            if !in_grace {
                 let scan_batch =
                     pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, true);
                 if !scan_batch.is_empty() {
@@ -1138,16 +1178,46 @@ async fn supervisor_loop(
     }
 }
 
-/// Exclude `quic://` (cannot measure UDP RTT cheaply without a QUIC handshake)
-/// and `.onion` addresses from automatic discovery. Manual peers are unaffected.
+/// Exclude `quic://` (cannot measure UDP RTT cheaply without a QUIC handshake),
+/// overlay domains (`.onion`, `.b32.i2p`), and loopback/unspecified addresses
+/// from automatic discovery. Manual peers are unaffected.
 fn is_auto_eligible(uri: &str) -> bool {
     if uri.starts_with("quic://") {
         return false;
     }
-    if uri_host_key(uri).ends_with(".onion") {
+    let host = uri_host_key(uri);
+    let lower_uri = uri.to_ascii_lowercase();
+    if host.ends_with(".onion") || host.ends_with(".b32.i2p") || lower_uri.contains(".onion") {
         return false;
     }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "0.0.0.0"
+        || host == "[::]"
+        || host == "::"
+    {
+        return false;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return false;
+        }
+    }
     validate_link_uri(uri, false).is_ok()
+}
+
+/// Hosts that currently have a cooled-down entry due to flapping — avoid
+/// immediately hopping to another port/scheme of the exact same node.
+fn flapping_cooled_hosts(db: &PeerDb, now_u: u64) -> HashSet<String> {
+    db.entries
+        .iter()
+        .filter(|(_, rec)| rec.flaps > 0 && rec.is_cooled(now_u))
+        .map(|(uri, _)| uri_host_key(uri))
+        .collect()
 }
 
 /// Select peers to TCP-probe next. Always prioritizes never-probed entries
@@ -1160,11 +1230,13 @@ fn pick_probe_batch(
     limit: usize,
     only_unprobed: bool,
 ) -> Vec<String> {
+    let flapped_hosts = flapping_cooled_hosts(db, now_u);
     let mut items: Vec<(String, u64)> = db
         .entries
         .iter()
         .filter(|(uri, _)| !exclude_uris.contains(*uri))
         .filter(|(uri, _)| is_auto_eligible(uri))
+        .filter(|(uri, _)| !flapped_hosts.contains(&uri_host_key(uri)))
         .filter(|(_, rec)| !rec.is_cooled(now_u))
         .filter(|(_, rec)| {
             !only_unprobed
@@ -1200,12 +1272,14 @@ fn pick_best_probed(
     now_u: u64,
     limit: usize,
 ) -> Vec<(String, f64, f64)> {
+    let flapped_hosts = flapping_cooled_hosts(db, now_u);
     let mut items: Vec<(String, f64, f64)> = db
         .entries
         .iter()
         .filter(|(uri, _)| !exclude_uris.contains(*uri))
         .filter(|(uri, _)| !exclude_hosts.contains(&uri_host_key(uri)))
         .filter(|(uri, _)| is_auto_eligible(uri))
+        .filter(|(uri, _)| !flapped_hosts.contains(&uri_host_key(uri)))
         .filter(|(_, rec)| !rec.is_cooled(now_u) && rec.has_rtt())
         .map(|(uri, rec)| (uri.clone(), rec.score(uri), rec.effective_rtt_ms()))
         .collect();

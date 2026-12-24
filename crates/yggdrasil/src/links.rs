@@ -953,10 +953,6 @@ impl Links {
         let port = url.port_or_known_default().ok_or("missing port")?;
         let target = format!("{}:{}", host, port);
 
-        // Key duplicate detection by transport family so TCP-based links
-        // (tcp/tls/ws/wss) and UDP-based links (quic) to the same IP:port coexist.
-        let proto = if use_quic { "udp" } else { "tcp" };
-
         // Attempt DNS resolution for duplicate detection.
         // If DNS fails (e.g. device is offline), skip the check and let the
         // reconnect loop retry DNS + connect with its own backoff.
@@ -965,14 +961,14 @@ impl Links {
                 let mut resolved: Vec<_> = addrs.collect();
                 resolved.sort();
 
-                // Check if any resolved proto:IP:port is already connected
+                // Check if any resolved IP:port is already connected
                 for addr in &resolved {
-                    let ak = format!("{}:{}", proto, addr);
+                    let ak = addr.to_string();
                     if let Some(existing_uri) = self.peer_addrs.get(&ak) {
                         return Err(format!("peer {} already connected as {} (resolves to same address {})", uri, existing_uri, ak));
                     }
                 }
-                resolved.first().map(|a| format!("{}:{}", proto, a))
+                resolved.first().map(|a| a.to_string())
             }
             Err(e) => {
                 tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
