@@ -389,6 +389,8 @@ sc delete yggdrasil-ng
 Without the `--service` flag, the binary runs as a normal console application and shuts down on Ctrl+C.
 This is the default and recommended mode for development and testing.
 
+**Заменить на:**
+```markdown
 # Development
 
 ### Running Tests

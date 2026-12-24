@@ -44,6 +44,7 @@
           <ServiceControl
             Id="ServiceControl"
             Name="yggdrasil-ng"
+            Start="install"
             Stop="both"
             Remove="uninstall"
             Wait="yes" />

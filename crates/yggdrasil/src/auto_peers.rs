@@ -33,9 +33,11 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(150);
 const PROBE_FAIL_THRESHOLD: u32 = 2;
 
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
-const TCP_PROBE_BATCH: usize = 10;
+const TCP_PROBE_BATCH: usize = 16;
+const PROBE_STALE_SECS: u64 = 24 * 3600;
 
 const REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(60);
+const EARLY_OPT_INTERVAL: Duration = Duration::from_secs(2 * 60);
 const LATENCY_OPT_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const LATENCY_OPT_RATIO: f64 = 0.70; // new RTT must be <= 70% of old
 const LATENCY_OPT_MIN_DIFF_MS: f64 = 20.0;
@@ -44,7 +46,7 @@ const LATENCY_OPT_MIN_DIFF_MS: f64 = 20.0;
 const SOURCE_REFRESH_INTERVAL: u64 = 24 * 3600;
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const DB_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const DB_MAX_ENTRIES: usize = 200;
+const DB_MAX_ENTRIES: usize = 1000;
 const DB_PRUNE_AGE_SECS: u64 = 30 * 24 * 3600;
 const DEBUG_LOG_SCAN_NL: usize = 4096;
 
@@ -298,11 +300,17 @@ struct PeerRecord {
     last_seen_unix: u64,
     #[serde(default)]
     last_ok_unix: u64,
+    #[serde(default)]
+    last_probed_unix: u64,
 }
 
 impl PeerRecord {
     fn is_cooled(&self, now: u64) -> bool {
         self.cooldown_until_unix > now
+    }
+
+    fn has_rtt(&self) -> bool {
+        self.last_rtt_ms.is_some() || self.tcp_rtt_ms.is_some()
     }
 
     fn effective_rtt_ms(&self) -> f64 {
@@ -512,6 +520,7 @@ async fn supervisor_loop(
     let mut grace_until: Option<Instant> = None;
     let mut offline = false;
     let mut last_latency_opt = Instant::now();
+    let mut scan_improved = false;
     #[cfg(feature = "auto-peers")]
     let mut last_fetch_attempt: Option<Instant> = None;
 
@@ -728,16 +737,17 @@ async fn supervisor_loop(
                     offline = true;
                 }
             } else if !offline {
-                let probe_targets = pick_candidates(&db, &HashSet::new(), &HashSet::new(), now_u, 3);
+                let probe_targets =
+                    pick_probe_batch(&db, &HashSet::new(), now_u, 3, false);
                 if !probe_targets.is_empty() {
                     let results = tcp_probe_batch(&probe_targets).await;
+                    let all_err = results
+                        .iter()
+                        .all(|(_, r)| matches!(r, ProbeOutcome::Err { .. }));
                     for (u, res) in &results {
                         log_probe(&mut dlog, u, res, db.entries.get(u));
                     }
-                    if results
-                        .iter()
-                        .all(|(_, r)| matches!(r, ProbeOutcome::Err { .. }))
-                    {
+                    if all_err {
                         tracing::warn!(
                             "auto_peers: connectivity probes failed — entering offline mode"
                         );
@@ -935,107 +945,100 @@ async fn supervisor_loop(
         }
 
         // Fill up to target_count (counting pending auto peers too so we don't overshoot).
+        let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
+        let exclude_hosts: HashSet<String> =
+            tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+        let mut probed_this_tick = false;
+
         let current_total = healthy_manual + active_auto.len();
         if current_total < settings.target_count {
             let need = settings.target_count - current_total;
-            let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
-            let exclude_hosts: HashSet<String> =
-                tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+            let mut ready =
+                pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
 
-            let mut candidates =
-                pick_candidates(&db, &exclude_uris, &exclude_hosts, now_u, TCP_PROBE_BATCH);
-            if candidates.is_empty() {
-                candidates =
-                    pick_candidates(&db, &exclude_uris, &HashSet::new(), now_u, TCP_PROBE_BATCH);
+            if ready.len() < need {
+                let batch =
+                    pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, false);
+                if !batch.is_empty() {
+                    probed_this_tick = true;
+                    let results = tcp_probe_batch(&batch).await;
+                    let (dirty, _) =
+                        apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
+                    db_dirty |= dirty;
+                    ready = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
+                }
             }
 
-            if !candidates.is_empty() {
-                let probed = tcp_probe_batch(&candidates).await;
-                let mut ranked: Vec<(String, f64)> = Vec::new();
-                for (uri, outcome) in probed {
-                    let rec = db.entries.entry(uri.clone()).or_default();
-                    match &outcome {
-                        ProbeOutcome::Ok { rtt_ms, .. } => {
-                            rec.tcp_rtt_ms = Some(*rtt_ms);
-                            rec.last_seen_unix = now_u;
-                            db_dirty = true;
-                            ranked.push((uri.clone(), rec.score(&uri)));
-                        }
-                        ProbeOutcome::Err { .. } if can_penalize => {
-                            rec.consecutive_fails = rec.consecutive_fails.saturating_add(1);
-                            rec.apply_cooldown(now_u);
-                            db_dirty = true;
-                        }
-                        _ => {}
-                    }
-                    log_probe(&mut dlog, &uri, &outcome, Some(rec));
+            let mut added_hosts = exclude_hosts.clone();
+            let mut added = 0usize;
+            for (uri, score, _rtt) in ready {
+                if added >= need {
+                    break;
                 }
-                ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-                let mut added_hosts = exclude_hosts;
-                let mut added = 0usize;
-                for (uri, score) in ranked {
-                    if added >= need {
-                        break;
+                let host = uri_host_key(&uri);
+                if added_hosts.contains(&host) {
+                    continue;
+                }
+                match core.add_peer(&uri).await {
+                    Ok(()) => {
+                        tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
+                        dlog.write(&format!(
+                            "ev=add uri={} reason=fill score={:.1}",
+                            uri, score
+                        ));
+                        active_auto.insert(uri.clone());
+                        rt.insert(uri, RuntimePeerState::default());
+                        added_hosts.insert(host);
+                        added += 1;
                     }
-                    let host = uri_host_key(&uri);
-                    if added_hosts.contains(&host) {
-                        continue;
-                    }
-                    match core.add_peer(&uri).await {
-                        Ok(()) => {
-                            tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
-                            dlog.write(&format!(
-                                "ev=add uri={} reason=fill score={:.1}",
-                                uri, score
-                            ));
-                            active_auto.insert(uri.clone());
-                            rt.insert(uri, RuntimePeerState::default());
-                            added_hosts.insert(host);
-                            added += 1;
-                        }
-                        Err(e) => {
-                            dlog.write(&format!("ev=add_err uri={} err=\"{}\"", uri, e));
-                            tracing::debug!("auto_peers: failed to add {}: {}", uri, e);
-                        }
+                    Err(e) => {
+                        dlog.write(&format!("ev=add_err uri={} err=\"{}\"", uri, e));
+                        tracing::debug!("auto_peers: failed to add {}: {}", uri, e);
                     }
                 }
             }
-        } else if pending_replace.is_none()
-            && !in_grace
-            && !healthy_auto.is_empty()
-            && last_latency_opt.elapsed() >= LATENCY_OPT_INTERVAL
-        {
-            // Gentle make-before-break optimization for the slowest idle auto peer.
-            last_latency_opt = now_inst;
-            healthy_auto
-                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let (worst_uri, worst_rtt) = healthy_auto[0].clone();
-            let idle = peer_by_uri
-                .get(worst_uri.as_str())
-                .map_or(false, |p| p.rx_rate == 0 && p.tx_rate == 0);
-
-            if idle && worst_rtt > 20.0 {
-                let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
-                let exclude_hosts: HashSet<String> =
-                    tracked_uris.iter().map(|u| uri_host_key(u)).collect();
-                let candidates =
-                    pick_candidates(&db, &exclude_uris, &exclude_hosts, now_u, TCP_PROBE_BATCH);
-                if !candidates.is_empty() {
-                    let probed = tcp_probe_batch(&candidates).await;
-                    let mut best: Option<(String, f64)> = None;
-                    for (uri, outcome) in probed {
-                        if let ProbeOutcome::Ok { rtt_ms, .. } = &outcome {
-                            let rec = db.entries.entry(uri.clone()).or_default();
-                            rec.tcp_rtt_ms = Some(*rtt_ms);
-                            db_dirty = true;
-                            if best.as_ref().map_or(true, |b| *rtt_ms < b.1) {
-                                best = Some((uri.clone(), *rtt_ms));
-                            }
+        } else {
+            // Quiet background scan of unprobed/stale eligible peers (1 batch per tick)
+            // so the whole DB gets measured without starving unseen peers.
+            if !in_grace && !probed_this_tick {
+                let scan_batch =
+                    pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, true);
+                if !scan_batch.is_empty() {
+                    let results = tcp_probe_batch(&scan_batch).await;
+                    let (dirty, ok_list) =
+                        apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
+                    db_dirty |= dirty;
+                    if let Some((_, worst_rtt)) = healthy_auto
+                        .iter()
+                        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    {
+                        if ok_list.iter().any(|(_, rtt)| {
+                            *rtt <= worst_rtt * LATENCY_OPT_RATIO
+                                && worst_rtt - *rtt >= LATENCY_OPT_MIN_DIFF_MS
+                        }) {
+                            scan_improved = true;
                         }
-                        log_probe(&mut dlog, &uri, &outcome, db.entries.get(&uri));
                     }
-                    if let Some((new_uri, new_rtt)) = best {
+                }
+            }
+
+            let opt_due = (scan_improved && last_latency_opt.elapsed() >= EARLY_OPT_INTERVAL)
+                || last_latency_opt.elapsed() >= LATENCY_OPT_INTERVAL;
+            if pending_replace.is_none() && !in_grace && !healthy_auto.is_empty() && opt_due {
+                // Make-before-break optimization for the slowest idle auto peer
+                // using already-measured candidates from the DB.
+                last_latency_opt = now_inst;
+                scan_improved = false;
+                healthy_auto
+                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let (worst_uri, worst_rtt) = healthy_auto[0].clone();
+                let idle = peer_by_uri
+                    .get(worst_uri.as_str())
+                    .map_or(false, |p| p.rx_rate == 0 && p.tx_rate == 0);
+
+                if idle && worst_rtt > 20.0 {
+                    let best = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, 1);
+                    if let Some((new_uri, _score, new_rtt)) = best.into_iter().next() {
                         if new_rtt <= worst_rtt * LATENCY_OPT_RATIO
                             && worst_rtt - new_rtt >= LATENCY_OPT_MIN_DIFF_MS
                         {
@@ -1135,37 +1138,48 @@ async fn supervisor_loop(
     }
 }
 
-fn pick_candidates(
+/// Exclude `quic://` (cannot measure UDP RTT cheaply without a QUIC handshake)
+/// and `.onion` addresses from automatic discovery. Manual peers are unaffected.
+fn is_auto_eligible(uri: &str) -> bool {
+    if uri.starts_with("quic://") {
+        return false;
+    }
+    if uri_host_key(uri).ends_with(".onion") {
+        return false;
+    }
+    validate_link_uri(uri, false).is_ok()
+}
+
+/// Select peers to TCP-probe next. Always prioritizes never-probed entries
+/// (`last_probed_unix == 0`), then oldest-probed un-cooled entries, so slow
+/// already-probed peers never starve the rest of the database.
+fn pick_probe_batch(
     db: &PeerDb,
     exclude_uris: &HashSet<String>,
-    exclude_hosts: &HashSet<String>,
     now_u: u64,
     limit: usize,
+    only_unprobed: bool,
 ) -> Vec<String> {
-    let mut items: Vec<(String, f64, bool)> = db
+    let mut items: Vec<(String, u64)> = db
         .entries
         .iter()
         .filter(|(uri, _)| !exclude_uris.contains(*uri))
-        .filter(|(uri, _)| !exclude_hosts.contains(&uri_host_key(uri)))
-        .filter(|(uri, _)| validate_link_uri(uri, false).is_ok())
-        .map(|(uri, rec)| {
-            let cooled = rec.is_cooled(now_u);
-            (uri.clone(), rec.score(uri), cooled)
+        .filter(|(uri, _)| is_auto_eligible(uri))
+        .filter(|(_, rec)| !rec.is_cooled(now_u))
+        .filter(|(_, rec)| {
+            !only_unprobed
+                || rec.last_probed_unix == 0
+                || now_u.saturating_sub(rec.last_probed_unix) >= PROBE_STALE_SECS
         })
+        .map(|(uri, rec)| (uri.clone(), rec.last_probed_unix))
         .collect();
 
-    // Un-cooled first, then lowest score.
-    items.sort_by(|a, b| {
-        a.2.cmp(&b.2)
-            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
+    // Never-probed (0) first, then oldest probe timestamp.
+    items.sort_by_key(|(_, ts)| (*ts > 0, *ts));
 
     let mut seen_hosts = HashSet::new();
     let mut out = Vec::with_capacity(limit);
-    for (uri, _, cooled) in items {
-        if cooled && !out.is_empty() {
-            break;
-        }
+    for (uri, _) in items {
         let host = uri_host_key(&uri);
         if seen_hosts.insert(host) {
             out.push(uri);
@@ -1175,6 +1189,71 @@ fn pick_candidates(
         }
     }
     out
+}
+
+/// Select the best already-measured, un-cooled candidates by score (real RTT +
+/// scheme preference + flapping/failure penalties).
+fn pick_best_probed(
+    db: &PeerDb,
+    exclude_uris: &HashSet<String>,
+    exclude_hosts: &HashSet<String>,
+    now_u: u64,
+    limit: usize,
+) -> Vec<(String, f64, f64)> {
+    let mut items: Vec<(String, f64, f64)> = db
+        .entries
+        .iter()
+        .filter(|(uri, _)| !exclude_uris.contains(*uri))
+        .filter(|(uri, _)| !exclude_hosts.contains(&uri_host_key(uri)))
+        .filter(|(uri, _)| is_auto_eligible(uri))
+        .filter(|(_, rec)| !rec.is_cooled(now_u) && rec.has_rtt())
+        .map(|(uri, rec)| (uri.clone(), rec.score(uri), rec.effective_rtt_ms()))
+        .collect();
+
+    items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut seen_hosts = HashSet::new();
+    let mut out = Vec::with_capacity(limit);
+    for item in items {
+        let host = uri_host_key(&item.0);
+        if seen_hosts.insert(host) {
+            out.push(item);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn apply_probe_results(
+    db: &mut PeerDb,
+    dlog: &mut DebugLog,
+    results: Vec<(String, ProbeOutcome)>,
+    now_u: u64,
+    can_penalize: bool,
+) -> (bool, Vec<(String, f64)>) {
+    let mut dirty = false;
+    let mut ok_list = Vec::new();
+    for (uri, outcome) in results {
+        let rec = db.entries.entry(uri.clone()).or_default();
+        rec.last_probed_unix = now_u;
+        dirty = true;
+        match &outcome {
+            ProbeOutcome::Ok { rtt_ms, .. } => {
+                rec.tcp_rtt_ms = Some(*rtt_ms);
+                rec.last_seen_unix = now_u;
+                ok_list.push((uri.clone(), *rtt_ms));
+            }
+            ProbeOutcome::Err { .. } if can_penalize => {
+                rec.consecutive_fails = rec.consecutive_fails.saturating_add(1);
+                rec.apply_cooldown(now_u);
+            }
+            _ => {}
+        }
+        log_probe(dlog, &uri, &outcome, Some(rec));
+    }
+    (dirty, ok_list)
 }
 
 enum ProbeOutcome {
