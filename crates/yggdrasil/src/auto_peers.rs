@@ -40,10 +40,13 @@ const LATENCY_OPT_INTERVAL: Duration = Duration::from_secs(45 * 60);
 const LATENCY_OPT_RATIO: f64 = 0.70; // new RTT must be <= 70% of old
 const LATENCY_OPT_MIN_DIFF_MS: f64 = 20.0;
 
-const SOURCE_REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+#[cfg(feature = "auto-peers")]
+const SOURCE_REFRESH_INTERVAL: u64 = 24 * 3600;
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const DB_SAVE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DB_MAX_ENTRIES: usize = 200;
 const DB_PRUNE_AGE_SECS: u64 = 30 * 24 * 3600;
+const DEBUG_LOG_SCAN_NL: usize = 4096;
 
 const COOLDOWN_STEPS_SECS: &[u64] = &[600, 1800, 7200, 21600, 86400];
 
@@ -72,6 +75,8 @@ pub struct AutoPeersSettings {
     pub target_count: usize,
     pub manual_peers: Vec<String>,
     pub cache_path: PathBuf,
+    pub debug_log_path: Option<PathBuf>,
+    pub log_max_bytes: u64,
 }
 
 impl AutoPeersSettings {
@@ -80,11 +85,15 @@ impl AutoPeersSettings {
             && cfg.group_password.is_empty()
             && cfg.allowed_public_keys.is_empty();
         let cache_path = resolve_cache_path(&cfg.auto_peers_cache, config_path);
+        let debug_log_path = (!cfg.auto_peers_debug_log.trim().is_empty())
+            .then(|| PathBuf::from(cfg.auto_peers_debug_log.trim()));
         Self {
             enabled,
             target_count: cfg.auto_peers_count,
             manual_peers,
             cache_path,
+            debug_log_path,
+            log_max_bytes: cfg.log_max_bytes,
         }
     }
 }
@@ -111,6 +120,7 @@ fn resolve_cache_path(configured: &str, config_path: Option<&str>) -> PathBuf {
         if state_dir.is_dir() {
             return state_dir.join("peers.json");
         }
+        // Fallback (e.g. OpenWrt / unprivileged runs): tmpfs avoids wearing flash.
         PathBuf::from("/tmp/yggdrasil-peers.json")
     }
 }
@@ -133,9 +143,142 @@ fn scheme_bonus_ms(uri: &str) -> f64 {
     if uri.starts_with("tls://") || uri.starts_with("wss://") || uri.starts_with("quic://") {
         0.0
     } else {
-        15.0
+        15.0 // Slight preference for encrypted transports on similar RTT.
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compact debug log (disabled by default; in-place trim using log_max_bytes)
+// ---------------------------------------------------------------------------
+
+struct DebugLog {
+    path: Option<PathBuf>,
+    max_bytes: u64,
+    file: Option<std::fs::File>,
+    len: u64,
+}
+
+impl DebugLog {
+    fn new(path: Option<PathBuf>, max_bytes: u64) -> Self {
+        let mut log = Self {
+            path,
+            max_bytes,
+            file: None,
+            len: 0,
+        };
+        log.ensure_open();
+        log
+    }
+
+    fn reconfigure(&mut self, path: Option<PathBuf>, max_bytes: u64) {
+        if self.path != path {
+            self.file = None;
+            self.len = 0;
+            self.path = path;
+        }
+        self.max_bytes = max_bytes;
+        self.ensure_open();
+        if self.max_bytes > 0 && self.len > self.max_bytes {
+            let _ = self.trim_to_target((self.max_bytes / 2).max(1));
+        }
+    }
+
+    fn ensure_open(&mut self) {
+        if self.file.is_some() {
+            return;
+        }
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)
+        {
+            use std::io::{Seek, SeekFrom};
+            self.len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let _ = file.seek(SeekFrom::End(0));
+            if self.max_bytes > 0 && self.len > self.max_bytes {
+                self.file = Some(file);
+                let _ = self.trim_to_target((self.max_bytes / 2).max(1));
+            } else {
+                self.file = Some(file);
+            }
+        }
+    }
+
+    fn trim_to_target(&mut self, keep: u64) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let Some(ref mut file) = self.file else {
+            return Ok(());
+        };
+        let start = self.len.saturating_sub(keep);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::with_capacity((self.len - start) as usize);
+        file.read_to_end(&mut tail)?;
+        let slice = if start > 0 {
+            let scan = tail.len().min(DEBUG_LOG_SCAN_NL);
+            if let Some(pos) = tail[..scan].iter().position(|&b| b == b'\n') {
+                &tail[pos + 1..]
+            } else {
+                &tail[..]
+            }
+        } else {
+            &tail[..]
+        };
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(slice)?;
+        file.flush()?;
+        self.len = slice.len() as u64;
+        Ok(())
+    }
+
+    fn write(&mut self, fields: &str) {
+        if self.path.is_none() {
+            return;
+        }
+        self.ensure_open();
+        if self.file.is_none() {
+            return;
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let line = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {}\n",
+            now.year(),
+            now.month() as u8,
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second(),
+            fields
+        );
+        let data = line.as_bytes();
+        if self.max_bytes > 0 && self.len.saturating_add(data.len() as u64) > self.max_bytes {
+            let keep = (self.max_bytes / 2)
+                .max(1)
+                .min(self.max_bytes.saturating_sub(data.len() as u64));
+            let _ = self.trim_to_target(keep);
+        }
+        use std::io::{Seek, SeekFrom, Write};
+        if let Some(ref mut file) = self.file {
+            let _ = file.seek(SeekFrom::End(0));
+            if file.write_all(data).is_ok() {
+                self.len = self.len.saturating_add(data.len() as u64);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent peer database
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PeerRecord {
@@ -163,9 +306,7 @@ impl PeerRecord {
     }
 
     fn effective_rtt_ms(&self) -> f64 {
-        self.last_rtt_ms
-            .or(self.tcp_rtt_ms)
-            .unwrap_or(500.0)
+        self.last_rtt_ms.or(self.tcp_rtt_ms).unwrap_or(500.0)
     }
 
     fn score(&self, uri: &str) -> f64 {
@@ -223,6 +364,7 @@ impl PeerDb {
         changed
     }
 
+    #[cfg(feature = "auto-peers")]
     fn merge_discovered(&mut self, uris: Vec<String>) -> usize {
         let now = now_unix();
         let mut added = 0usize;
@@ -244,6 +386,7 @@ impl PeerDb {
         added
     }
 
+    #[allow(dead_code)]
     fn prune(&mut self, now: u64) {
         self.entries.retain(|_, rec| {
             rec.last_seen_unix == 0 || now.saturating_sub(rec.last_seen_unix) < DB_PRUNE_AGE_SECS
@@ -254,8 +397,10 @@ impl PeerDb {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.score(k), v.last_ok_unix))
                 .collect();
+            // Keep highest-ok / lowest-score entries.
             items.sort_by(|a, b| {
-                (b.2 > 0).cmp(&(a.2 > 0))
+                (b.2 > 0)
+                    .cmp(&(a.2 > 0))
                     .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
             });
             for (k, _, _) in items.into_iter().skip(DB_MAX_ENTRIES) {
@@ -354,8 +499,10 @@ async fn supervisor_loop(
 ) {
     let mut settings = settings_rx.borrow().clone();
     let mut db = PeerDb::load(&settings.cache_path);
+    let mut dlog = DebugLog::new(settings.debug_log_path.clone(), settings.log_max_bytes);
     let mut db_dirty = false;
     let mut last_save = Instant::now();
+    let mut last_summary = Instant::now();
 
     let mut active_auto: HashSet<String> = HashSet::new();
     let mut rt: HashMap<String, RuntimePeerState> = HashMap::new();
@@ -365,8 +512,19 @@ async fn supervisor_loop(
     let mut grace_until: Option<Instant> = None;
     let mut offline = false;
     let mut last_latency_opt = Instant::now();
+    #[cfg(feature = "auto-peers")]
     let mut last_fetch_attempt: Option<Instant> = None;
 
+    dlog.write(&format!(
+        "ev=start enabled={} target={} man={} db={} cache={}",
+        settings.enabled as u8,
+        settings.target_count,
+        settings.manual_peers.len(),
+        db.entries.len(),
+        settings.cache_path.display()
+    ));
+
+    // Initial tick runs quickly so a fresh node without peers connects right away.
     let mut first_tick = true;
 
     loop {
@@ -385,17 +543,28 @@ async fn supervisor_loop(
                         }
                         db = PeerDb::load(&new_settings.cache_path);
                     }
+                    dlog.reconfigure(new_settings.debug_log_path.clone(), new_settings.log_max_bytes);
+                    // Promote any auto peer that became a manual peer without dropping it.
                     for m in &new_settings.manual_peers {
                         active_auto.remove(m);
                     }
+                    // If auto_peers turned off (or closed-network/whitelist enabled), drop auto peers immediately.
                     if !new_settings.enabled && !active_auto.is_empty() {
                         tracing::info!("auto_peers disabled — removing {} managed peer(s)", active_auto.len());
                         for uri in active_auto.drain() {
+                            dlog.write(&format!("ev=rm uri={} reason=disabled", uri));
                             let _ = core.remove_peer(&uri).await;
                             rt.remove(&uri);
                         }
                         pending_replace = None;
                     }
+                    dlog.write(&format!(
+                        "ev=cfg enabled={} target={} man={} cache={}",
+                        new_settings.enabled as u8,
+                        new_settings.target_count,
+                        new_settings.manual_peers.len(),
+                        new_settings.cache_path.display()
+                    ));
                     settings = new_settings;
                 }
                 _ = tokio::time::sleep(TICK_INTERVAL) => {}
@@ -408,6 +577,7 @@ async fn supervisor_loop(
             break;
         }
 
+        // Sleep / wake detection via wall-clock delta.
         let wall_now = SystemTime::now();
         if let Ok(elapsed) = wall_now.duration_since(last_wall) {
             if elapsed >= WALL_JUMP_THRESHOLD {
@@ -416,6 +586,11 @@ async fn supervisor_loop(
                     elapsed.as_secs(),
                     WAKE_GRACE_PERIOD.as_secs()
                 );
+                dlog.write(&format!(
+                    "ev=state mode=wake jump_s={} grace_s={}",
+                    elapsed.as_secs(),
+                    WAKE_GRACE_PERIOD.as_secs()
+                ));
                 grace_until = Some(Instant::now() + WAKE_GRACE_PERIOD);
                 for st in rt.values_mut() {
                     st.disconnects.clear();
@@ -436,14 +611,15 @@ async fn supervisor_loop(
         let now_u = now_unix();
         let in_grace = grace_until.map_or(false, |g| now_inst < g);
 
+        // Refresh public peer sources periodically (at most every 24h, backoff 1h on attempt).
         #[cfg(feature = "auto-peers")]
         {
-            let stale = now_u.saturating_sub(db.last_fetched_unix) >= SOURCE_REFRESH_INTERVAL.as_secs();
+            let stale = now_u.saturating_sub(db.last_fetched_unix) >= SOURCE_REFRESH_INTERVAL;
             let retry_ok = last_fetch_attempt
                 .map_or(true, |t| t.elapsed() >= Duration::from_secs(3600));
             if !offline && (stale || db.entries.len() < 5) && retry_ok {
                 last_fetch_attempt = Some(now_inst);
-                let fetched = fetch_all_sources().await;
+                let fetched = fetch_all_sources(&mut dlog).await;
                 if !fetched.is_empty() {
                     let added = db.merge_discovered(fetched);
                     db.last_fetched_unix = now_u;
@@ -456,9 +632,8 @@ async fn supervisor_loop(
                 }
             }
         }
-        #[cfg(not(feature = "auto-peers"))]
-        let _ = (&mut last_fetch_attempt, SOURCE_REFRESH_INTERVAL);
 
+        // Snapshot current peers from Core.
         let peers_snap = core.get_peers().await;
         let peer_by_uri: HashMap<&str, &crate::links::LinkPeerInfo> = peers_snap
             .iter()
@@ -473,6 +648,7 @@ async fn supervisor_loop(
             .cloned()
             .collect();
 
+        // Update runtime state for all tracked peers.
         let mut up_count = 0usize;
         let mut recent_drops = 0usize;
         let mut tracked_count = 0usize;
@@ -497,7 +673,10 @@ async fn supervisor_loop(
                         rec.last_seen_unix = now_u;
                         db_dirty = true;
                     }
-                    if st.up_since.map_or(false, |t| now_inst.duration_since(t) >= STABLE_RESET_UPTIME) {
+                    if st
+                        .up_since
+                        .map_or(false, |t| now_inst.duration_since(t) >= STABLE_RESET_UPTIME)
+                    {
                         if let Some(rec) = db.entries.get_mut(uri) {
                             if rec.cooldown_step > 0 || rec.consecutive_fails > 0 || rec.flaps > 0 {
                                 rec.reset_health();
@@ -519,6 +698,7 @@ async fn supervisor_loop(
             }
             st.was_up = is_up;
 
+            // Prune old disconnects outside flap window.
             while let Some(&front) = st.disconnects.front() {
                 if now_inst.duration_since(front) > FLAP_WINDOW {
                     st.disconnects.pop_front();
@@ -526,29 +706,49 @@ async fn supervisor_loop(
                     break;
                 }
             }
-            if st.down_since.map_or(false, |d| now_inst.duration_since(d) <= OFFLINE_DROP_WINDOW) {
+            if st
+                .down_since
+                .map_or(false, |d| now_inst.duration_since(d) <= OFFLINE_DROP_WINDOW)
+            {
                 recent_drops += 1;
             }
         }
 
+        // Offline / local internet failure detection (avoid penalizing peers).
         if tracked_count > 0 && up_count == 0 {
             if recent_drops >= tracked_count.min(2) {
                 if !offline {
-                    tracing::warn!("auto_peers: all peers dropped — assuming local network outage, pausing penalties");
+                    tracing::warn!(
+                        "auto_peers: all peers dropped — assuming local network outage, pausing penalties"
+                    );
+                    dlog.write(&format!(
+                        "ev=state mode=offline reason=all_dropped recent={} tracked={}",
+                        recent_drops, tracked_count
+                    ));
                     offline = true;
                 }
             } else if !offline {
                 let probe_targets = pick_candidates(&db, &HashSet::new(), &HashSet::new(), now_u, 3);
                 if !probe_targets.is_empty() {
                     let results = tcp_probe_batch(&probe_targets).await;
-                    if results.iter().all(|(_, r)| r.is_none()) {
-                        tracing::warn!("auto_peers: connectivity probes failed — entering offline mode");
+                    for (u, res) in &results {
+                        log_probe(&mut dlog, u, res, db.entries.get(u));
+                    }
+                    if results
+                        .iter()
+                        .all(|(_, r)| matches!(r, ProbeOutcome::Err { .. }))
+                    {
+                        tracing::warn!(
+                            "auto_peers: connectivity probes failed — entering offline mode"
+                        );
+                        dlog.write("ev=state mode=offline reason=probes_failed");
                         offline = true;
                     }
                 }
             }
         } else if up_count > 0 && offline {
             tracing::info!("auto_peers: connectivity restored");
+            dlog.write(&format!("ev=state mode=online up={}/{}", up_count, tracked_count));
             offline = false;
         }
 
@@ -556,6 +756,7 @@ async fn supervisor_loop(
             continue;
         }
 
+        // Occasional lightweight zombie probe on ONE idle healthy peer per tick.
         if !in_grace {
             for uri in &tracked_uris {
                 let Some(info) = peer_by_uri.get(uri.as_str()).copied() else {
@@ -565,18 +766,30 @@ async fn supervisor_loop(
                     continue;
                 }
                 let st = rt.entry(uri.clone()).or_default();
-                let due = st.last_probe.map_or(true, |t| now_inst.duration_since(t) >= PROBE_INTERVAL);
+                let due = st
+                    .last_probe
+                    .map_or(true, |t| now_inst.duration_since(t) >= PROBE_INTERVAL);
                 if !due {
                     continue;
                 }
                 st.last_probe = Some(now_inst);
                 let key = info.key;
+                let p_start = Instant::now();
                 match core.proto_handler().send_get_self_request(key).await {
                     Ok(_) => {
                         st.probe_fails = 0;
+                        dlog.write(&format!(
+                            "ev=idle_probe uri={} ok=1 ms={}",
+                            uri,
+                            p_start.elapsed().as_millis()
+                        ));
                     }
-                    Err(_) => {
+                    Err(e) => {
                         st.probe_fails += 1;
+                        dlog.write(&format!(
+                            "ev=idle_probe uri={} ok=0 fails={}/{} err=\"{}\"",
+                            uri, st.probe_fails, PROBE_FAIL_THRESHOLD, e
+                        ));
                         tracing::debug!(
                             "auto_peers: idle probe failed for {} ({}/{})",
                             uri,
@@ -585,9 +798,340 @@ async fn supervisor_loop(
                         );
                     }
                 }
-                break;
+                break; // One probe per tick.
             }
         }
+
+        // Handle pending make-before-break replacement.
+        if let Some(rep) = pending_replace.take() {
+            let new_up = peer_by_uri
+                .get(rep.new_uri.as_str())
+                .map_or(false, |p| p.up);
+            if new_up {
+                tracing::info!(
+                    "auto_peers: replacement {} is up, dropping {}",
+                    rep.new_uri,
+                    rep.old_uri
+                );
+                dlog.write(&format!(
+                    "ev=rm uri={} reason=rep_ok by={}",
+                    rep.old_uri, rep.new_uri
+                ));
+                if active_auto.remove(&rep.old_uri) {
+                    let _ = core.remove_peer(&rep.old_uri).await;
+                    rt.remove(&rep.old_uri);
+                }
+            } else if now_inst.duration_since(rep.started) >= REPLACEMENT_TIMEOUT {
+                tracing::debug!(
+                    "auto_peers: replacement {} timed out, keeping {}",
+                    rep.new_uri,
+                    rep.old_uri
+                );
+                dlog.write(&format!(
+                    "ev=rm uri={} reason=rep_timeout kept={}",
+                    rep.new_uri, rep.old_uri
+                ));
+                if active_auto.remove(&rep.new_uri) {
+                    let _ = core.remove_peer(&rep.new_uri).await;
+                    rt.remove(&rep.new_uri);
+                }
+            } else {
+                pending_replace = Some(rep);
+            }
+        }
+
+        // Evaluate health (only penalize outside grace period and when internet is up).
+        let can_penalize = !in_grace && up_count > 0;
+        let mut healthy_manual = 0usize;
+        let mut healthy_manual_stable = 0usize;
+        let mut healthy_auto: Vec<(String, f64)> = Vec::new();
+        let mut bad_auto: Vec<(String, &'static str)> = Vec::new();
+
+        for uri in &tracked_uris {
+            let st = rt.entry(uri.clone()).or_default();
+            let info = peer_by_uri.get(uri.as_str()).copied();
+            let is_up = info.map_or(false, |p| p.up);
+            let is_manual = manual_set.contains(uri.as_str());
+
+            let flapping = st.disconnects.len() >= FLAP_THRESHOLD;
+            let dead = !is_up
+                && st
+                    .down_since
+                    .map_or(false, |d| now_inst.duration_since(d) >= DEAD_TIMEOUT);
+            let stalled = is_up && st.probe_fails >= PROBE_FAIL_THRESHOLD;
+
+            if is_manual {
+                if is_up && !flapping && !stalled {
+                    healthy_manual += 1;
+                    if st
+                        .up_since
+                        .map_or(false, |t| now_inst.duration_since(t) >= MANUAL_RECOVERY_STABLE)
+                    {
+                        healthy_manual_stable += 1;
+                    }
+                }
+            } else if dead || flapping || stalled {
+                if !in_grace && (can_penalize || dead) {
+                    let reason = if flapping {
+                        "flap"
+                    } else if stalled {
+                        "stalled"
+                    } else {
+                        "dead"
+                    };
+                    bad_auto.push((uri.clone(), reason));
+                    let rec = db.entries.entry(uri.clone()).or_default();
+                    rec.consecutive_fails = rec.consecutive_fails.saturating_add(1);
+                    if flapping {
+                        rec.flaps = rec.flaps.saturating_add(1);
+                    }
+                    rec.apply_cooldown(now_u);
+                    db_dirty = true;
+                }
+            } else if is_up {
+                let rtt = info
+                    .and_then(|p| (p.latency_ms > 0.0).then_some(p.latency_ms))
+                    .or_else(|| db.entries.get(uri).and_then(|r| r.tcp_rtt_ms))
+                    .unwrap_or(500.0);
+                healthy_auto.push((uri.clone(), rtt));
+            }
+        }
+
+        // Remove dead / flapping / stalled auto peers immediately.
+        for (uri, reason) in bad_auto {
+            let cool_s = db
+                .entries
+                .get(&uri)
+                .map(|r| r.cooldown_until_unix.saturating_sub(now_u))
+                .unwrap_or(0);
+            tracing::info!("auto_peers: removing unhealthy auto peer {} ({})", uri, reason);
+            dlog.write(&format!("ev=rm uri={} reason={} cool_s={}", uri, reason, cool_s));
+            active_auto.remove(&uri);
+            let _ = core.remove_peer(&uri).await;
+            rt.remove(&uri);
+        }
+
+        // If manual peers recovered and are stable, drop surplus auto peers.
+        let total_healthy_incl_stable_manual = healthy_manual_stable + healthy_auto.len();
+        if pending_replace.is_none()
+            && total_healthy_incl_stable_manual > settings.target_count
+            && !healthy_auto.is_empty()
+        {
+            healthy_auto
+                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let excess = (total_healthy_incl_stable_manual - settings.target_count)
+                .min(healthy_auto.len());
+            for (uri, _) in healthy_auto.iter().take(excess) {
+                tracing::info!(
+                    "auto_peers: manual peer recovered, releasing surplus auto peer {}",
+                    uri
+                );
+                dlog.write(&format!("ev=rm uri={} reason=manual_recovered", uri));
+                active_auto.remove(uri);
+                let _ = core.remove_peer(uri).await;
+                rt.remove(uri);
+            }
+            healthy_auto.drain(..excess);
+        }
+
+        // Fill up to target_count (counting pending auto peers too so we don't overshoot).
+        let current_total = healthy_manual + active_auto.len();
+        if current_total < settings.target_count {
+            let need = settings.target_count - current_total;
+            let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
+            let exclude_hosts: HashSet<String> =
+                tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+
+            let mut candidates =
+                pick_candidates(&db, &exclude_uris, &exclude_hosts, now_u, TCP_PROBE_BATCH);
+            if candidates.is_empty() {
+                candidates =
+                    pick_candidates(&db, &exclude_uris, &HashSet::new(), now_u, TCP_PROBE_BATCH);
+            }
+
+            if !candidates.is_empty() {
+                let probed = tcp_probe_batch(&candidates).await;
+                let mut ranked: Vec<(String, f64)> = Vec::new();
+                for (uri, outcome) in probed {
+                    let rec = db.entries.entry(uri.clone()).or_default();
+                    match &outcome {
+                        ProbeOutcome::Ok { rtt_ms, .. } => {
+                            rec.tcp_rtt_ms = Some(*rtt_ms);
+                            rec.last_seen_unix = now_u;
+                            db_dirty = true;
+                            ranked.push((uri.clone(), rec.score(&uri)));
+                        }
+                        ProbeOutcome::Err { .. } if can_penalize => {
+                            rec.consecutive_fails = rec.consecutive_fails.saturating_add(1);
+                            rec.apply_cooldown(now_u);
+                            db_dirty = true;
+                        }
+                        _ => {}
+                    }
+                    log_probe(&mut dlog, &uri, &outcome, Some(rec));
+                }
+                ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+                let mut added_hosts = exclude_hosts;
+                let mut added = 0usize;
+                for (uri, score) in ranked {
+                    if added >= need {
+                        break;
+                    }
+                    let host = uri_host_key(&uri);
+                    if added_hosts.contains(&host) {
+                        continue;
+                    }
+                    match core.add_peer(&uri).await {
+                        Ok(()) => {
+                            tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
+                            dlog.write(&format!(
+                                "ev=add uri={} reason=fill score={:.1}",
+                                uri, score
+                            ));
+                            active_auto.insert(uri.clone());
+                            rt.insert(uri, RuntimePeerState::default());
+                            added_hosts.insert(host);
+                            added += 1;
+                        }
+                        Err(e) => {
+                            dlog.write(&format!("ev=add_err uri={} err=\"{}\"", uri, e));
+                            tracing::debug!("auto_peers: failed to add {}: {}", uri, e);
+                        }
+                    }
+                }
+            }
+        } else if pending_replace.is_none()
+            && !in_grace
+            && !healthy_auto.is_empty()
+            && last_latency_opt.elapsed() >= LATENCY_OPT_INTERVAL
+        {
+            // Gentle make-before-break optimization for the slowest idle auto peer.
+            last_latency_opt = now_inst;
+            healthy_auto
+                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let (worst_uri, worst_rtt) = healthy_auto[0].clone();
+            let idle = peer_by_uri
+                .get(worst_uri.as_str())
+                .map_or(false, |p| p.rx_rate == 0 && p.tx_rate == 0);
+
+            if idle && worst_rtt > 20.0 {
+                let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
+                let exclude_hosts: HashSet<String> =
+                    tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+                let candidates =
+                    pick_candidates(&db, &exclude_uris, &exclude_hosts, now_u, TCP_PROBE_BATCH);
+                if !candidates.is_empty() {
+                    let probed = tcp_probe_batch(&candidates).await;
+                    let mut best: Option<(String, f64)> = None;
+                    for (uri, outcome) in probed {
+                        if let ProbeOutcome::Ok { rtt_ms, .. } = &outcome {
+                            let rec = db.entries.entry(uri.clone()).or_default();
+                            rec.tcp_rtt_ms = Some(*rtt_ms);
+                            db_dirty = true;
+                            if best.as_ref().map_or(true, |b| *rtt_ms < b.1) {
+                                best = Some((uri.clone(), *rtt_ms));
+                            }
+                        }
+                        log_probe(&mut dlog, &uri, &outcome, db.entries.get(&uri));
+                    }
+                    if let Some((new_uri, new_rtt)) = best {
+                        if new_rtt <= worst_rtt * LATENCY_OPT_RATIO
+                            && worst_rtt - new_rtt >= LATENCY_OPT_MIN_DIFF_MS
+                        {
+                            if core.add_peer(&new_uri).await.is_ok() {
+                                tracing::info!(
+                                    "auto_peers: trying faster peer {} ({:.1}ms vs {} {:.1}ms)",
+                                    new_uri,
+                                    new_rtt,
+                                    worst_uri,
+                                    worst_rtt
+                                );
+                                dlog.write(&format!(
+                                    "ev=add uri={} reason=faster old={} old_rtt={:.1} new_rtt={:.1}",
+                                    new_uri, worst_uri, worst_rtt, new_rtt
+                                ));
+                                active_auto.insert(new_uri.clone());
+                                rt.insert(new_uri.clone(), RuntimePeerState::default());
+                                pending_replace = Some(PendingReplacement {
+                                    old_uri: worst_uri,
+                                    new_uri,
+                                    started: now_inst,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodic compact summary for analysis.
+        if last_summary.elapsed() >= SUMMARY_INTERVAL {
+            last_summary = now_inst;
+            let cooled = db.entries.values().filter(|r| r.is_cooled(now_u)).count();
+            let mut peer_items = Vec::with_capacity(tracked_uris.len());
+            for uri in &tracked_uris {
+                let kind = if manual_set.contains(uri.as_str()) {
+                    "m"
+                } else {
+                    "a"
+                };
+                let info = peer_by_uri.get(uri.as_str()).copied();
+                let st = rt.get(uri);
+                let up_s = if info.map_or(false, |p| p.up) {
+                    "up"
+                } else {
+                    "dn"
+                };
+                let rtt_s = info
+                    .filter(|p| p.latency_ms > 0.0)
+                    .map(|p| format!("{:.0}ms", p.latency_ms))
+                    .unwrap_or_else(|| "-".to_string());
+                let flaps = st.map_or(0, |s| s.disconnects.len());
+                peer_items.push(format!(
+                    "{}:{}:{}:{}:f{}",
+                    uri_host_key(uri),
+                    kind,
+                    up_s,
+                    rtt_s,
+                    flaps
+                ));
+            }
+            dlog.write(&format!(
+                "ev=sum up={}/{} off={} grace={} auto={} man={} db={} cool={} peers=\"{}\"",
+                up_count,
+                tracked_count,
+                offline as u8,
+                in_grace as u8,
+                active_auto.len(),
+                settings.manual_peers.len(),
+                db.entries.len(),
+                cooled,
+                peer_items.join(",")
+            ));
+        }
+
+        // Throttled atomic save to protect flash storage.
+        if db_dirty && last_save.elapsed() >= DB_SAVE_INTERVAL {
+            if let Err(e) = db.save_atomic(&settings.cache_path) {
+                tracing::debug!(
+                    "auto_peers: failed to save db {}: {}",
+                    settings.cache_path.display(),
+                    e
+                );
+            }
+            db_dirty = false;
+            last_save = Instant::now();
+        }
+    }
+
+    dlog.write(&format!(
+        "ev=stop auto={} db={}",
+        active_auto.len(),
+        db.entries.len()
+    ));
+    if db_dirty {
+        let _ = db.save_atomic(&settings.cache_path);
     }
 }
 
@@ -610,6 +1154,7 @@ fn pick_candidates(
         })
         .collect();
 
+    // Un-cooled first, then lowest score.
     items.sort_by(|a, b| {
         a.2.cmp(&b.2)
             .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -632,13 +1177,76 @@ fn pick_candidates(
     out
 }
 
-async fn tcp_probe_batch(uris: &[String]) -> Vec<(String, Option<f64>)> {
+enum ProbeOutcome {
+    Ok {
+        rtt_ms: f64,
+        fam: &'static str,
+        elapsed_ms: u64,
+    },
+    Err {
+        kind: &'static str,
+        elapsed_ms: u64,
+    },
+}
+
+fn log_probe(dlog: &mut DebugLog, uri: &str, outcome: &ProbeOutcome, rec: Option<&PeerRecord>) {
+    match outcome {
+        ProbeOutcome::Ok {
+            rtt_ms,
+            fam,
+            elapsed_ms,
+        } => {
+            let score = rec.map(|r| r.score(uri)).unwrap_or(*rtt_ms);
+            dlog.write(&format!(
+                "ev=probe uri={} ok=1 fam={} rtt={:.1} score={:.1} ms={}",
+                uri, fam, rtt_ms, score, elapsed_ms
+            ));
+        }
+        ProbeOutcome::Err { kind, elapsed_ms } => {
+            dlog.write(&format!(
+                "ev=probe uri={} ok=0 err={} ms={}",
+                uri, kind, elapsed_ms
+            ));
+        }
+    }
+}
+
+fn classify_io_err(err: &std::io::Error, only_v6: bool) -> &'static str {
+    use std::io::ErrorKind;
+    let msg = err.to_string().to_ascii_lowercase();
+    if err.kind() == ErrorKind::ConnectionRefused {
+        return "refused";
+    }
+    if err.kind() == ErrorKind::TimedOut {
+        return "timeout";
+    }
+    let is_unreach = matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::AddrNotAvailable
+    ) || msg.contains("network is unreachable")
+        || msg.contains("no route to host")
+        || msg.contains("address family")
+        || msg.contains("unreachable");
+    if is_unreach {
+        if only_v6 {
+            "no_v6"
+        } else {
+            "unreachable"
+        }
+    } else {
+        "other"
+    }
+}
+
+/// Measure TCP connect latency (and classify errors, including IPv6-only domains
+/// without IPv6 connectivity) for a batch of peer URIs in parallel.
+async fn tcp_probe_batch(uris: &[String]) -> Vec<(String, ProbeOutcome)> {
     let mut handles = Vec::with_capacity(uris.len());
     for uri in uris {
         let uri = uri.clone();
         handles.push(tokio::spawn(async move {
-            let rtt = tcp_probe_one(&uri).await;
-            (uri, rtt)
+            let outcome = tcp_probe_one(&uri).await;
+            (uri, outcome)
         }));
     }
     let mut out = Vec::with_capacity(uris.len());
@@ -650,22 +1258,117 @@ async fn tcp_probe_batch(uris: &[String]) -> Vec<(String, Option<f64>)> {
     out
 }
 
-async fn tcp_probe_one(uri: &str) -> Option<f64> {
-    let url = Url::parse(uri).ok()?;
-    if url.scheme() == "quic" {
-        return Some(250.0);
-    }
-    let host = url.host_str()?;
-    let port = url.port_or_known_default()?;
-    let target = format!("{}:{}", host, port);
+async fn tcp_probe_one(uri: &str) -> ProbeOutcome {
     let started = Instant::now();
-    let res = tokio::time::timeout(TCP_PROBE_TIMEOUT, TcpStream::connect(&target)).await;
-    match res {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            Some(started.elapsed().as_secs_f64() * 1000.0)
+    let elapsed_ms = || started.elapsed().as_millis() as u64;
+
+    let Ok(url) = Url::parse(uri) else {
+        return ProbeOutcome::Err {
+            kind: "other",
+            elapsed_ms: elapsed_ms(),
+        };
+    };
+    let Some(host) = url.host_str() else {
+        return ProbeOutcome::Err {
+            kind: "dns",
+            elapsed_ms: elapsed_ms(),
+        };
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return ProbeOutcome::Err {
+            kind: "other",
+            elapsed_ms: elapsed_ms(),
+        };
+    };
+    let target = format!("{}:{}", host, port);
+
+    let addrs =
+        match tokio::time::timeout(TCP_PROBE_TIMEOUT, tokio::net::lookup_host(&target)).await {
+            Ok(Ok(iter)) => {
+                let v: Vec<_> = iter.collect();
+                if v.is_empty() {
+                    return ProbeOutcome::Err {
+                        kind: "dns",
+                        elapsed_ms: elapsed_ms(),
+                    };
+                }
+                v
+            }
+            Ok(Err(_)) => {
+                return ProbeOutcome::Err {
+                    kind: "dns",
+                    elapsed_ms: elapsed_ms(),
+                };
+            }
+            Err(_) => {
+                return ProbeOutcome::Err {
+                    kind: "timeout",
+                    elapsed_ms: elapsed_ms(),
+                };
+            }
+        };
+
+    let has_v4 = addrs.iter().any(|a| a.is_ipv4());
+    let has_v6 = addrs.iter().any(|a| a.is_ipv6());
+    let only_v6 = has_v6 && !has_v4;
+
+    // For QUIC, do a zero-packet UDP route check so IPv6-only peers on IPv4-only
+    // hosts are rejected immediately instead of stalling until DEAD_TIMEOUT.
+    if url.scheme() == "quic" {
+        let mut last_kind = "unreachable";
+        for addr in &addrs {
+            let bind_addr = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            match std::net::UdpSocket::bind(bind_addr).and_then(|s| s.connect(addr)) {
+                Ok(()) => {
+                    return ProbeOutcome::Ok {
+                        rtt_ms: 250.0,
+                        fam: if addr.is_ipv6() { "v6" } else { "v4" },
+                        elapsed_ms: elapsed_ms(),
+                    };
+                }
+                Err(e) => {
+                    last_kind = classify_io_err(&e, only_v6);
+                }
+            }
         }
-        _ => None,
+        return ProbeOutcome::Err {
+            kind: last_kind,
+            elapsed_ms: elapsed_ms(),
+        };
+    }
+
+    let deadline = started + TCP_PROBE_TIMEOUT;
+    let mut last_kind = "timeout";
+    for addr in addrs {
+        let rem = match deadline.checked_duration_since(Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => break,
+        };
+        let t0 = Instant::now();
+        match tokio::time::timeout(rem, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                return ProbeOutcome::Ok {
+                    rtt_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    fam: if addr.is_ipv6() { "v6" } else { "v4" },
+                    elapsed_ms: elapsed_ms(),
+                };
+            }
+            Ok(Err(e)) => {
+                last_kind = classify_io_err(&e, only_v6);
+            }
+            Err(_) => {
+                last_kind = "timeout";
+            }
+        }
+    }
+    ProbeOutcome::Err {
+        kind: last_kind,
+        elapsed_ms: elapsed_ms(),
     }
 }
 
@@ -690,7 +1393,10 @@ pub(crate) fn parse_uris_from_text(text: &str) -> Vec<String> {
                 let end = candidate_start
                     .find(|c: char| {
                         c.is_whitespace()
-                            || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')' | '(' | ',' | ';' | '|' | ']' | '}')
+                            || matches!(
+                                c,
+                                '"' | '\'' | '<' | '>' | '`' | ')' | '(' | ',' | ';' | '|' | ']' | '}'
+                            )
                     })
                     .unwrap_or(candidate_start.len());
                 let raw_uri = candidate_start[..end].trim_end_matches(&['.', ','][..]);
@@ -741,51 +1447,112 @@ pub(crate) fn parse_yggpeers_json(body: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "auto-peers")]
-async fn fetch_all_sources() -> Vec<String> {
+async fn fetch_all_sources(dlog: &mut DebugLog) -> Vec<String> {
     let mut all = Vec::new();
     let mut seen = HashSet::new();
 
-    let mut add = |uris: Vec<String>| {
+    let mut add = |uris: Vec<String>| -> (usize, usize) {
+        let total = uris.len();
+        let mut added = 0;
         for u in uris {
             if seen.insert(u.clone()) {
                 all.push(u);
+                added += 1;
             }
         }
+        (total, added)
     };
 
-    if let Ok(body) = http_get(SOURCE_YGGPEERS_JSON).await {
-        add(parse_yggpeers_json(&body));
+    // 1. asciimoth/yggpeers JSON
+    let t0 = Instant::now();
+    match http_get(SOURCE_YGGPEERS_JSON).await {
+        Ok(body) => {
+            let (n, new) = add(parse_yggpeers_json(&body));
+            dlog.write(&format!(
+                "ev=fetch src=yggpeers ok=1 n={} new={} ms={}",
+                n,
+                new,
+                t0.elapsed().as_millis()
+            ));
+        }
+        Err(e) => {
+            dlog.write(&format!(
+                "ev=fetch src=yggpeers ok=0 err=\"{}\" ms={}",
+                e,
+                t0.elapsed().as_millis()
+            ));
+        }
     }
 
-    if let Ok(body) = http_get(SOURCE_PUBLICPEERS_HTML).await {
-        add(parse_uris_from_text(&body));
+    // 2. publicpeers.neilalexander.dev HTML
+    let t0 = Instant::now();
+    match http_get(SOURCE_PUBLICPEERS_HTML).await {
+        Ok(body) => {
+            let (n, new) = add(parse_uris_from_text(&body));
+            dlog.write(&format!(
+                "ev=fetch src=publicpeers ok=1 n={} new={} ms={}",
+                n,
+                new,
+                t0.elapsed().as_millis()
+            ));
+        }
+        Err(e) => {
+            dlog.write(&format!(
+                "ev=fetch src=publicpeers ok=0 err=\"{}\" ms={}",
+                e,
+                t0.elapsed().as_millis()
+            ));
+        }
     }
 
-    if let Ok(tree_json) = http_get(SOURCE_GITHUB_TREE).await {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&tree_json) {
-            let mut md_paths: Vec<String> = val
-                .get("tree")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("blob"))
-                        .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
-                        .filter(|p| p.ends_with(".md") && p.contains('/'))
-                        .map(|p| p.to_string())
-                        .collect()
+    // 3. GitHub public-peers markdown (sample up to MAX_GITHUB_MD_FILES files)
+    let t0 = Instant::now();
+    match http_get(SOURCE_GITHUB_TREE).await {
+        Ok(tree_json) => {
+            let mut md_paths: Vec<String> = serde_json::from_str::<serde_json::Value>(&tree_json)
+                .ok()
+                .and_then(|val| {
+                    val.get("tree").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter(|e| e.get("type").and_then(|t| t.as_str()) == Some("blob"))
+                            .filter_map(|e| e.get("path").and_then(|p| p.as_str()))
+                            .filter(|p| p.ends_with(".md") && p.contains('/'))
+                            .map(|p| p.to_string())
+                            .collect()
+                    })
                 })
                 .unwrap_or_default();
             let seed = now_unix() as usize;
-            if !md_paths.is_empty() {
-                let len = md_paths.len();
+            let len = md_paths.len();
+            if len > 0 {
                 md_paths.rotate_left(seed % len);
             }
+            let mut gh_total = 0usize;
+            let mut gh_new = 0usize;
+            let mut gh_files = 0usize;
             for path in md_paths.into_iter().take(MAX_GITHUB_MD_FILES) {
                 let raw_url = format!("{}{}", SOURCE_GITHUB_RAW_PREFIX, path);
                 if let Ok(md) = http_get(&raw_url).await {
-                    add(parse_uris_from_text(&md));
+                    let (n, new) = add(parse_uris_from_text(&md));
+                    gh_total += n;
+                    gh_new += new;
+                    gh_files += 1;
                 }
             }
+            dlog.write(&format!(
+                "ev=fetch src=github ok=1 files={} n={} new={} ms={}",
+                gh_files,
+                gh_total,
+                gh_new,
+                t0.elapsed().as_millis()
+            ));
+        }
+        Err(e) => {
+            dlog.write(&format!(
+                "ev=fetch src=github ok=0 err=\"{}\" ms={}",
+                e,
+                t0.elapsed().as_millis()
+            ));
         }
     }
 
@@ -794,7 +1561,8 @@ async fn fetch_all_sources() -> Vec<String> {
 
 #[cfg(feature = "auto-peers")]
 fn https_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -849,13 +1617,17 @@ async fn http_get(initial_url: &str) -> Result<String, String> {
                     .connect(sni, tcp)
                     .await
                     .map_err(|e| format!("tls {}: {}", host, e))?;
-                tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+                tls.write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 tls.flush().await.map_err(|e| e.to_string())?;
                 let mut limited = tls.take((MAX_HTTP_BODY + 16384) as u64);
                 limited.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
             } else {
                 let mut tcp = tcp;
-                tcp.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+                tcp.write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 tcp.flush().await.map_err(|e| e.to_string())?;
                 let mut limited = tcp.take((MAX_HTTP_BODY + 16384) as u64);
                 limited.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
@@ -894,7 +1666,9 @@ async fn http_get(initial_url: &str) -> Result<String, String> {
         }
 
         let is_chunked = header_str.lines().any(|l| {
-            let Some((k, v)) = l.split_once(':') else { return false };
+            let Some((k, v)) = l.split_once(':') else {
+                return false;
+            };
             k.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
         });
@@ -929,12 +1703,15 @@ fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, String> {
             break;
         }
         if pos + size > data.len() || out.len() + size > MAX_HTTP_BODY {
-            let take = (data.len().saturating_sub(pos)).min(MAX_HTTP_BODY.saturating_sub(out.len()));
+            let take = data
+                .len()
+                .saturating_sub(pos)
+                .min(MAX_HTTP_BODY.saturating_sub(out.len()));
             out.extend_from_slice(&data[pos..pos + take]);
             break;
         }
         out.extend_from_slice(&data[pos..pos + size]);
-        pos += size + 2;
+        pos += size + 2; // skip trailing \r\n
     }
     Ok(out)
 }

@@ -46,6 +46,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Refresh bundled public peers
+        run: ./contrib/update-peers.sh || true
+
       - name: Log in to GitHub Container Registry
         uses: redhat-actions/podman-login@2e76993ec4585e058ea832c23ee3d885970936af
         with:

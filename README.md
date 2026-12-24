@@ -215,6 +215,10 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `allowed_public_keys` | array | Whitelist of allowed peer keys (empty = allow all) |
 | `auto_reload_interval` | integer | Config file auto-reload check interval in seconds (default: 5, `0` = disabled) |
 | `log_max_bytes` | integer | Max `--logto` log file size in bytes before trimming to half (default: 1048576 / 1 MiB, `0` = unlimited) |
+| `auto_peers` | bool | Automatically discover, rank, and maintain public peers (default: `true`; auto-disabled when `group_password` or `allowed_public_keys` is set) |
+| `auto_peers_count` | integer | Target number of healthy peers to maintain, including working manual peers (default: `3`) |
+| `auto_peers_cache` | string | Path to persist peer stats and cached public peer list (default: auto — Windows: next to config; Linux: `/var/lib/yggdrasil/peers.json`; fallback: `/tmp/yggdrasil-peers.json`) |
+| `auto_peers_debug_log` | string | Optional path for a compact `key=value` auto-peers debug log, trimmed using `log_max_bytes` (default: `""`, disabled) |
 | `[firewall]` | table | Built-in stateful firewall; enabled by default with only ICMPv6 echo (ping) allowed inbound |
 | `[tunnel_routing]` | table | CKR tunnel routing config (`ckr` feature, enabled by default) — see [docs/CKR.md](docs/CKR.md) |
 
@@ -258,7 +262,7 @@ Both `peers` and `listen` accept the following URI schemes:
 | `wss://` | WebSocket over TLS — e.g. behind nginx with a real certificate | `ws` (default) |
 | `quic://` | QUIC over UDP | `quic` (default) |
 
-`ws://host` and `wss://host` default to ports 80/443; a path (e.g. `wss://host/yggdrasil`) is honored when dialing, which allows reverse proxies to route by path. For slim builds (e.g. OpenWrt), `ws` (~300 KiB) and `quic` (~1.2 MiB) can be excluded via `--no-default-features` with a hand-picked feature list, e.g. `--no-default-features --features ctl,tun,systemd` for the smallest useful daemon.
+`ws://host` and `wss://host` default to ports 80/443; a path (e.g. `wss://host/yggdrasil`) is honored when dialing, which allows reverse proxies to route by path. For slim builds (e.g. OpenWrt), `ws` (~300 KiB), `quic` (~1.2 MiB), and `auto-peers` (bundled CA roots via `webpki-roots` for HTTPS peer list fetching; without it, `auto_peers` still uses the bundled fallback list and local cache) can be excluded via `--no-default-features` with a hand-picked feature list, e.g. `--no-default-features --features ctl,tun,systemd` for the smallest useful daemon.
 
 ### Peer URI Query Parameters
 
@@ -385,7 +389,7 @@ sc delete yggdrasil-ng
 Without the `--service` flag, the binary runs as a normal console application and shuts down on Ctrl+C.
 This is the default and recommended mode for development and testing.
 
-## Development
+# Development
 
 ### Running Tests
 

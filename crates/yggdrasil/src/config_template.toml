@@ -85,6 +85,10 @@ auto_peers_count = 3
 # OpenWrt/fallback: /tmp/yggdrasil-peers.json).
 # auto_peers_cache = ""
 
+# Optional path for a compact auto-peers debug log (key=value lines, trimmed
+# using log_max_bytes). Empty = disabled (default).
+# auto_peers_debug_log = ""
+
 # Custom node info that is advertised to other nodes.
 # This can be any TOML table, e.g. { name = "my-node", location = "earth" }
 [node_info]

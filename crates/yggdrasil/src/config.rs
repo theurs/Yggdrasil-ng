@@ -135,6 +135,11 @@ pub struct Config {
     /// Optional path to persist peer statistics and cached public peer lists.
     #[serde(default)]
     pub auto_peers_cache: String,
+
+    /// Optional path for a compact auto-peers debug log (trimmed using `log_max_bytes`).
+    /// Empty = disabled (default).
+    #[serde(default)]
+    pub auto_peers_debug_log: String,
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -289,6 +294,7 @@ impl Default for Config {
             auto_peers: true,
             auto_peers_count: default_auto_peers_count(),
             auto_peers_cache: String::new(),
+            auto_peers_debug_log: String::new(),
         }
     }
 }
