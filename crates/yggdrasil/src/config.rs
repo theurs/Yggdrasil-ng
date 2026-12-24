@@ -121,6 +121,20 @@ pub struct Config {
     /// file is trimmed down to half. Set to 0 to disable the limit.
     #[serde(default = "default_log_max_bytes")]
     pub log_max_bytes: u64,
+
+    /// Automatically discover, rank, and maintain public peers when none are
+    /// configured or when configured peers are dead/flapping. Automatically
+    /// disabled when `group_password` or `allowed_public_keys` is set.
+    #[serde(default = "default_true")]
+    pub auto_peers: bool,
+
+    /// Target number of healthy peers to maintain (including working manual peers).
+    #[serde(default = "default_auto_peers_count")]
+    pub auto_peers_count: usize,
+
+    /// Optional path to persist peer statistics and cached public peer lists.
+    #[serde(default)]
+    pub auto_peers_cache: String,
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -248,6 +262,10 @@ fn default_log_max_bytes() -> u64 {
     1024 * 1024
 }
 
+fn default_auto_peers_count() -> usize {
+    3
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -268,6 +286,9 @@ impl Default for Config {
             group_password: String::new(),
             auto_reload_interval: default_auto_reload_interval(),
             log_max_bytes: default_log_max_bytes(),
+            auto_peers: true,
+            auto_peers_count: default_auto_peers_count(),
+            auto_peers_cache: String::new(),
         }
     }
 }

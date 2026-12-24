@@ -72,6 +72,19 @@ auto_reload_interval = 5
 # trimmed down to half. Set to 0 to disable the limit. Default: 1048576 (1 MiB).
 log_max_bytes = 1048576
 
+# Automatically discover, rank, and maintain public peers when no manual peers
+# are configured or when configured peers are dead/flapping.
+# Automatically disabled when `group_password` or `allowed_public_keys` is set.
+auto_peers = true
+
+# Target number of healthy peers to maintain (including working manual peers).
+auto_peers_count = 3
+
+# Optional path to persist peer latency/flapping stats and cached public peer list.
+# Empty = automatic (Windows: next to config; Linux: /var/lib/yggdrasil/peers.json;
+# OpenWrt/fallback: /tmp/yggdrasil-peers.json).
+# auto_peers_cache = ""
+
 # Custom node info that is advertised to other nodes.
 # This can be any TOML table, e.g. { name = "my-node", location = "earth" }
 [node_info]

@@ -298,8 +298,9 @@ async fn run_node(
 
     let signing_key = resolve_signing_key(&config)?;
     let cli_peers = matches.opt_strs("p");
+    let cfg_path_opt = (!autoconf && !config_path.is_empty()).then_some(config_path.clone());
 
-    let mut node = RunningNode::start(config, cli_peers, signing_key).await?;
+    let mut node = RunningNode::start(config, cli_peers, signing_key, cfg_path_opt.clone()).await?;
     // Wait for shutdown signal
     tracing::info!("Yggdrasil NG started");
 
@@ -408,7 +409,7 @@ async fn run_node(
                 let cli_peers = node.cli_peers.clone();
                 node.stop().await;
 
-                match RunningNode::start(new_cfg, cli_peers.clone(), new_key).await {
+                match RunningNode::start(new_cfg, cli_peers.clone(), new_key, cfg_path_opt.clone()).await {
                     Ok(new_node) => {
                         node = new_node;
                         last_stamp = Some(new_stamp);
@@ -420,7 +421,7 @@ async fn run_node(
                             "Config auto-reload: restart with new config failed ({}), restoring previous config",
                             e
                         );
-                        node = RunningNode::start(old_cfg, cli_peers, old_key).await?;
+                        node = RunningNode::start(old_cfg, cli_peers, old_key, cfg_path_opt.clone()).await?;
                         last_stamp = Some(new_stamp);
                     }
                 }
@@ -507,10 +508,12 @@ struct RunningNode {
     core: std::sync::Arc<Core>,
     rwc: std::sync::Arc<ReadWriteCloser>,
     seed_task: tokio::task::JoinHandle<()>,
+    auto_peers: yggdrasil::auto_peers::AutoPeers,
     #[cfg(feature = "tun")]
     tun: Option<TunAdapter>,
     admin: Option<AdminSocket>,
     config: Config,
+    config_path: Option<String>,
     cli_peers: Vec<String>,
     signing_key: SigningKey,
 }
@@ -520,6 +523,7 @@ impl RunningNode {
         config: Config,
         cli_peers: Vec<String>,
         signing_key: SigningKey,
+        config_path: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut cfg = config.clone();
         cfg.peers = merge_peers(&config.peers, &cli_peers);
@@ -633,14 +637,23 @@ impl RunningNode {
             tracing::warn!("Multicast peer discovery disabled: {}", e);
         }
 
+        let ap_settings = yggdrasil::auto_peers::AutoPeersSettings::from_config(
+            &config,
+            merge_peers(&config.peers, &cli_peers),
+            config_path.as_deref(),
+        );
+        let auto_peers = yggdrasil::auto_peers::AutoPeers::start(core.clone(), ap_settings);
+
         Ok(Self {
             core,
             rwc,
             seed_task,
+            auto_peers,
             #[cfg(feature = "tun")]
             tun,
             admin,
             config,
+            config_path,
             cli_peers,
             signing_key,
         })
@@ -746,6 +759,13 @@ impl RunningNode {
                 }
             }
         }
+
+        let ap_settings = yggdrasil::auto_peers::AutoPeersSettings::from_config(
+            &new_cfg,
+            new_peers.clone(),
+            self.config_path.as_deref(),
+        );
+        self.auto_peers.update(ap_settings);
 
         #[cfg(feature = "ckr")]
         let (ckr_table_changed, ckr_routes_changed, ckr_tun_addrs_changed) = (
@@ -896,6 +916,7 @@ impl RunningNode {
     }
 
     async fn stop(self) {
+        self.auto_peers.shutdown().await;
         self.seed_task.abort();
 
         #[cfg(all(feature = "ckr", feature = "tun"))]

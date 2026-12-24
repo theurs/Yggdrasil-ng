@@ -1,0 +1,16 @@
+# Fallback public Yggdrasil peers (bundled at build time).
+# Refresh before release with: contrib/update-peers.sh
+tls://109.176.250.101:65534
+tls://37.186.113.100:1515
+tls://syd.joel.net.au:8443
+tls://sirsegv.moe:7676
+tls://yg-syd.magicum.net:23700
+tls://yg-mel.magicum.net:23800
+tls://Yggdrasil.UnderEu.Net:37002
+tls://koishi.nadeko.net:44442
+tcp://37.186.113.100:1514
+tcp://Yggdrasil.UnderEu.Net:37001
+tcp://koishi.nadeko.net:44441
+tcp://satori.nadeko.net:44441
+tcp://ygg-1.okade.pro:20000
+tcp://yggdrasil-br.dynv6.net:64040
