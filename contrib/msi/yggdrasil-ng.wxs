@@ -85,6 +85,15 @@
       Impersonate="no"
       Return="check" />
 
+    <!-- Custom action: add missing keys to existing config (single .bak backup if modified) -->
+    <CustomAction
+      Id="NormalizeConfig"
+      FileRef="YggdrasilExe"
+      ExeCommand="--normalize-inplace=&quot;[CommonAppDataFolder]Yggdrasil-ng\yggdrasil.toml&quot;"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <!-- Custom action: ensure service is started when re-running the same MSI (maintenance/repair) -->
     <CustomAction
       Id="StartServiceOnRepair"
@@ -96,6 +105,7 @@
 
     <InstallExecuteSequence>
       <Custom Action="GenerateConfig" Before="StartServices" Condition="NOT REMOVE" />
+      <Custom Action="NormalizeConfig" After="GenerateConfig" Condition="NOT REMOVE" />
       <Custom Action="StartServiceOnRepair" After="StartServices" Condition="Installed AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 

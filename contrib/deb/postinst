@@ -25,16 +25,8 @@ if [ ! -f /etc/yggdrasil/yggdrasil.toml ]; then
     echo "Firewall is enabled by default (ICMPv6 echo only) and public peers are discovered automatically."
     echo ""
 else
-    BACKUP=/var/backups/yggdrasil.toml.$(date +%Y%m%d%H%M%S)
-    mkdir -p /var/backups
-    cp -p /etc/yggdrasil/yggdrasil.toml "$BACKUP"
-    if (umask 077; /usr/bin/yggdrasil --normalize="$BACKUP" > /etc/yggdrasil/yggdrasil.toml.new); then
-        chmod 0640 /etc/yggdrasil/yggdrasil.toml.new
-        chgrp yggdrasil /etc/yggdrasil/yggdrasil.toml.new
-        mv /etc/yggdrasil/yggdrasil.toml.new /etc/yggdrasil/yggdrasil.toml
-    else
-        echo "WARNING: failed to normalize /etc/yggdrasil/yggdrasil.toml (kept as-is, backup at $BACKUP)" >&2
-        rm -f /etc/yggdrasil/yggdrasil.toml.new
+    if ! /usr/bin/yggdrasil --normalize-inplace=/etc/yggdrasil/yggdrasil.toml; then
+        echo "WARNING: failed to normalize /etc/yggdrasil/yggdrasil.toml (kept as-is)" >&2
     fi
 fi
 

@@ -64,6 +64,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = Options::new();
     opts.optflagopt("g", "genconf", "Generate a new configuration (optionally save to FILE)", "FILE");
     opts.optflagopt("", "normalize", "Normalize a config: read from FILE (or stdin if absent), add any missing fields with defaults while preserving user values and comments, and print to stdout", "FILE");
+    opts.optopt("", "normalize-inplace", "Normalize a config file in place (creates a single .bak backup if modified)", "FILE");
     opts.optopt("c", "config", "Config file path (default: yggdrasil.toml)", "FILE");
     opts.optflag("", "autoconf", "Run without a configuration file (use ephemeral keys)");
     opts.optflag("a", "address", "Print the IPv6 address for the given config and exit");
@@ -125,6 +126,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         if is_logs_cmd && matches.opt_present("follow") {
             arguments.insert("follow".to_string(), serde_json::Value::Bool(true));
         }
+        if command.eq_ignore_ascii_case("update") {
+            if let Some(cfg) = matches.opt_str("config") {
+                arguments.insert("config".to_string(), serde_json::Value::String(cfg));
+            }
+        }
 
         return yggdrasil::ctl::run_ctl(&endpoint, json_output, &command, arguments).await;
     }
@@ -154,6 +160,22 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Configuration saved to {}", path);
         } else {
             print!("{}", Config::generate_config_text());
+        }
+        return Ok(());
+    }
+
+    // --normalize-inplace FILE: update config file in place with a single .bak backup.
+    if let Some(path) = matches.opt_str("normalize-inplace") {
+        if !std::path::Path::new(&path).exists() {
+            return Ok(());
+        }
+        match Config::normalize_file_in_place(&path) {
+            Ok(true) => eprintln!("Configuration updated (backup saved to {}.bak)", path),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }

@@ -142,8 +142,8 @@ pub struct Config {
     pub auto_peers_debug_log: String,
 
     /// Automatic update check interval (e.g. `"7d"`, `"12h"`).
-    /// Empty or `"0"` = disabled (so commenting it out disables update checks).
-    #[serde(default)]
+    /// Defaults to `"7d"` when omitted; set to `""` or `"0"` to disable.
+    #[serde(default = "default_auto_update")]
     pub auto_update: String,
 
     /// Built-in NAT traversal ("jumper") for direct QUIC links between Yggdrasil-ng nodes.
@@ -285,6 +285,10 @@ fn default_auto_peers_count() -> usize {
     3
 }
 
+fn default_auto_update() -> String {
+    "7d".to_string()
+}
+
 fn default_jumper_stun_servers() -> Vec<String> {
     vec![
         "stun.sipnet.ru:3478".to_string(),
@@ -326,7 +330,7 @@ impl Default for Config {
             auto_peers_count: default_auto_peers_count(),
             auto_peers_cache: String::new(),
             auto_peers_debug_log: String::new(),
-            auto_update: String::new(),
+            auto_update: default_auto_update(),
             jumper: true,
             jumper_stun_servers: default_jumper_stun_servers(),
         }
@@ -353,20 +357,82 @@ impl Config {
     }
 
     /// Read a TOML config string, add any fields missing from the user's input
-    /// (with their template comments), and return the merged document.
-    /// Preserves user values, formatting, comments, and unknown keys.
+    /// (with their template comments), placed near their template neighbors.
+    /// Skips keys that appear commented out (`# key = ...`) in the same section,
+    /// preserves UTF-8 BOM and CRLF/LF line endings, and leaves unchanged input untouched.
     pub fn normalize_config_text(user_toml: &str) -> Result<String, NormalizeError> {
         use toml_edit::DocumentMut;
 
-        let mut user_doc: DocumentMut = user_toml.parse().map_err(NormalizeError::ParseUser)?;
+        let (has_bom, body) = match user_toml.strip_prefix('\u{feff}') {
+            Some(rest) => (true, rest),
+            None => (false, user_toml),
+        };
+        let use_crlf = body.contains("\r\n");
+
+        let mut user_doc: DocumentMut = body.parse().map_err(NormalizeError::ParseUser)?;
         // Strip the {{PRIVATE_KEY}} placeholder so absent user keys stay empty
         // (genconf is the path that mints keys; normalize must be deterministic).
         let template_text = CONFIG_TEMPLATE.replace("{{PRIVATE_KEY}}", "");
         let template_doc: DocumentMut =
             template_text.parse().map_err(NormalizeError::ParseTemplate)?;
 
-        merge_missing(user_doc.as_table_mut(), template_doc.as_table());
-        Ok(user_doc.to_string())
+        let commented = collect_commented_keys(body);
+        let changed = merge_missing(
+            user_doc.as_table_mut(),
+            template_doc.as_table(),
+            "",
+            &commented,
+        );
+        if !changed {
+            return Ok(user_toml.to_string());
+        }
+
+        let mut rendered = user_doc.to_string();
+        if use_crlf {
+            rendered = rendered.replace("\r\n", "\n").replace('\n', "\r\n");
+        } else {
+            rendered = rendered.replace("\r\n", "\n");
+        }
+        if has_bom {
+            rendered.insert(0, '\u{feff}');
+        }
+        Ok(rendered)
+    }
+
+    /// Normalize a config file in place. Writes nothing if no keys were added.
+    /// Validates that the normalized output parses as `Config`, keeps a single
+    /// overwriting `<path>.bak` backup, and replaces the file atomically.
+    pub fn normalize_file_in_place(path: &str) -> Result<bool, String> {
+        let orig = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path, e))?;
+        let normalized =
+            Self::normalize_config_text(&orig).map_err(|e| format!("normalize {}: {}", path, e))?;
+        if normalized == orig {
+            return Ok(false);
+        }
+
+        let check_body = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
+        toml::from_str::<Config>(check_body)
+            .map_err(|e| format!("normalized config validation failed for {}: {}", path, e))?;
+
+        let bak_path = format!("{}.bak", path);
+        let tmp_path = format!("{}.tmp", path);
+
+        // Single rolling backup (overwrites previous .bak).
+        std::fs::copy(path, &bak_path)
+            .map_err(|e| format!("failed to write backup {}: {}", bak_path, e))?;
+
+        std::fs::write(&tmp_path, normalized.as_bytes())
+            .map_err(|e| format!("failed to write temp {}: {}", tmp_path, e))?;
+
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
+
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("failed to replace {}: {}", path, e))?;
+        Ok(true)
     }
 }
 
@@ -379,32 +445,128 @@ pub enum NormalizeError {
     ParseTemplate(toml_edit::TomlError),
 }
 
-/// Walk `from` in declaration order; for each key absent from `into`, splice
-/// in a clone of the template entry (with its leading comment decor). For
-/// keys present on both sides as tables, recurse. Never overwrite the user's
-/// values, never delete unknown keys.
-fn merge_missing(into: &mut toml_edit::Table, from: &toml_edit::Table) {
-    for (key, template_item) in from.iter() {
+/// Scan TOML text and collect keys that appear commented out (`# key = ...`),
+/// grouped by section name (`""` for top-level).
+fn collect_commented_keys(
+    text: &str,
+) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+    let mut map: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut section = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") {
+            if let Some(end) = line.find("]]") {
+                section = format!("[[{}]]", line[2..end].trim());
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(end) = line.find(']') {
+                section = line[1..end].trim().to_string();
+            }
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            let rest = comment.trim_start();
+            let key_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if key_len > 0 && rest[key_len..].trim_start().starts_with('=') {
+                map.entry(section.clone())
+                    .or_default()
+                    .insert(rest[..key_len].to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Walk `from` in declaration order; for each key absent from `into` (and not
+/// commented out in `commented`), splice in a clone of the template entry (with
+/// its leading comment decor) near its nearest template neighbor. For keys
+/// present on both sides as tables, recurse. Returns true if anything changed.
+fn merge_missing(
+    into: &mut toml_edit::Table,
+    from: &toml_edit::Table,
+    section: &str,
+    commented: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> bool {
+    let mut changed = false;
+    let template_keys: Vec<String> = from.iter().map(|(k, _)| k.to_string()).collect();
+    let mut desired_order: Vec<String> = into.iter().map(|(k, _)| k.to_string()).collect();
+    let mut reordered = false;
+
+    for (t_idx, key) in template_keys.iter().enumerate() {
+        let template_item = from.get(key).expect("key exists in template");
         match into.get_mut(key) {
             None => {
+                let is_commented = commented
+                    .get(section)
+                    .map_or(false, |set| set.contains(key));
+                if is_commented {
+                    continue;
+                }
+
                 into.insert(key, template_item.clone());
-                // Preserve the template's leading comment decor on the key.
                 if let Some(template_key) = from.key(key) {
                     if let Some(mut user_key) = into.key_mut(key) {
                         *user_key.leaf_decor_mut() = template_key.leaf_decor().clone();
                     }
                 }
+
+                // Place near the nearest preceding template key present in `into`,
+                // else before the nearest following template key, else at the end.
+                let insert_at = template_keys[..t_idx]
+                    .iter()
+                    .rev()
+                    .find_map(|prev| desired_order.iter().position(|d| d == prev).map(|p| p + 1))
+                    .or_else(|| {
+                        template_keys[t_idx + 1..]
+                            .iter()
+                            .find_map(|next| desired_order.iter().position(|d| d == next))
+                    })
+                    .unwrap_or(desired_order.len());
+                if insert_at < desired_order.len() {
+                    reordered = true;
+                }
+                desired_order.insert(insert_at, key.clone());
+                changed = true;
             }
             Some(user_item) => {
                 if let (Some(user_tbl), Some(template_tbl)) =
                     (user_item.as_table_mut(), template_item.as_table())
                 {
-                    merge_missing(user_tbl, template_tbl);
+                    let sub_section = if section.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{}.{}", section, key)
+                    };
+                    changed |= merge_missing(user_tbl, template_tbl, &sub_section, commented);
                 }
-                // Arrays-of-tables and scalars: leave the user's choice alone.
             }
         }
     }
+
+    if reordered {
+        let rank: std::collections::HashMap<&str, usize> = desired_order
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        into.sort_values_by(|k1, _, k2, _| {
+            rank.get(k1.get())
+                .unwrap_or(&usize::MAX)
+                .cmp(rank.get(k2.get()).unwrap_or(&usize::MAX))
+        });
+    }
+
+    changed
 }
 
 impl Config {
@@ -671,5 +833,36 @@ mod normalize_tests {
             out.contains("private_key = \"\""),
             "normalize must not mint a key:\n{out}"
         );
+    }
+
+    #[test]
+    fn commented_out_key_is_not_readded() {
+        let input = "private_key = \"\"\n# auto_update = \"7d\"\n# jumper = true\n";
+        let out = Config::normalize_config_text(input).unwrap();
+        assert_eq!(out.matches("auto_update =").count(), 1, "auto_update duplicated:\n{out}");
+        assert!(out.contains("# auto_update = \"7d\""));
+        assert_eq!(out.matches("jumper =").count(), 1, "jumper duplicated:\n{out}");
+        assert!(out.contains("# jumper = true"));
+    }
+
+    #[test]
+    fn missing_key_inserted_near_template_neighbor() {
+        let input = "private_key = \"\"\nauto_peers = true\n# custom\n[node_info]\n";
+        let out = Config::normalize_config_text(input).unwrap();
+        let peers_pos = out.find("auto_peers = true").unwrap();
+        let count_pos = out.find("auto_peers_count =").unwrap();
+        let upd_pos = out.find("auto_update =").unwrap();
+        let node_pos = out.find("[node_info]").unwrap();
+        assert!(peers_pos < count_pos && count_pos < upd_pos && upd_pos < node_pos, "bad order:\n{out}");
+    }
+
+    #[test]
+    fn preserves_crlf_and_bom() {
+        let input = "\u{feff}private_key = \"\"\r\nif_mtu = 1400\r\n";
+        let out = Config::normalize_config_text(input).unwrap();
+        assert!(out.starts_with('\u{feff}'), "BOM lost");
+        assert!(out.contains("\r\n"), "CRLF lost");
+        let bare_lf = out.replace("\r\n", "").contains('\n');
+        assert!(!bare_lf, "mixed LF found:\n{out:?}");
     }
 }

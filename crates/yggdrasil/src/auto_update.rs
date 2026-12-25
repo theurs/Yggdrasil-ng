@@ -43,6 +43,7 @@ const MAX_REDIRECTS: usize = 6;
 pub struct UpdateSettings {
     pub interval: Option<Duration>,
     pub state_path: PathBuf,
+    pub config_path: Option<String>,
 }
 
 impl UpdateSettings {
@@ -51,6 +52,7 @@ impl UpdateSettings {
         Self {
             interval,
             state_path: resolve_state_path(config_path),
+            config_path: config_path.map(|s| s.to_string()),
         }
     }
 }
@@ -406,7 +408,13 @@ async fn updater_loop(mut settings_rx: watch::Receiver<UpdateSettings>, cancel: 
                 let _ = state.save_atomic(&settings.state_path);
 
                 #[cfg(feature = "auto-peers")]
-                match check_and_apply_update(&mut state, &settings.state_path).await {
+                match check_and_apply_update(
+                    &mut state,
+                    &settings.state_path,
+                    settings.config_path.as_deref(),
+                )
+                .await
+                {
                     Ok(true) => {
                         // Installer/restart spawned; wait for shutdown/stop.
                         cancel.cancelled().await;
@@ -441,7 +449,11 @@ async fn updater_loop(mut settings_rx: watch::Receiver<UpdateSettings>, cancel: 
 }
 
 #[cfg(feature = "auto-peers")]
-async fn check_and_apply_update(state: &mut UpdateState, state_path: &Path) -> Result<bool, String> {
+async fn check_and_apply_update(
+    state: &mut UpdateState,
+    state_path: &Path,
+    config_path: Option<&str>,
+) -> Result<bool, String> {
     let manifest_bytes = https_get_bytes(MANIFEST_URL, MAX_MANIFEST_BYTES).await?;
     let sig_bytes = https_get_bytes(SIG_URL, SIGNATURE_LEN).await?;
 
@@ -514,7 +526,7 @@ async fn check_and_apply_update(state: &mut UpdateState, state_path: &Path) -> R
     state.last_attempted_version = manifest.version.clone();
     let _ = state.save_atomic(state_path);
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
@@ -526,7 +538,7 @@ async fn check_and_apply_update(state: &mut UpdateState, state_path: &Path) -> R
 /// Force-check GitHub Releases now and install a newer signed version if available.
 /// Bypasses `auto_update` config and cooldown state.
 #[cfg(feature = "auto-peers")]
-pub async fn run_manual_update() -> Result<String, String> {
+pub async fn run_manual_update(config_path: Option<&str>) -> Result<String, String> {
     if running_in_container() {
         return Ok("Running in a container, skipping update.".to_string());
     }
@@ -584,7 +596,7 @@ pub async fn run_manual_update() -> Result<String, String> {
         ));
     }
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
@@ -593,7 +605,7 @@ pub async fn run_manual_update() -> Result<String, String> {
 }
 
 #[cfg(not(feature = "auto-peers"))]
-pub async fn run_manual_update() -> Result<String, String> {
+pub async fn run_manual_update(_config_path: Option<&str>) -> Result<String, String> {
     Err("Built without HTTPS roots (enable the `auto-peers` feature)".to_string())
 }
 
@@ -611,7 +623,12 @@ fn target_temp_path(version: &str, kind: InstallKind) -> Result<PathBuf, String>
 }
 
 #[cfg(all(feature = "auto-peers", windows))]
-fn apply_update(path: &Path, _version: &str, kind: InstallKind) -> Result<(), String> {
+fn apply_update(
+    path: &Path,
+    _version: &str,
+    kind: InstallKind,
+    _config_path: Option<&str>,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if kind != InstallKind::Msi {
         return Err("unsupported update package kind on Windows".to_string());
@@ -630,7 +647,12 @@ fn apply_update(path: &Path, _version: &str, kind: InstallKind) -> Result<(), St
 }
 
 #[cfg(all(feature = "auto-peers", unix))]
-fn apply_update(path: &Path, version: &str, kind: InstallKind) -> Result<(), String> {
+fn apply_update(
+    path: &Path,
+    version: &str,
+    kind: InstallKind,
+    config_path: Option<&str>,
+) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
@@ -680,6 +702,22 @@ fn apply_update(path: &Path, version: &str, kind: InstallKind) -> Result<(), Str
             std::fs::rename(path, &exe)
                 .map_err(|e| format!("rename {} -> {}: {}", path.display(), exe.display(), e))?;
 
+            // Normalize config using the new binary (adds new template keys with a single .bak).
+            let cfg_to_norm = config_path.or_else(|| {
+                let p = "/etc/yggdrasil/yggdrasil.toml";
+                Path::new(p).exists().then_some(p)
+            });
+            if let Some(cfg) = cfg_to_norm {
+                if Path::new(cfg).exists() {
+                    if let Err(e) = Command::new(&exe)
+                        .arg(format!("--normalize-inplace={}", cfg))
+                        .status()
+                    {
+                        tracing::warn!("auto_update: failed to normalize {}: {}", cfg, e);
+                    }
+                }
+            }
+
             // Trigger service restart outside our cgroup where available.
             if Command::new("systemd-run")
                 .args([
@@ -706,7 +744,12 @@ fn apply_update(path: &Path, version: &str, kind: InstallKind) -> Result<(), Str
 }
 
 #[cfg(all(feature = "auto-peers", not(any(windows, unix))))]
-fn apply_update(_path: &Path, _version: &str, _kind: InstallKind) -> Result<(), String> {
+fn apply_update(
+    _path: &Path,
+    _version: &str,
+    _kind: InstallKind,
+    _config_path: Option<&str>,
+) -> Result<(), String> {
     Err("auto-update install not supported on this platform".to_string())
 }
 

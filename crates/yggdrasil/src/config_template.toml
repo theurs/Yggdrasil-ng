@@ -90,7 +90,7 @@ auto_peers_count = 3
 # auto_peers_debug_log = ""
 
 # Automatically check GitHub Releases for signed updates and install them.
-# Accepts suffixes w/d/h/m/s (or seconds). Comment out or set to ""/"0" to disable.
+# Accepts suffixes w/d/h/m/s (or seconds). Defaults to "7d" when omitted; set to "" or "0" to disable.
 auto_update = "7d"
 
 # Built-in NAT traversal ("jumper") for direct QUIC links between Yggdrasil-ng nodes.

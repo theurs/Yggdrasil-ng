@@ -42,8 +42,9 @@ pub async fn run_ctl(
     }
 
     if command.eq_ignore_ascii_case("update") {
+        let cfg_path = arguments.get("config").and_then(|v| v.as_str());
         println!("Checking for updates...");
-        match crate::auto_update::run_manual_update().await {
+        match crate::auto_update::run_manual_update(cfg_path).await {
             Ok(msg) => {
                 println!("{}", msg);
                 return Ok(());
