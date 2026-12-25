@@ -523,6 +523,80 @@ async fn check_and_apply_update(state: &mut UpdateState, state_path: &Path) -> R
     Ok(true)
 }
 
+/// Force-check GitHub Releases now and install a newer signed version if available.
+/// Bypasses `auto_update` config and cooldown state.
+#[cfg(feature = "auto-peers")]
+pub async fn run_manual_update() -> Result<String, String> {
+    if running_in_container() {
+        return Ok("Running in a container, skipping update.".to_string());
+    }
+
+    let manifest_bytes = https_get_bytes(MANIFEST_URL, MAX_MANIFEST_BYTES).await?;
+    let sig_bytes = https_get_bytes(SIG_URL, SIGNATURE_LEN).await?;
+    verify_signature_with_key(UPDATE_PUBLIC_KEY_HEX, &manifest_bytes, &sig_bytes)?;
+
+    let manifest: ReleaseManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("invalid latest.json: {}", e))?;
+    if parse_semver(&manifest.version).is_none() {
+        return Err(format!("invalid manifest version '{}'", manifest.version));
+    }
+
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer_version(&manifest.version, current) {
+        return Ok(format!(
+            "Already up to date (current: {}, latest: {}).",
+            current, manifest.version
+        ));
+    }
+
+    let Some((asset_name, kind)) = select_asset(&manifest.version, &manifest.assets) else {
+        return Err(format!(
+            "No matching asset for {}/{} in v{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            manifest.version
+        ));
+    };
+    let info = &manifest.assets[&asset_name];
+    let url = format!(
+        "https://github.com/{}/releases/download/v{}/{}",
+        REPO, manifest.version, asset_name
+    );
+
+    println!(
+        "Downloading {} ({} -> {})...",
+        asset_name, current, manifest.version
+    );
+    let dest_path = target_temp_path(&manifest.version, kind)?;
+    let (size, sha256) = match https_download_to_file(&url, &dest_path, info.size).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(e);
+        }
+    };
+
+    if size != info.size || !sha256.eq_ignore_ascii_case(&info.sha256) {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!(
+            "integrity check failed for {} (size {}/{}, sha256 {}/{})",
+            asset_name, size, info.size, sha256, info.sha256
+        ));
+    }
+
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind) {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(e);
+    }
+
+    Ok(format!("Update to {} launched.", manifest.version))
+}
+
+#[cfg(not(feature = "auto-peers"))]
+pub async fn run_manual_update() -> Result<String, String> {
+    Err("Built without HTTPS roots (enable the `auto-peers` feature)".to_string())
+}
+
 #[cfg(feature = "auto-peers")]
 fn target_temp_path(version: &str, kind: InstallKind) -> Result<PathBuf, String> {
     match kind {

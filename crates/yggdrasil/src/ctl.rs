@@ -41,6 +41,17 @@ pub async fn run_ctl(
         return run_restart();
     }
 
+    if command.eq_ignore_ascii_case("update") {
+        println!("Checking for updates...");
+        match crate::auto_update::run_manual_update().await {
+            Ok(msg) => {
+                println!("{}", msg);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
     let request = serde_json::json!({
         "request": command,
         "arguments": arguments,
@@ -398,12 +409,62 @@ fn fit_cell(s: &str, width: usize, truncate: bool) -> String {
     out
 }
 
+/// Restores Windows console mode on exit after enabling VT escape processing.
+#[cfg(windows)]
+struct VtGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+    orig_mode: windows::Win32::System::Console::CONSOLE_MODE,
+}
+
+#[cfg(windows)]
+impl VtGuard {
+    fn enable() -> Option<Self> {
+        use windows::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
+        };
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE).ok()?;
+            if handle.is_invalid() {
+                return None;
+            }
+            let mut mode = CONSOLE_MODE(0);
+            GetConsoleMode(handle, &mut mode).ok()?;
+            if mode.0 & ENABLE_VIRTUAL_TERMINAL_PROCESSING.0 != 0 {
+                return None;
+            }
+            SetConsoleMode(
+                handle,
+                CONSOLE_MODE(mode.0 | ENABLE_VIRTUAL_TERMINAL_PROCESSING.0),
+            )
+            .ok()?;
+            Some(Self {
+                handle,
+                orig_mode: mode,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for VtGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::SetConsoleMode;
+        unsafe {
+            let _ = SetConsoleMode(self.handle, self.orig_mode);
+        }
+    }
+}
+
 /// Live-refreshing compact peer monitor (`yggdrasil top [interval=S]`).
 async fn run_top(endpoint: &str, interval: Duration) -> Result<(), Box<dyn std::error::Error>> {
     let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
     let stream = TcpStream::connect(addr).await.map_err(|e| {
         format!("Failed to connect to admin socket at {}: {}", endpoint, e)
     })?;
+
+    #[cfg(windows)]
+    let _vt_guard = VtGuard::enable();
 
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -419,6 +480,8 @@ async fn run_top(endpoint: &str, interval: Duration) -> Result<(), Box<dyn std::
     let header = ["URI", "State", "Ping", "RX", "TX", "RX Rate", "TX Rate"];
     let mut line = String::new();
     let mut stdout = std::io::stdout().lock();
+    write!(stdout, "\x1b[2J\x1b[H")?;
+    stdout.flush()?;
 
     loop {
         writer.write_all(req_line.as_bytes()).await?;

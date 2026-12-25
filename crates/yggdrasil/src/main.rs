@@ -1394,6 +1394,7 @@ fn print_ctl_commands() {
     println!("  Logs & service:");
     println!("    log|logs [N|lines=N] [-f]  (show last N log lines, default 50, optionally follow)");
     println!("    restart  (restart the system service: systemd/init.d on Linux, SCM on Windows)");
+    println!("    update   (check GitHub Releases for a newer signed version and install it)");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    dump [file=<PATH>] [sample_ms=<MS>]  (write CPU/state diagnostic JSON dump)");

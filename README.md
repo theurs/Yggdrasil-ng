@@ -174,6 +174,7 @@ yggdrasil getTree
 - `top [interval=<S>]` - Live-refreshing peer table (default: 1s)
 - `log` / `logs [N|lines=N] [-f]` - Show last N log lines from the daemon (default: 50), optionally follow
 - `restart` - Restart the system service (`yggdrasil` on Linux, `yggdrasil-ng` on Windows)
+- `update` - Check GitHub Releases for a newer signed version and install it
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
 *Remote queries:*
