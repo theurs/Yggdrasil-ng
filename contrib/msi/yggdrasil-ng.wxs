@@ -63,10 +63,6 @@
           <File Id="WintunDll" Source="$(var.BinDir)\wintun.dll" KeyPath="yes" />
         </Component>
 
-        <Component Id="ConfigScript" Guid="926d554b-af25-43c3-bcf3-07401f9e85f5">
-          <File Id="UpdateConfigBat" Source="$(var.SrcDir)\updateconfig.bat" KeyPath="yes" />
-        </Component>
-
       </Directory>
     </StandardDirectory>
 
@@ -83,21 +79,20 @@
     <!-- Custom action: generate config if missing -->
     <CustomAction
       Id="GenerateConfig"
-      Directory="INSTALLDIR"
-      ExeCommand="[INSTALLDIR]updateconfig.bat &quot;[INSTALLDIR]yggdrasil.exe&quot; &quot;[CommonAppDataFolder]Yggdrasil-ng\yggdrasil.toml&quot;"
+      FileRef="YggdrasilExe"
+      ExeCommand="--genconf=&quot;[CommonAppDataFolder]Yggdrasil-ng\yggdrasil.toml&quot; --no-replace"
       Execute="deferred"
       Impersonate="no"
-      Return="ignore" />
+      Return="check" />
 
     <InstallExecuteSequence>
-      <Custom Action="GenerateConfig" Before="StartServices" Condition="NOT Installed" />
+      <Custom Action="GenerateConfig" Before="StartServices" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
 
     <!-- Feature tree -->
     <Feature Id="Complete" Level="1">
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="WintunDll" />
-      <ComponentRef Id="ConfigScript" />
       <ComponentRef Id="ConfigDir" />
     </Feature>
 

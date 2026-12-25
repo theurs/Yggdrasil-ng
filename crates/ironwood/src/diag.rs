@@ -1,11 +1,45 @@
 //! Lock-free diagnostic counters and non-blocking snapshots for diagnosing CPU spins.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use crate::crypto::PublicKey;
 use crate::router::PeerId;
 use crate::wire::PeerPort;
+
+#[cfg(target_has_atomic = "64")]
+pub use std::sync::atomic::AtomicU64;
+
+/// Fallback `AtomicU64` for 32-bit targets without 64-bit atomics (e.g. `mips`/`mipsel`).
+#[cfg(not(target_has_atomic = "64"))]
+#[derive(Default)]
+pub struct AtomicU64(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl AtomicU64 {
+    #[inline]
+    pub const fn new(val: u64) -> Self {
+        Self(std::sync::Mutex::new(val))
+    }
+
+    #[inline]
+    pub fn load(&self, _order: Ordering) -> u64 {
+        *self.0.lock().unwrap()
+    }
+
+    #[inline]
+    pub fn store(&self, val: u64, _order: Ordering) {
+        *self.0.lock().unwrap() = val;
+    }
+
+    #[inline]
+    pub fn fetch_add(&self, val: u64, _order: Ordering) -> u64 {
+        let mut guard = self.0.lock().unwrap();
+        let prev = *guard;
+        *guard = prev.wrapping_add(val);
+        prev
+    }
+}
 
 #[inline]
 pub(crate) fn inc(counter: &AtomicU64) {

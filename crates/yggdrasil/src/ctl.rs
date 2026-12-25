@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::time::Duration;
+
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -8,6 +11,16 @@ pub async fn run_ctl(
     command: &str,
     arguments: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if command.eq_ignore_ascii_case("top") {
+        let interval = arguments
+            .get("interval")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0)
+            .clamp(0.2, 9.0);
+        return run_top(endpoint, Duration::from_secs_f64(interval)).await;
+    }
+
     let request = serde_json::json!({
         "request": command,
         "arguments": arguments,
@@ -365,10 +378,171 @@ fn fit_cell(s: &str, width: usize, truncate: bool) -> String {
     out
 }
 
+/// Live-refreshing compact peer monitor (`yggdrasil top [interval=S]`).
+async fn run_top(endpoint: &str, interval: Duration) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
+    let stream = TcpStream::connect(addr).await.map_err(|e| {
+        format!("Failed to connect to admin socket at {}: {}", endpoint, e)
+    })?;
+
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let req_line = format!(
+        "{}\n",
+        serde_json::to_string(&serde_json::json!({
+            "request": "getPeers",
+            "arguments": {},
+            "keepalive": true,
+        }))?
+    );
+
+    let header = ["URI", "State", "Ping", "RX", "TX", "RX Rate", "TX Rate"];
+    let mut line = String::new();
+    let mut stdout = std::io::stdout().lock();
+
+    loop {
+        writer.write_all(req_line.as_bytes()).await?;
+        writer.flush().await?;
+
+        line.clear();
+        if reader.read_line(&mut line).await? == 0 {
+            break;
+        }
+        let resp: serde_json::Value = serde_json::from_str(line.trim())?;
+        if resp.get("status").and_then(|v| v.as_str()) != Some("success") {
+            let err = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Err(format!("admin error: {}", err).into());
+        }
+
+        let peers = resp["response"]
+            .get("peers")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let rows: Vec<Vec<String>> = peers
+            .iter()
+            .map(|peer| {
+                let uri = strip_key_param(&json_str(peer, "uri"));
+                let up = peer.get("up").and_then(|v| v.as_bool()).unwrap_or(false);
+                let state = if up { "Up" } else { "Down" }.into();
+                let ping = peer
+                    .get("latency")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| {
+                        if ms > 0.0 {
+                            format!("{:.1}ms", ms)
+                        } else {
+                            "-".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "-".into());
+                let rx = peer
+                    .get("bytes_recvd")
+                    .and_then(|v| v.as_u64())
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".into());
+                let tx = peer
+                    .get("bytes_sent")
+                    .and_then(|v| v.as_u64())
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".into());
+                let rx_rate = peer
+                    .get("rx_rate")
+                    .and_then(|v| v.as_u64())
+                    .map(|r| {
+                        if r > 0 {
+                            format!("{}/s", format_bytes(r))
+                        } else {
+                            "-".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "-".into());
+                let tx_rate = peer
+                    .get("tx_rate")
+                    .and_then(|v| v.as_u64())
+                    .map(|r| {
+                        if r > 0 {
+                            format!("{}/s", format_bytes(r))
+                        } else {
+                            "-".into()
+                        }
+                    })
+                    .unwrap_or_else(|| "-".into());
+                vec![uri, state, ping, rx, tx, rx_rate, tx_rate]
+            })
+            .collect();
+
+        let (term_w, term_h) = terminal_dims();
+        let mut lines = format_table(&header, &rows, Some(0), term_w);
+        if let Some(h) = term_h {
+            lines.truncate(h.saturating_sub(1).max(1));
+        }
+
+        // Home cursor, clear each line tail, then clear remaining screen to avoid flicker.
+        write!(stdout, "\x1b[H")?;
+        for l in &lines {
+            let fitted = match term_w {
+                Some(w) => fit_line(l, w),
+                None => l.clone(),
+            };
+            writeln!(stdout, "{}\x1b[K", fitted)?;
+        }
+        write!(stdout, "\x1b[J")?;
+        stdout.flush()?;
+
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove the `key=...` query parameter from a peer URI, keeping any other params.
+fn strip_key_param(uri: &str) -> String {
+    let Some((base, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && !p.starts_with("key="))
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{}?{}", base, kept.join("&"))
+    }
+}
+
+/// Hard-cap a rendered line to `width` characters so narrow terminals never wrap.
+fn fit_line(s: &str, width: usize) -> String {
+    if width == 0 || s.chars().count() <= width {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Terminal dimensions `(width, height)`, or `(None, None)` when not a TTY.
+fn terminal_dims() -> (Option<usize>, Option<usize>) {
+    match terminal_size::terminal_size() {
+        Some((terminal_size::Width(w), terminal_size::Height(h))) => {
+            (Some(w as usize), Some(h as usize))
+        }
+        None => (None, None),
+    }
+}
+
 /// Terminal width in columns, or `None` when stdout isn't a terminal
 /// (redirected to a file or a pipe — leave the output untruncated there).
 fn terminal_width() -> Option<usize> {
-    terminal_size::terminal_size().map(|(terminal_size::Width(w), _)| w as usize)
+    terminal_dims().0
 }
 
 fn json_str(obj: &serde_json::Value, key: &str) -> String {
@@ -490,6 +664,25 @@ mod tests {
         let (header, rows) = sample();
         let lines = format_table(&header, &rows, None, Some(20));
         assert!(lines[1].starts_with("tls://[201:23b0:9e11:2a7c:4d5f::1]:7743"));
+    }
+
+    #[test]
+    fn strip_key_param_removes_only_key() {
+        assert_eq!(
+            strip_key_param("tls://host:443?key=abcd"),
+            "tls://host:443"
+        );
+        assert_eq!(
+            strip_key_param("tls://host:443?key=abcd&sni=example.com"),
+            "tls://host:443?sni=example.com"
+        );
+        assert_eq!(strip_key_param("tcp://host:1234"), "tcp://host:1234");
+    }
+
+    #[test]
+    fn fit_line_clamps_narrow_terminal() {
+        assert_eq!(fit_line("abcdef", 4), "abc…");
+        assert_eq!(fit_line("abcd", 4), "abcd");
     }
 }
 

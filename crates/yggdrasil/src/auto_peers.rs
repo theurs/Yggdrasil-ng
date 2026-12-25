@@ -141,6 +141,31 @@ fn uri_host_key(uri: &str) -> String {
         .unwrap_or_else(|| uri.to_ascii_lowercase())
 }
 
+/// Canonical endpoint key ignoring query parameters (so `...?key=...` and
+/// bare `scheme://host:port` entries collapse into a single peer record).
+fn uri_endpoint_key(uri: &str) -> String {
+    match Url::parse(uri) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+            let port = u.port_or_known_default().unwrap_or(0);
+            format!(
+                "{}://{}:{}{}",
+                u.scheme().to_ascii_lowercase(),
+                host,
+                port,
+                u.path()
+            )
+        }
+        Err(_) => uri.split('?').next().unwrap_or(uri).to_ascii_lowercase(),
+    }
+}
+
+fn uri_has_pinned_key(uri: &str) -> bool {
+    Url::parse(uri)
+        .ok()
+        .map_or(false, |u| u.query_pairs().any(|(k, _)| k == "key"))
+}
+
 fn scheme_bonus_ms(uri: &str) -> f64 {
     if uri.starts_with("tls://") || uri.starts_with("wss://") || uri.starts_with("quic://") {
         0.0
@@ -337,6 +362,24 @@ impl PeerRecord {
         self.cooldown_until_unix = 0;
         self.flaps = self.flaps.saturating_sub(1);
     }
+
+    fn merge_from(&mut self, other: &PeerRecord) {
+        self.tcp_rtt_ms = match (self.tcp_rtt_ms, other.tcp_rtt_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.last_rtt_ms = match (self.last_rtt_ms, other.last_rtt_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.flaps = self.flaps.max(other.flaps);
+        self.consecutive_fails = self.consecutive_fails.max(other.consecutive_fails);
+        self.cooldown_step = self.cooldown_step.max(other.cooldown_step);
+        self.cooldown_until_unix = self.cooldown_until_unix.max(other.cooldown_until_unix);
+        self.last_seen_unix = self.last_seen_unix.max(other.last_seen_unix);
+        self.last_ok_unix = self.last_ok_unix.max(other.last_ok_unix);
+        self.last_probed_unix = self.last_probed_unix.max(other.last_probed_unix);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -354,7 +397,38 @@ impl PeerDb {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         db.seed_defaults();
+        db.dedup_entries();
         db
+    }
+
+    /// Collapse duplicate entries pointing to the same `scheme://host:port/path`
+    /// (e.g. with and without `?key=...`), preferring pinned keys and merging stats.
+    fn dedup_entries(&mut self) -> bool {
+        let orig_len = self.entries.len();
+        let mut best: HashMap<String, (String, PeerRecord)> = HashMap::with_capacity(orig_len);
+        for (uri, rec) in std::mem::take(&mut self.entries) {
+            let ep = uri_endpoint_key(&uri);
+            match best.get_mut(&ep) {
+                Some((best_uri, best_rec)) => {
+                    let new_pinned = uri_has_pinned_key(&uri);
+                    let cur_pinned = uri_has_pinned_key(best_uri);
+                    let prefer_new = (new_pinned && !cur_pinned)
+                        || (new_pinned == cur_pinned
+                            && (uri.len(), uri.as_str()) < (best_uri.len(), best_uri.as_str()));
+                    best_rec.merge_from(&rec);
+                    if prefer_new {
+                        *best_uri = uri;
+                    }
+                }
+                None => {
+                    best.insert(ep, (uri, rec));
+                }
+            }
+        }
+        for (_, (uri, rec)) in best {
+            self.entries.insert(uri, rec);
+        }
+        self.entries.len() != orig_len
     }
 
     fn seed_defaults(&mut self) -> bool {
@@ -369,17 +443,27 @@ impl PeerDb {
                 changed = true;
             }
         }
+        changed |= self.dedup_entries();
         changed
     }
 
     #[cfg(feature = "auto-peers")]
     fn merge_discovered(&mut self, uris: Vec<String>) -> usize {
         let now = now_unix();
+        let mut known_eps: HashSet<String> = self
+            .entries
+            .keys()
+            .map(|u| uri_endpoint_key(u))
+            .collect();
         let mut added = 0usize;
         for uri in uris {
+            let ep = uri_endpoint_key(&uri);
             if let Some(rec) = self.entries.get_mut(&uri) {
                 rec.last_seen_unix = now;
             } else {
+                if known_eps.insert(ep) {
+                    added += 1;
+                }
                 self.entries.insert(
                     uri,
                     PeerRecord {
@@ -387,9 +471,9 @@ impl PeerDb {
                         ..Default::default()
                     },
                 );
-                added += 1;
             }
         }
+        self.dedup_entries();
         self.prune(now);
         added
     }
@@ -963,8 +1047,26 @@ async fn supervisor_loop(
             rt.remove(&uri);
         }
 
-        // If manual peers recovered and are stable, drop surplus auto peers.
+        // If manual peers recovered and are stable, drop surplus auto peers
+        // (release any down/pending auto peers first so they don't linger until DEAD_TIMEOUT).
         let total_healthy_incl_stable_manual = healthy_manual_stable + healthy_auto.len();
+        if pending_replace.is_none() && total_healthy_incl_stable_manual >= settings.target_count {
+            let down_auto: Vec<String> = active_auto
+                .iter()
+                .filter(|u| !healthy_auto.iter().any(|(hu, _)| hu == *u))
+                .cloned()
+                .collect();
+            for uri in down_auto {
+                tracing::info!(
+                    "auto_peers: manual peer recovered, releasing down auto peer {}",
+                    uri
+                );
+                dlog.write(&format!("ev=rm uri={} reason=manual_recovered", uri));
+                active_auto.remove(&uri);
+                let _ = core.remove_peer(&uri).await;
+                rt.remove(&uri);
+            }
+        }
         if pending_replace.is_none()
             && total_healthy_incl_stable_manual > settings.target_count
             && !healthy_auto.is_empty()
@@ -1935,5 +2037,35 @@ mod tests {
         cfg.group_password.clear();
         cfg.allowed_public_keys.push("00".repeat(32));
         assert!(!AutoPeersSettings::from_config(&cfg, vec![], None).enabled);
+    }
+
+    #[test]
+    fn dedup_entries_prefers_pinned_key() {
+        let mut db = PeerDb::default();
+        db.entries.insert(
+            "tls://example.com:8884".to_string(),
+            PeerRecord {
+                tcp_rtt_ms: Some(120.0),
+                last_probed_unix: 10,
+                ..Default::default()
+            },
+        );
+        db.entries.insert(
+            "tls://example.com:8884?key=abcd".to_string(),
+            PeerRecord {
+                tcp_rtt_ms: Some(100.0),
+                consecutive_fails: 1,
+                ..Default::default()
+            },
+        );
+        assert!(db.dedup_entries());
+        assert_eq!(db.entries.len(), 1);
+        let rec = db
+            .entries
+            .get("tls://example.com:8884?key=abcd")
+            .expect("pinned entry kept");
+        assert_eq!(rec.tcp_rtt_ms, Some(100.0));
+        assert_eq!(rec.last_probed_unix, 10);
+        assert_eq!(rec.consecutive_fails, 1);
     }
 }

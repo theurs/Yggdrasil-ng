@@ -1,9 +1,10 @@
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap as HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ironwood::diag::AtomicU64;
 use ironwood::Addr;
 use tokio::sync::Mutex;
 

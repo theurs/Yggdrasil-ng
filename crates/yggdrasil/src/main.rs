@@ -6,7 +6,7 @@ use tracing_subscriber::{fmt, EnvFilter};
 
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ const DEDUP_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_DEDUP_KEY_LEN: usize = 512;
 const TRIM_NEWLINE_SCAN: usize = 4096;
 
-static LOG_MAX_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_LOG_MAX_BYTES);
+static LOG_MAX_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_LOG_MAX_BYTES as usize);
 static LOG_STATE: OnceLock<Arc<Mutex<DedupState>>> = OnceLock::new();
 
 /// Tokio worker threads for the daemon.
@@ -944,7 +944,7 @@ impl RunningNode {
 }
 
 fn set_log_max_bytes(max_bytes: u64) {
-    LOG_MAX_BYTES.store(max_bytes, Ordering::Relaxed);
+    LOG_MAX_BYTES.store(max_bytes.min(usize::MAX as u64) as usize, Ordering::Relaxed);
     if max_bytes > 0 {
         if let Some(state) = LOG_STATE.get() {
             if let Ok(mut guard) = state.lock() {
@@ -1057,7 +1057,7 @@ impl LogSink {
     fn write_raw(&mut self, data: &[u8]) {
         match self {
             LogSink::File(rf) => {
-                let max = LOG_MAX_BYTES.load(Ordering::Relaxed);
+                let max = LOG_MAX_BYTES.load(Ordering::Relaxed) as u64;
                 let _ = rf.write_bytes(data, max);
             }
             LogSink::Stderr => {
@@ -1262,7 +1262,7 @@ fn init_logging(loglevel: &str, logto: Option<&str>) {
 
         if let Some(path) = logto {
             // Log files always get timestamps
-            let max_bytes = LOG_MAX_BYTES.load(Ordering::Relaxed);
+            let max_bytes = LOG_MAX_BYTES.load(Ordering::Relaxed) as u64;
             let rf = RotatingFile::open(path, max_bytes).unwrap_or_else(|e| {
                 eprintln!("Failed to open log file {}: {}", path, e);
                 std::process::exit(1);
@@ -1316,6 +1316,7 @@ fn print_ctl_commands() {
     println!("Commands (control mode):");
     println!("  Local queries:");
     println!("    list, getSelf, getPeers, getTree, getPaths, getSessions, getTUN, getMulticastInterfaces");
+    println!("    top [interval=<S>]  (live peer table, default 1s)");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    dump [file=<PATH>] [sample_ms=<MS>]  (write CPU/state diagnostic JSON dump)");
