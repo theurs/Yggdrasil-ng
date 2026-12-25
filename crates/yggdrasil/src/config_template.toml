@@ -93,6 +93,25 @@ auto_peers_count = 3
 # Accepts suffixes w/d/h/m/s (or seconds). Comment out or set to ""/"0" to disable.
 auto_update = "7d"
 
+# Built-in NAT traversal ("jumper") for direct QUIC links between Yggdrasil-ng nodes.
+# Uses encrypted in-band signaling (no extra firewall port needed). Automatically
+# disabled when `node_info_privacy = true`, and respects `allowed_public_keys`.
+jumper = true
+# jumper_stun_servers = [
+#     "stun.sipnet.ru:3478",
+#     "stun.sipnet.net:3478",
+#     "stun.comtube.ru:3478",
+#     "stun.demos.ru:3478",
+#     "stun.chathelp.ru:3478",
+#     "stun.zadarma.com:3478",
+#     "stun.cloudflare.com:3478",
+#     "stun.l.google.com:19302",
+#     "stun1.l.google.com:19302",
+#     "stun2.l.google.com:19302",
+#     "stun.nextcloud.com:443",
+#     "stun.stunprotocol.org:3478",
+# ]
+
 # Custom node info that is advertised to other nodes.
 # This can be any TOML table, e.g. { name = "my-node", location = "earth" }
 [node_info]

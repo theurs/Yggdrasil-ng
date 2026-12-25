@@ -145,6 +145,15 @@ pub struct Config {
     /// Empty or `"0"` = disabled (so commenting it out disables update checks).
     #[serde(default)]
     pub auto_update: String,
+
+    /// Built-in NAT traversal ("jumper") for direct QUIC links between Yggdrasil-ng nodes.
+    /// Automatically disabled when `node_info_privacy = true`.
+    #[serde(default = "default_true")]
+    pub jumper: bool,
+
+    /// STUN servers used by the built-in jumper.
+    #[serde(default = "default_jumper_stun_servers")]
+    pub jumper_stun_servers: Vec<String>,
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -276,6 +285,23 @@ fn default_auto_peers_count() -> usize {
     3
 }
 
+fn default_jumper_stun_servers() -> Vec<String> {
+    vec![
+        "stun.sipnet.ru:3478".to_string(),
+        "stun.sipnet.net:3478".to_string(),
+        "stun.comtube.ru:3478".to_string(),
+        "stun.demos.ru:3478".to_string(),
+        "stun.chathelp.ru:3478".to_string(),
+        "stun.zadarma.com:3478".to_string(),
+        "stun.cloudflare.com:3478".to_string(),
+        "stun.l.google.com:19302".to_string(),
+        "stun1.l.google.com:19302".to_string(),
+        "stun2.l.google.com:19302".to_string(),
+        "stun.nextcloud.com:443".to_string(),
+        "stun.stunprotocol.org:3478".to_string(),
+    ]
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -301,6 +327,8 @@ impl Default for Config {
             auto_peers_cache: String::new(),
             auto_peers_debug_log: String::new(),
             auto_update: String::new(),
+            jumper: true,
+            jumper_stun_servers: default_jumper_stun_servers(),
         }
     }
 }

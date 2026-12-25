@@ -222,6 +222,9 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `auto_peers_count` | integer | Target number of healthy peers to maintain, including working manual peers (default: `3`) |
 | `auto_peers_cache` | string | Path to persist peer stats and cached public peer list (default: auto — Windows: next to config; Linux: `/var/lib/yggdrasil/peers.json`; fallback: `/tmp/yggdrasil-peers.json`) |
 | `auto_peers_debug_log` | string | Optional path for a compact `key=value` auto-peers debug log, trimmed using `log_max_bytes` (default: `""`, disabled) |
+| `auto_update` | string | Auto-update check interval for signed GitHub Releases, e.g. `"7d"`, `"12h"` (default template: `"7d"`; empty / `"0"` / commented out = disabled) |
+| `jumper` | bool | Built-in NAT traversal (direct QUIC links between Yggdrasil-ng nodes via encrypted in-band signaling, default: `true`; auto-disabled when `node_info_privacy = true`) |
+| `jumper_stun_servers` | array | STUN servers used by the built-in jumper (defaults to a list of RU/CIS and global servers) |
 | `[firewall]` | table | Built-in stateful firewall; enabled by default with only ICMPv6 echo (ping) allowed inbound |
 | `[tunnel_routing]` | table | CKR tunnel routing config (`ckr` feature, enabled by default) — see [docs/CKR.md](docs/CKR.md) |
 
@@ -392,8 +395,6 @@ sc delete yggdrasil-ng
 Without the `--service` flag, the binary runs as a normal console application and shuts down on Ctrl+C.
 This is the default and recommended mode for development and testing.
 
-**Заменить на:**
-```markdown
 # Development
 
 ### Running Tests

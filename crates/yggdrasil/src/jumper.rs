@@ -1,0 +1,1173 @@
+//! Built-in NAT traversal ("jumper") for direct QUIC links between Yggdrasil-ng nodes.
+//!
+//! Signaling runs over `proto.rs` (`TYPE_PROTO_JUMPER`), so no extra port needs to be
+//! opened in the built-in firewall. Each address family uses a single UDP socket
+//! shared between STUN lookups, hole-punch probes, and `quinn` (works identically on
+//! Linux, Windows, and OpenWrt).
+
+#[cfg(feature = "quic")]
+use std::collections::{HashMap, VecDeque};
+#[cfg(any(feature = "quic", test))]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+#[cfg(feature = "quic")]
+use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(feature = "quic")]
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "quic")]
+use tokio::sync::{mpsc, watch};
+#[cfg(feature = "quic")]
+use tokio::task::JoinHandle;
+#[cfg(feature = "quic")]
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Config;
+use crate::core::Core;
+
+#[cfg(any(feature = "quic", test))]
+const STUN_MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+#[cfg(any(feature = "quic", test))]
+const PROBE_MAGIC: &[u8; 4] = b"JPRP";
+#[cfg(any(feature = "quic", test))]
+const ACK_MAGIC: &[u8; 4] = b"JPRA";
+
+#[cfg(feature = "quic")]
+const TICK_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(feature = "quic")]
+const WALL_JUMP_THRESHOLD: Duration = Duration::from_secs(30);
+#[cfg(feature = "quic")]
+const WAKE_GRACE_PERIOD: Duration = Duration::from_secs(25);
+#[cfg(feature = "quic")]
+const STUN_CACHE_TTL: Duration = Duration::from_secs(180);
+#[cfg(feature = "quic")]
+const STUN_TIMEOUT: Duration = Duration::from_millis(1200);
+#[cfg(feature = "quic")]
+const PUNCH_RETRIES: usize = 16;
+#[cfg(feature = "quic")]
+const PUNCH_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(feature = "quic")]
+const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(feature = "quic")]
+const QUIC_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "quic")]
+const QUALITY_INTERVAL: Duration = Duration::from_secs(15);
+#[cfg(feature = "quic")]
+const QUALITY_MIN_PACKETS: u64 = 20;
+#[cfg(feature = "quic")]
+const QUALITY_LOSS_LIMIT: f64 = 0.15;
+#[cfg(feature = "quic")]
+const QUALITY_BAD_SAMPLES: u32 = 3;
+#[cfg(feature = "quic")]
+const QUALITY_RTT_SAMPLES: u32 = 4;
+#[cfg(feature = "quic")]
+const QUALITY_RTT_FLOOR: Duration = Duration::from_millis(100);
+#[cfg(feature = "quic")]
+const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
+#[cfg(feature = "quic")]
+const FLAP_THRESHOLD: usize = 3;
+#[cfg(feature = "quic")]
+const FAIL_COOLDOWNS_SECS: &[u64] = &[15, 60, 300, 900];
+#[cfg(feature = "quic")]
+const PENALTY_COOLDOWNS_SECS: &[u64] = &[1800, 7200];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumperSettings {
+    /// Respects both `cfg.jumper` and `cfg.node_info_privacy`.
+    pub enabled: bool,
+    pub stun_servers: Vec<String>,
+}
+
+impl JumperSettings {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            enabled: cfg.jumper && !cfg.node_info_privacy,
+            stun_servers: cfg.jumper_stun_servers.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum JumperSignal {
+    Offer {
+        id: u64,
+        token: u64,
+        cands: Vec<SocketAddr>,
+        sym: bool,
+    },
+    Answer {
+        id: u64,
+        token: u64,
+        cands: Vec<SocketAddr>,
+        sym: bool,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Minimal RFC 5389 STUN codec (Binding Request / XOR-MAPPED-ADDRESS)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "quic")]
+pub(crate) fn encode_stun_request(txid: &[u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x00;
+    pkt[1] = 0x01; // Binding Request
+    pkt[4..8].copy_from_slice(&STUN_MAGIC);
+    pkt[8..20].copy_from_slice(txid);
+    pkt
+}
+
+#[cfg(any(feature = "quic", test))]
+pub(crate) fn decode_stun_response(buf: &[u8]) -> Option<([u8; 12], SocketAddr)> {
+    if buf.len() < 20 || buf[0] != 0x01 || buf[1] != 0x01 || buf[4..8] != STUN_MAGIC {
+        return None;
+    }
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if buf.len() < 20 + msg_len {
+        return None;
+    }
+    let mut txid = [0u8; 12];
+    txid.copy_from_slice(&buf[8..20]);
+
+    let mut pos = 20;
+    let end = 20 + msg_len;
+    let mut fallback = None;
+
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+        pos += 4;
+        if pos + attr_len > end {
+            break;
+        }
+        let val = &buf[pos..pos + attr_len];
+        pos += (attr_len + 3) & !3; // 4-byte padding
+
+        match attr_type {
+            0x0020 => {
+                // XOR-MAPPED-ADDRESS
+                if let Some(addr) = parse_stun_addr(val, Some(&txid)) {
+                    return Some((txid, addr));
+                }
+            }
+            0x0001 => {
+                // MAPPED-ADDRESS
+                if fallback.is_none() {
+                    fallback = parse_stun_addr(val, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fallback.map(|addr| (txid, addr))
+}
+
+#[cfg(any(feature = "quic", test))]
+fn parse_stun_addr(val: &[u8], xor_txid: Option<&[u8; 12]>) -> Option<SocketAddr> {
+    if val.len() < 4 {
+        return None;
+    }
+    let family = val[1];
+    let mut port = u16::from_be_bytes([val[2], val[3]]);
+    if xor_txid.is_some() {
+        port ^= u16::from_be_bytes([STUN_MAGIC[0], STUN_MAGIC[1]]);
+    }
+    match family {
+        0x01 if val.len() >= 8 => {
+            let mut ip = [val[4], val[5], val[6], val[7]];
+            if xor_txid.is_some() {
+                for i in 0..4 {
+                    ip[i] ^= STUN_MAGIC[i];
+                }
+            }
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port))
+        }
+        0x02 if val.len() >= 20 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&val[4..20]);
+            if let Some(txid) = xor_txid {
+                for i in 0..4 {
+                    ip[i] ^= STUN_MAGIC[i];
+                }
+                for i in 0..12 {
+                    ip[4 + i] ^= txid[i];
+                }
+            }
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip)), port))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "quic", test))]
+fn encode_probe(magic: &[u8; 4], token: u64) -> [u8; 12] {
+    let mut pkt = [0u8; 12];
+    pkt[0..4].copy_from_slice(magic);
+    pkt[4..12].copy_from_slice(&token.to_le_bytes());
+    pkt
+}
+
+#[cfg(any(feature = "quic", test))]
+fn decode_probe(buf: &[u8]) -> Option<(bool, u64)> {
+    if buf.len() != 12 {
+        return None;
+    }
+    let is_ack = if &buf[0..4] == PROBE_MAGIC {
+        false
+    } else if &buf[0..4] == ACK_MAGIC {
+        true
+    } else {
+        return None;
+    };
+    let token = u64::from_le_bytes(buf[4..12].try_into().ok()?);
+    Some((is_ack, token))
+}
+
+// ---------------------------------------------------------------------------
+// Non-QUIC fallback stub
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "quic"))]
+pub struct Jumper;
+
+#[cfg(not(feature = "quic"))]
+impl Jumper {
+    pub fn start(_core: Arc<Core>, _settings: JumperSettings) -> Self {
+        Self
+    }
+
+    pub fn update(&self, _settings: JumperSettings) {}
+
+    pub async fn shutdown(self) {}
+}
+
+// ---------------------------------------------------------------------------
+// QUIC-backed implementation
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "quic")]
+pub struct Jumper {
+    settings_tx: watch::Sender<JumperSettings>,
+    cancel: CancellationToken,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[cfg(feature = "quic")]
+impl Jumper {
+    pub fn start(core: Arc<Core>, settings: JumperSettings) -> Self {
+        let (settings_tx, settings_rx) = watch::channel(settings);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(jumper_loop(core, settings_rx, cancel.clone()));
+        Self {
+            settings_tx,
+            cancel,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn update(&self, settings: JumperSettings) {
+        let _ = self.settings_tx.send(settings);
+    }
+
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        if let Some(mut handle) = self.handle.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Default, Debug)]
+struct DemuxState {
+    stun_waiters: HashMap<[u8; 12], tokio::sync::oneshot::Sender<SocketAddr>>,
+    punch_waiters: HashMap<u64, mpsc::UnboundedSender<(SocketAddr, bool)>>,
+}
+
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct DemuxUdpSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    state: Arc<std::sync::Mutex<DemuxState>>,
+}
+
+#[cfg(feature = "quic")]
+impl quinn::AsyncUdpSocket for DemuxUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        loop {
+            let n = match self.inner.poll_recv(cx, bufs, meta) {
+                std::task::Poll::Ready(Ok(n)) => n,
+                other => return other,
+            };
+            let mut kept = 0usize;
+            for i in 0..n {
+                let len = meta[i].len;
+                let single = len == meta[i].stride;
+                let mut consumed = false;
+
+                if single && len >= 20 {
+                    if let Some((txid, addr)) = decode_stun_response(&bufs[i][..len]) {
+                        if let Ok(mut st) = self.state.lock() {
+                            if let Some(tx) = st.stun_waiters.remove(&txid) {
+                                let _ = tx.send(addr);
+                                consumed = true;
+                            }
+                        }
+                    }
+                }
+                if !consumed && single && len == 12 {
+                    if let Some((is_ack, token)) = decode_probe(&bufs[i][..len]) {
+                        let remote = meta[i].addr;
+                        if let Ok(mut st) = self.state.lock() {
+                            if let Some(tx) = st.punch_waiters.get(&token) {
+                                if tx.send((remote, is_ack)).is_err() {
+                                    st.punch_waiters.remove(&token);
+                                }
+                                consumed = true;
+                            }
+                        }
+                    }
+                }
+
+                if !consumed {
+                    if kept != i {
+                        let (left, right) = bufs.split_at_mut(i);
+                        left[kept][..len].copy_from_slice(&right[0][..len]);
+                        meta[kept] = meta[i];
+                    }
+                    kept += 1;
+                }
+            }
+            if kept > 0 || n == 0 {
+                return std::task::Poll::Ready(Ok(kept));
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+#[cfg(feature = "quic")]
+struct SharedFamily {
+    endpoint: quinn::Endpoint,
+    sender: Arc<std::net::UdpSocket>,
+    demux: Arc<std::sync::Mutex<DemuxState>>,
+    is_ipv4: bool,
+}
+
+#[cfg(feature = "quic")]
+impl SharedFamily {
+    fn new(
+        bind_addr: SocketAddr,
+        server_cfg: quinn::ServerConfig,
+        client_cfg: quinn::ClientConfig,
+    ) -> Result<Self, String> {
+        let std_sock = crate::transport::quic::make_udp_socket(bind_addr)?;
+        let sender = Arc::new(
+            std_sock
+                .try_clone()
+                .map_err(|e| format!("clone udp socket: {}", e))?,
+        );
+        let runtime = quinn::default_runtime().ok_or("no async runtime for QUIC")?;
+        let inner = runtime
+            .wrap_udp_socket(std_sock)
+            .map_err(|e| format!("wrap udp socket: {}", e))?;
+        let demux = Arc::new(std::sync::Mutex::new(DemuxState::default()));
+        let abstract_sock: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(DemuxUdpSocket {
+            inner,
+            state: demux.clone(),
+        });
+        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            abstract_sock,
+            runtime,
+        )
+        .map_err(|e| format!("jumper quic endpoint: {}", e))?;
+        endpoint.set_default_client_config(client_cfg);
+        Ok(Self {
+            endpoint,
+            sender,
+            demux,
+            is_ipv4: bind_addr.is_ipv4(),
+        })
+    }
+
+    async fn stun_query(&self, server: &str) -> Result<SocketAddr, String> {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server)
+            .await
+            .map_err(|e| format!("dns {}: {}", server, e))?
+            .filter(|a| a.is_ipv4() == self.is_ipv4)
+            .collect();
+        let Some(target) = addrs.into_iter().next() else {
+            return Err(format!("no matching address for {}", server));
+        };
+
+        let txid: [u8; 12] = rand::random();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.demux.lock().unwrap().stun_waiters.insert(txid, tx);
+
+        let pkt = encode_stun_request(&txid);
+        if let Err(e) = self.sender.send_to(&pkt, target) {
+            self.demux.lock().unwrap().stun_waiters.remove(&txid);
+            return Err(format!("send {}: {}", server, e));
+        }
+
+        let res = tokio::time::timeout(STUN_TIMEOUT, rx).await;
+        self.demux.lock().unwrap().stun_waiters.remove(&txid);
+        match res {
+            Ok(Ok(addr)) => Ok(addr),
+            Ok(Err(_)) => Err("stun waiter dropped".to_string()),
+            Err(_) => Err(format!("stun timeout {}", server)),
+        }
+    }
+
+    async fn punch(&self, remote: SocketAddr, token: u64) -> Option<SocketAddr> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.demux.lock().unwrap().punch_waiters.insert(token, tx);
+
+        let mut target = remote;
+        let mut send_ack = false;
+        let mut got_ack = false;
+        let mut left = PUNCH_RETRIES;
+
+        while left > 0 {
+            left -= 1;
+            let pkt = if send_ack {
+                encode_probe(ACK_MAGIC, token)
+            } else {
+                encode_probe(PROBE_MAGIC, token)
+            };
+            let _ = self.sender.send_to(&pkt, target);
+
+            let wait = tokio::time::sleep(PUNCH_INTERVAL);
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    msg = rx.recv() => {
+                        let Some((from, is_ack)) = msg else {
+                            self.demux.lock().unwrap().punch_waiters.remove(&token);
+                            return None;
+                        };
+                        target = from;
+                        if !is_ack && !send_ack {
+                            send_ack = true;
+                            let ack = encode_probe(ACK_MAGIC, token);
+                            let _ = self.sender.send_to(&ack, target);
+                        } else if is_ack && !got_ack {
+                            got_ack = true;
+                            send_ack = true;
+                            let ack = encode_probe(ACK_MAGIC, token);
+                            let _ = self.sender.send_to(&ack, target);
+                            left = left.min(2);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.demux.lock().unwrap().punch_waiters.remove(&token);
+        got_ack.then_some(target)
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Clone)]
+struct StunCache {
+    cands: Vec<SocketAddr>,
+    symmetric: bool,
+    updated: Instant,
+}
+
+#[cfg(feature = "quic")]
+#[derive(Default)]
+struct PeerJumpState {
+    in_flight: bool,
+    cooldown_until: Option<Instant>,
+    fail_step: usize,
+    penalty_step: usize,
+    disconnects: VecDeque<Instant>,
+    last_attempt_id: u64,
+}
+
+#[cfg(feature = "quic")]
+impl PeerJumpState {
+    fn in_cooldown(&self, now: Instant) -> bool {
+        self.cooldown_until.map_or(false, |t| now < t)
+    }
+
+    fn record_fail(&mut self, now: Instant) {
+        let idx = self.fail_step.min(FAIL_COOLDOWNS_SECS.len() - 1);
+        self.cooldown_until = Some(now + Duration::from_secs(FAIL_COOLDOWNS_SECS[idx]));
+        self.fail_step = (self.fail_step + 1).min(FAIL_COOLDOWNS_SECS.len());
+    }
+
+    fn record_penalty(&mut self, now: Instant) {
+        let idx = self.penalty_step.min(PENALTY_COOLDOWNS_SECS.len() - 1);
+        self.cooldown_until = Some(now + Duration::from_secs(PENALTY_COOLDOWNS_SECS[idx]));
+        self.penalty_step = (self.penalty_step + 1).min(PENALTY_COOLDOWNS_SECS.len());
+    }
+
+    fn record_ok(&mut self) {
+        self.fail_step = 0;
+        self.cooldown_until = None;
+    }
+
+    fn record_disconnect(&mut self, now: Instant) {
+        self.disconnects.push_back(now);
+        while let Some(&front) = self.disconnects.front() {
+            if now.duration_since(front) > FLAP_WINDOW {
+                self.disconnects.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.disconnects.len() >= FLAP_THRESHOLD {
+            self.record_penalty(now);
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+enum AttemptOutcome {
+    Connected { key: [u8; 32], bad_quality: bool },
+    Failed { key: [u8; 32] },
+    Skipped { key: [u8; 32] },
+}
+
+#[cfg(feature = "quic")]
+async fn jumper_loop(
+    core: Arc<Core>,
+    mut settings_rx: watch::Receiver<JumperSettings>,
+    cancel: CancellationToken,
+) {
+    let server_cfg = match crate::transport::quic::build_server_config(
+        core.tls_server_config.read().await.clone(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("jumper: server config error: {}", e);
+            return;
+        }
+    };
+    let client_cfg = match crate::transport::quic::build_client_config(
+        core.tls_client_config.read().await.clone(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("jumper: client config error: {}", e);
+            return;
+        }
+    };
+
+    let fam4 = SharedFamily::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        server_cfg.clone(),
+        client_cfg.clone(),
+    )
+    .ok()
+    .map(Arc::new);
+    let fam6 = SharedFamily::new(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        server_cfg,
+        client_cfg,
+    )
+    .ok()
+    .map(Arc::new);
+
+    if fam4.is_none() && fam6.is_none() {
+        tracing::warn!("jumper: failed to bind any UDP socket");
+        return;
+    }
+
+    let (sig_tx, mut sig_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
+    let (done_tx, mut done_rx) = mpsc::channel::<AttemptOutcome>(64);
+    core.proto_handler().set_jumper_tx(Some(sig_tx)).await;
+
+    // Spawn QUIC accept loops on shared endpoints.
+    let mut accept_handles = Vec::new();
+    for fam in fam4.iter().chain(fam6.iter()) {
+        let ep = fam.endpoint.clone();
+        let core_c = core.clone();
+        let cancel_c = cancel.clone();
+        let done_c = done_tx.clone();
+        accept_handles.push(tokio::spawn(async move {
+            accept_loop(ep, core_c, done_c, cancel_c).await;
+        }));
+    }
+
+    let mut peer_states: HashMap<[u8; 32], PeerJumpState> = HashMap::new();
+    let mut pending_answers: HashMap<u64, tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool)>> =
+        HashMap::new();
+    let mut stun_cache: Option<StunCache> = None;
+    let mut dead_stun: HashMap<String, Instant> = HashMap::new();
+    let mut last_wall = SystemTime::now();
+    let mut grace_until: Option<Instant> = None;
+    let mut settings = settings_rx.borrow().clone();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = settings_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+                settings = settings_rx.borrow().clone();
+                if !settings.enabled {
+                    stun_cache = None;
+                }
+            }
+            Some(outcome) = done_rx.recv() => {
+                let now = Instant::now();
+                match outcome {
+                    AttemptOutcome::Connected { key, bad_quality } => {
+                        let st = peer_states.entry(key).or_default();
+                        st.in_flight = false;
+                        if bad_quality {
+                            st.record_penalty(now);
+                        } else {
+                            st.record_ok();
+                            st.record_disconnect(now);
+                        }
+                    }
+                    AttemptOutcome::Failed { key } => {
+                        let st = peer_states.entry(key).or_default();
+                        st.in_flight = false;
+                        st.record_fail(now);
+                    }
+                    AttemptOutcome::Skipped { key } => {
+                        let st = peer_states.entry(key).or_default();
+                        st.in_flight = false;
+                    }
+                }
+            }
+            Some((from_key, raw)) = sig_rx.recv() => {
+                if !settings.enabled || !core.is_key_allowed(&from_key) {
+                    continue;
+                }
+                let Ok(sig) = serde_json::from_slice::<JumperSignal>(&raw) else {
+                    continue;
+                };
+                match sig {
+                    JumperSignal::Answer { id, token: _, cands, sym } => {
+                        if let Some(tx) = pending_answers.remove(&id) {
+                            let _ = tx.send((cands, sym));
+                        }
+                    }
+                    JumperSignal::Offer { id, token, cands, sym } => {
+                        // Ignore glare if our key is larger (we are initiator for this pair).
+                        if core.public_key > from_key {
+                            continue;
+                        }
+                        if core.active_links.has_key(&from_key).await {
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let st = peer_states.entry(from_key).or_default();
+                        if st.in_flight || st.in_cooldown(now) {
+                            continue;
+                        }
+                        let Some(cache) = resolve_stun_cached(
+                            &settings.stun_servers,
+                            &fam4,
+                            &fam6,
+                            &mut stun_cache,
+                            &mut dead_stun,
+                        ).await else {
+                            continue;
+                        };
+                        if cache.symmetric && sym {
+                            st.record_fail(now);
+                            continue;
+                        }
+                        let Some((fam, remote_cand)) = pick_common_cand(&fam4, &fam6, &cache.cands, &cands) else {
+                            continue;
+                        };
+                        let answer = JumperSignal::Answer {
+                            id,
+                            token,
+                            cands: cache.cands.clone(),
+                            sym: cache.symmetric,
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&answer) {
+                            let _ = core.proto_handler().send_jumper_message(from_key, bytes).await;
+                        }
+                        st.in_flight = true;
+                        st.last_attempt_id = id;
+                        let done_c = done_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = fam.punch(remote_cand, token).await;
+                            // Server side accepts in accept_loop; release in_flight after punch window.
+                            let _ = done_c.send(AttemptOutcome::Skipped { key: from_key }).await;
+                        });
+                    }
+                }
+            }
+            _ = tokio::time::sleep(TICK_INTERVAL) => {
+                // Sleep/wake detection.
+                let wall_now = SystemTime::now();
+                if let Ok(elapsed) = wall_now.duration_since(last_wall) {
+                    if elapsed >= WALL_JUMP_THRESHOLD {
+                        tracing::debug!("jumper: wall-clock jumped {}s, resetting STUN cache and cooldowns", elapsed.as_secs());
+                        stun_cache = None;
+                        dead_stun.clear();
+                        for st in peer_states.values_mut() {
+                            st.cooldown_until = None;
+                            st.fail_step = 0;
+                            st.disconnects.clear();
+                        }
+                        grace_until = Some(Instant::now() + WAKE_GRACE_PERIOD);
+                    }
+                }
+                last_wall = wall_now;
+
+                let now = Instant::now();
+                if !settings.enabled || grace_until.map_or(false, |g| now < g) {
+                    continue;
+                }
+                // Pause when completely offline.
+                if core.active_links.get_peers().await.is_empty() {
+                    continue;
+                }
+
+                let sessions = core.get_sessions().await;
+                let mut target_key = None;
+                for s in sessions {
+                    if s.key == core.public_key || core.public_key <= s.key {
+                        continue; // Larger key initiates Offer to prevent glare.
+                    }
+                    if !core.is_key_allowed(&s.key) {
+                        continue;
+                    }
+                    if core.active_links.has_key(&s.key).await {
+                        continue;
+                    }
+                    let st = peer_states.entry(s.key).or_default();
+                    if st.in_flight || st.in_cooldown(now) {
+                        continue;
+                    }
+                    target_key = Some(s.key);
+                    break;
+                }
+
+                let Some(peer_key) = target_key else {
+                    continue;
+                };
+
+                let Some(cache) = resolve_stun_cached(
+                    &settings.stun_servers,
+                    &fam4,
+                    &fam6,
+                    &mut stun_cache,
+                    &mut dead_stun,
+                ).await else {
+                    continue;
+                };
+
+                let id: u64 = rand::random();
+                let token: u64 = rand::random();
+                let (ans_tx, ans_rx) = tokio::sync::oneshot::channel();
+                pending_answers.insert(id, ans_tx);
+
+                let offer = JumperSignal::Offer {
+                    id,
+                    token,
+                    cands: cache.cands.clone(),
+                    sym: cache.symmetric,
+                };
+                let Ok(bytes) = serde_json::to_vec(&offer) else {
+                    pending_answers.remove(&id);
+                    continue;
+                };
+                if core.proto_handler().send_jumper_message(peer_key, bytes).await.is_err() {
+                    pending_answers.remove(&id);
+                    continue;
+                }
+
+                let st = peer_states.entry(peer_key).or_default();
+                st.in_flight = true;
+                st.last_attempt_id = id;
+
+                // Wait for Answer in background so the main loop stays responsive.
+                let fam4_c = fam4.clone();
+                let fam6_c = fam6.clone();
+                let core_c = core.clone();
+                let done_c = done_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(Ok((remote_cands, remote_sym))) =
+                        tokio::time::timeout(Duration::from_secs(6), ans_rx).await
+                    else {
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    };
+                    if cache.symmetric && remote_sym {
+                        tracing::debug!("jumper: both peers behind symmetric NAT, skipping");
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    }
+                    let Some((fam, remote_cand)) =
+                        pick_common_cand(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
+                    else {
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    };
+
+                    let Some(punched_addr) = fam.punch(remote_cand, token).await else {
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    };
+
+                    let connecting = match fam.endpoint.connect(punched_addr, "yggdrasil") {
+                        Ok(c) => c,
+                        Err(_) => {
+                            let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                            return;
+                        }
+                    };
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await
+                    else {
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    };
+                    let Ok(Ok((send, recv))) =
+                        tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.open_bi()).await
+                    else {
+                        conn.close(0u32.into(), b"stream error");
+                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
+                        return;
+                    };
+
+                    let mon_conn = conn.clone();
+                    let qstream =
+                        crate::transport::quic::wrap_stream(conn, send, recv, punched_addr);
+                    let uri = format!("quic://{}", punched_addr);
+                    tracing::info!("jumper: direct link established to {}", uri);
+
+                    let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag.clone()));
+
+                    let _ = crate::links::handle_connection(
+                        crate::links::LinkType::Ephemeral,
+                        crate::links::LinkOptions::default(),
+                        crate::links::Stream::Quic(qstream),
+                        &core_c,
+                        &core_c.active_links,
+                        &uri,
+                    )
+                    .await;
+
+                    q_handle.abort();
+                    let bad_quality = q_flag.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = done_c
+                        .send(AttemptOutcome::Connected {
+                            key: peer_key,
+                            bad_quality,
+                        })
+                        .await;
+                });
+
+                // Prune stale unanswered entries.
+                if pending_answers.len() > 32 {
+                    pending_answers.retain(|_, tx| !tx.is_closed());
+                }
+            }
+        }
+    }
+
+    core.proto_handler().set_jumper_tx(None).await;
+    for fam in fam4.iter().chain(fam6.iter()) {
+        fam.endpoint.close(0u32.into(), b"shutdown");
+    }
+    for h in accept_handles {
+        h.abort();
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn accept_loop(
+    endpoint: quinn::Endpoint,
+    core: Arc<Core>,
+    _done_tx: mpsc::Sender<AttemptOutcome>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let incoming = tokio::select! {
+            _ = cancel.cancelled() => break,
+            inc = endpoint.accept() => match inc {
+                Some(i) => i,
+                None => break,
+            },
+        };
+        let core_c = core.clone();
+        tokio::spawn(async move {
+            let remote = incoming.remote_address();
+            let Ok(Ok(conn)) = tokio::time::timeout(QUIC_CONNECT_TIMEOUT, incoming).await else {
+                return;
+            };
+            let Ok(Ok((send, recv))) =
+                tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.accept_bi()).await
+            else {
+                conn.close(1u32.into(), b"stream error");
+                return;
+            };
+            let mon_conn = conn.clone();
+            let qstream = crate::transport::quic::wrap_stream(conn, send, recv, remote);
+            let uri = format!("quic://{}", remote);
+            tracing::info!("jumper: accepted direct link from {}", uri);
+            let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag));
+            let _ = crate::links::handle_connection(
+                crate::links::LinkType::Incoming,
+                crate::links::LinkOptions::default(),
+                crate::links::Stream::Quic(qstream),
+                &core_c,
+                &core_c.active_links,
+                &uri,
+            )
+            .await;
+            q_handle.abort();
+        });
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn monitor_conn_quality(
+    conn: quinn::Connection,
+    bad_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut prev_sent = 0u64;
+    let mut prev_lost = 0u64;
+    let mut base_rtt: Option<Duration> = None;
+    let mut loss_strikes = 0u32;
+    let mut rtt_strikes = 0u32;
+
+    loop {
+        tokio::select! {
+            _ = conn.closed() => break,
+            _ = tokio::time::sleep(QUALITY_INTERVAL) => {}
+        }
+        let path = conn.stats().path;
+        let d_sent = path.sent_packets.saturating_sub(prev_sent);
+        let d_lost = path.lost_packets.saturating_sub(prev_lost);
+        prev_sent = path.sent_packets;
+        prev_lost = path.lost_packets;
+
+        if d_sent >= QUALITY_MIN_PACKETS {
+            let ratio = d_lost as f64 / d_sent as f64;
+            if ratio > QUALITY_LOSS_LIMIT {
+                loss_strikes += 1;
+                if loss_strikes >= QUALITY_BAD_SAMPLES {
+                    tracing::warn!(
+                        "jumper: closing degraded direct link (loss={:.1}%)",
+                        ratio * 100.0
+                    );
+                    bad_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    conn.close(2u32.into(), b"high packet loss");
+                    break;
+                }
+            } else {
+                loss_strikes = 0;
+            }
+        }
+
+        if !path.rtt.is_zero() {
+            let b = match base_rtt {
+                Some(prev) => prev.min(path.rtt),
+                None => path.rtt,
+            };
+            base_rtt = Some(b);
+            if path.rtt > QUALITY_RTT_FLOOR && path.rtt > b.saturating_mul(3) {
+                rtt_strikes += 1;
+                if rtt_strikes >= QUALITY_RTT_SAMPLES {
+                    tracing::warn!(
+                        "jumper: closing degraded direct link (rtt={:?}, base={:?})",
+                        path.rtt,
+                        b
+                    );
+                    bad_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    conn.close(3u32.into(), b"rtt degraded");
+                    break;
+                }
+            } else {
+                rtt_strikes = 0;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn resolve_stun_cached(
+    servers: &[String],
+    fam4: &Option<Arc<SharedFamily>>,
+    fam6: &Option<Arc<SharedFamily>>,
+    cache: &mut Option<StunCache>,
+    dead: &mut HashMap<String, Instant>,
+) -> Option<StunCache> {
+    if let Some(c) = cache.as_ref() {
+        if c.updated.elapsed() < STUN_CACHE_TTL {
+            return Some(c.clone());
+        }
+    }
+    if servers.is_empty() {
+        return None;
+    }
+
+    // Clear expired dead entries; if all servers are marked dead, reset all.
+    dead.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+    let mut active: Vec<String> = servers
+        .iter()
+        .filter(|s| !dead.contains_key(s.as_str()))
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        dead.clear();
+        active = servers.to_vec();
+    }
+
+    // Shuffle servers to spread load and survive blocked ones.
+    use rand::seq::SliceRandom;
+    active.shuffle(&mut rand::thread_rng());
+
+    let mut cands = Vec::new();
+    let mut symmetric = false;
+
+    for fam in fam4.iter().chain(fam6.iter()) {
+        let mut results = Vec::new();
+        for srv in &active {
+            match fam.stun_query(srv).await {
+                Ok(addr) => {
+                    results.push(addr);
+                    if results.len() >= 2 {
+                        break; // Two responses let us detect symmetric NAT.
+                    }
+                }
+                Err(_) => {
+                    dead.insert(srv.clone(), Instant::now());
+                }
+            }
+        }
+        if let Some(&first) = results.first() {
+            if results.len() >= 2 && results[0].port() != results[1].port() {
+                symmetric = true;
+            }
+            cands.push(first);
+        }
+    }
+
+    if cands.is_empty() {
+        return None;
+    }
+    let new_cache = StunCache {
+        cands,
+        symmetric,
+        updated: Instant::now(),
+    };
+    *cache = Some(new_cache.clone());
+    Some(new_cache)
+}
+
+#[cfg(feature = "quic")]
+fn pick_common_cand(
+    fam4: &Option<Arc<SharedFamily>>,
+    fam6: &Option<Arc<SharedFamily>>,
+    local_cands: &[SocketAddr],
+    remote_cands: &[SocketAddr],
+) -> Option<(Arc<SharedFamily>, SocketAddr)> {
+    if let (Some(f4), Some(_), Some(&rc)) = (
+        fam4.as_ref(),
+        local_cands.iter().find(|a| a.is_ipv4()),
+        remote_cands.iter().find(|a| a.is_ipv4()),
+    ) {
+        return Some((f4.clone(), rc));
+    }
+    if let (Some(f6), Some(_), Some(&rc)) = (
+        fam6.as_ref(),
+        local_cands.iter().find(|a| a.is_ipv6()),
+        remote_cands.iter().find(|a| a.is_ipv6()),
+    ) {
+        return Some((f6.clone(), rc));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_xor_mapped_ipv4_roundtrip() {
+        let txid = [0x11u8; 12];
+        let mut resp = vec![0x01, 0x01, 0x00, 0x0C];
+        resp.extend_from_slice(&STUN_MAGIC);
+        resp.extend_from_slice(&txid);
+        // Attr: XOR-MAPPED-ADDRESS (0x0020), len 8
+        resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+        let port = 12345u16 ^ 0x2112;
+        resp.extend_from_slice(&port.to_be_bytes());
+        let ip = [203u8, 0, 113, 42];
+        for i in 0..4 {
+            resp.push(ip[i] ^ STUN_MAGIC[i]);
+        }
+        let (got_txid, got_addr) = decode_stun_response(&resp).unwrap();
+        assert_eq!(got_txid, txid);
+        assert_eq!(got_addr, "203.0.113.42:12345".parse().unwrap());
+    }
+
+    #[test]
+    fn probe_roundtrip() {
+        let p = encode_probe(PROBE_MAGIC, 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(decode_probe(&p), Some((false, 0xDEAD_BEEF_CAFE_BABE)));
+        let a = encode_probe(ACK_MAGIC, 42);
+        assert_eq!(decode_probe(&a), Some((true, 42)));
+        assert_eq!(decode_probe(b"not-a-probe!"), None);
+    }
+
+    #[test]
+    fn jumper_disabled_when_node_info_privacy_set() {
+        let mut cfg = Config::default();
+        assert!(JumperSettings::from_config(&cfg).enabled);
+        cfg.node_info_privacy = true;
+        assert!(!JumperSettings::from_config(&cfg).enabled);
+        cfg.node_info_privacy = false;
+        cfg.jumper = false;
+        assert!(!JumperSettings::from_config(&cfg).enabled);
+    }
+}

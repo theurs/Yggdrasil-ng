@@ -1,9 +1,11 @@
 //! Automatic signed release checker and self-updater via GitHub Releases.
 
+#[cfg(feature = "auto-peers")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(any(feature = "auto-peers", test))]
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -12,18 +14,24 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 
+#[cfg(feature = "auto-peers")]
 const REPO: &str = "theurs/Yggdrasil-ng";
+#[cfg(feature = "auto-peers")]
 const MANIFEST_URL: &str =
     "https://github.com/theurs/Yggdrasil-ng/releases/latest/download/latest.json";
+#[cfg(feature = "auto-peers")]
 const SIG_URL: &str =
     "https://github.com/theurs/Yggdrasil-ng/releases/latest/download/latest.json.sig";
+#[cfg(feature = "auto-peers")]
 const UPDATE_PUBLIC_KEY_HEX: &str =
     "860d8f060b446ceae5d381ca0fb55870adc6efe9ad8fbff38996cc9e73d49612";
 
 const INITIAL_DELAY: Duration = Duration::from_secs(60);
 const TICK_INTERVAL: Duration = Duration::from_secs(3600);
 const MIN_INTERVAL_SECS: u64 = 60;
+#[cfg(feature = "auto-peers")]
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+#[cfg(any(feature = "auto-peers", test))]
 const SIGNATURE_LEN: usize = 64;
 
 #[cfg(feature = "auto-peers")]
@@ -172,12 +180,14 @@ impl UpdateState {
     }
 }
 
+#[cfg(feature = "auto-peers")]
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct ReleaseManifest {
     pub version: String,
     pub assets: HashMap<String, AssetInfo>,
 }
 
+#[cfg(feature = "auto-peers")]
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AssetInfo {
     pub sha256: String,
@@ -185,6 +195,7 @@ pub(crate) struct AssetInfo {
 }
 
 /// Strictly parse `major.minor.patch` (optional leading `v`). Rejects pre-releases.
+#[cfg(any(feature = "auto-peers", test))]
 fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
     let v = ver.trim().strip_prefix('v').unwrap_or(ver.trim());
     let mut parts = v.split('.');
@@ -197,6 +208,7 @@ fn parse_semver(ver: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[cfg(any(feature = "auto-peers", test))]
 pub(crate) fn is_newer_version(remote: &str, current: &str) -> bool {
     match (parse_semver(remote), parse_semver(current)) {
         (Some(r), Some(c)) => r > c,
@@ -204,6 +216,7 @@ pub(crate) fn is_newer_version(remote: &str, current: &str) -> bool {
     }
 }
 
+#[cfg(any(feature = "auto-peers", test))]
 pub(crate) fn verify_signature_with_key(
     pubkey_hex: &str,
     message: &[u8],
@@ -222,6 +235,8 @@ pub(crate) fn verify_signature_with_key(
         .map_err(|_| "manifest signature verification failed".to_string())
 }
 
+#[cfg(feature = "auto-peers")]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallKind {
     Msi,
@@ -229,7 +244,7 @@ enum InstallKind {
     Bare,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "auto-peers", target_os = "linux"))]
 fn is_deb_installed() -> bool {
     let exe_ok = std::env::current_exe()
         .map(|p| p == Path::new("/usr/bin/yggdrasil"))
@@ -248,7 +263,7 @@ fn is_deb_installed() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "auto-peers", target_os = "linux"))]
 fn is_armv7_host() -> bool {
     std::fs::read_to_string("/proc/cpuinfo")
         .map(|s| {
@@ -258,6 +273,7 @@ fn is_armv7_host() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(feature = "auto-peers")]
 fn select_asset(version: &str, assets: &HashMap<String, AssetInfo>) -> Option<(String, InstallKind)> {
     let candidates: Vec<(String, InstallKind)> = match (std::env::consts::OS, std::env::consts::ARCH)
     {

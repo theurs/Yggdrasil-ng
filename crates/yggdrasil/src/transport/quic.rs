@@ -123,6 +123,69 @@ fn make_endpoint(
     .map_err(|e| format!("QUIC endpoint: {}", e))
 }
 
+/// Build a sized, non-blocking UDP socket suitable for a shared QUIC/jumper endpoint.
+pub(crate) fn make_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket, String> {
+    let domain = if bind_addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| format!("QUIC socket: {}", e))?;
+    let _ = socket.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
+    let _ = socket.set_send_buffer_size(QUIC_SOCKET_BUFFER);
+    warn_if_buffer_clamped(&socket);
+    socket
+        .bind(&bind_addr.into())
+        .map_err(|e| format!("QUIC bind {}: {}", bind_addr, e))?;
+    let std_sock: std::net::UdpSocket = socket.into();
+    std_sock
+        .set_nonblocking(true)
+        .map_err(|e| format!("QUIC socket nonblocking: {}", e))?;
+    Ok(std_sock)
+}
+
+/// Build a `quinn::ClientConfig` using the shared Yggdrasil QUIC transport settings.
+pub(crate) fn build_client_config(
+    client_config: Arc<rustls::ClientConfig>,
+) -> Result<quinn::ClientConfig, String> {
+    let quic_client = QuicClientConfig::try_from(client_config)
+        .map_err(|e| format!("QUIC client config: {}", e))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+    cfg.transport_config(Arc::new(quic_transport_config()));
+    Ok(cfg)
+}
+
+/// Build a `quinn::ServerConfig` using the shared Yggdrasil QUIC transport settings.
+pub(crate) fn build_server_config(
+    server_config: Arc<rustls::ServerConfig>,
+) -> Result<quinn::ServerConfig, String> {
+    let quic_server = QuicServerConfig::try_from(server_config)
+        .map_err(|e| format!("QUIC server config: {}", e))?;
+    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+    cfg.transport_config(Arc::new(quic_transport_config()));
+    Ok(cfg)
+}
+
+/// Wrap an accepted/connected QUIC bi-stream into a `QuicStream` for `links::handle_connection`.
+pub(crate) fn wrap_stream(
+    connection: quinn::Connection,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    remote_addr: SocketAddr,
+) -> QuicStream {
+    let peer_cert = peer_cert_of(&connection);
+    QuicStream {
+        send,
+        recv,
+        remote_addr,
+        peer_cert,
+        _connection: connection,
+        _endpoint: None,
+        _permit: None,
+    }
+}
+
 /// How long an incoming connection may take to complete its handshake
 /// (quic-go's default HandshakeIdleTimeout, which yggdrasil-go relies on).
 const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

@@ -11,6 +11,7 @@ pub mod diag;
 pub mod ckr;
 pub mod firewall;
 pub mod ipv6rwc;
+pub mod jumper;
 pub mod links;
 pub mod multicast;
 pub mod proto;

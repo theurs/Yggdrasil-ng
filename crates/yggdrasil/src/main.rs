@@ -540,6 +540,7 @@ struct RunningNode {
     seed_task: tokio::task::JoinHandle<()>,
     auto_peers: yggdrasil::auto_peers::AutoPeers,
     auto_updater: yggdrasil::auto_update::AutoUpdater,
+    jumper: yggdrasil::jumper::Jumper,
     #[cfg(feature = "tun")]
     tun: Option<TunAdapter>,
     admin: Option<AdminSocket>,
@@ -698,12 +699,16 @@ impl RunningNode {
         );
         let auto_updater = yggdrasil::auto_update::AutoUpdater::start(upd_settings);
 
+        let jumper_settings = yggdrasil::jumper::JumperSettings::from_config(&config);
+        let jumper = yggdrasil::jumper::Jumper::start(core.clone(), jumper_settings);
+
         Ok(Self {
             core,
             rwc,
             seed_task,
             auto_peers,
             auto_updater,
+            jumper,
             #[cfg(feature = "tun")]
             tun,
             admin,
@@ -827,6 +832,9 @@ impl RunningNode {
             self.config_path.as_deref(),
         );
         self.auto_updater.update(upd_settings);
+
+        let jumper_settings = yggdrasil::jumper::JumperSettings::from_config(&new_cfg);
+        self.jumper.update(jumper_settings);
 
         #[cfg(feature = "ckr")]
         let (ckr_table_changed, ckr_routes_changed, ckr_tun_addrs_changed) = (
@@ -977,6 +985,7 @@ impl RunningNode {
     }
 
     async fn stop(self) {
+        self.jumper.shutdown().await;
         self.auto_updater.shutdown().await;
         self.auto_peers.shutdown().await;
         self.seed_task.abort();
