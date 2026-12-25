@@ -233,3 +233,76 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: "*.msi"
+
+  publish-manifest:
+    needs: [build-deb, build-bare, build-mips, build-msi]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and sign latest.json
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re
+
+          with open("crates/yggdrasil/Cargo.toml", "r", encoding="utf-8") as f:
+              m = re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M)
+          if not m:
+              raise SystemExit("version not found in Cargo.toml")
+          version = m.group(1)
+
+          assets = {}
+          for root, _, files in os.walk("dist"):
+              for name in sorted(files):
+                  if name in ("latest.json", "latest.json.sig"):
+                      continue
+                  path = os.path.join(root, name)
+                  h = hashlib.sha256()
+                  size = 0
+                  with open(path, "rb") as f:
+                      for chunk in iter(lambda: f.read(65536), b""):
+                          h.update(chunk)
+                          size += len(chunk)
+                  assets[name] = {"sha256": h.hexdigest(), "size": size}
+
+          manifest = {"version": version, "assets": assets}
+          with open("latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, sort_keys=True, separators=(",", ":"))
+
+          raw = bytes.fromhex(os.environ["UPDATE_SIGNING_KEY"].strip())
+          if len(raw) not in (32, 64):
+              raise SystemExit(f"Expected 64 or 128 hex chars in UPDATE_SIGNING_KEY, got {len(raw)*2}")
+          seed = raw[:32]
+          der = bytes.fromhex("302e020100300506032b657004220420") + seed
+          pem = "-----BEGIN PRIVATE KEY-----\n" + base64.encodebytes(der).decode("ascii") + "-----END PRIVATE KEY-----\n"
+          with open("update_key.pem", "w", encoding="ascii") as f:
+              f.write(pem)
+          PY
+
+          pub="$(openssl pkey -in update_key.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          expected="860d8f060b446ceae5d381ca0fb55870adc6efe9ad8fbff38996cc9e73d49612"
+          if [ "$pub" != "$expected" ]; then
+            echo "Public key mismatch: got $pub, expected $expected" >&2
+            rm -f update_key.pem
+            exit 1
+          fi
+
+          openssl pkeyutl -sign -inkey update_key.pem -rawin -in latest.json -out latest.json.sig
+          rm -f update_key.pem
+
+      - name: Attach manifest and signature to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            latest.json
+            latest.json.sig
