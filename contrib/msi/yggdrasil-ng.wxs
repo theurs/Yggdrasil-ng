@@ -85,8 +85,18 @@
       Impersonate="no"
       Return="check" />
 
+    <!-- Custom action: ensure service is started when re-running the same MSI (maintenance/repair) -->
+    <CustomAction
+      Id="StartServiceOnRepair"
+      Directory="INSTALLDIR"
+      ExeCommand="&quot;[System64Folder]sc.exe&quot; start yggdrasil-ng"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <InstallExecuteSequence>
       <Custom Action="GenerateConfig" Before="StartServices" Condition="NOT REMOVE" />
+      <Custom Action="StartServiceOnRepair" After="StartServices" Condition="Installed AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <!-- Feature tree -->

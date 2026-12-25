@@ -512,6 +512,28 @@ fn merge_peers(config_peers: &[String], cli_peers: &[String]) -> Vec<String> {
     merged
 }
 
+/// Mask `password=...` query parameter values in CLI arguments before logging.
+fn redact_arg_password(arg: &str) -> String {
+    let mut out = arg.to_string();
+    let mut start = 0;
+    while let Some(pos) = out[start..].find("password=") {
+        let abs = start + pos;
+        let is_param = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&');
+        if !is_param {
+            start = abs + "password=".len();
+            continue;
+        }
+        let val_start = abs + "password=".len();
+        let val_end = out[val_start..]
+            .find('&')
+            .map(|i| val_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(val_start..val_end, "***");
+        start = val_start + 3;
+    }
+    out
+}
+
 struct RunningNode {
     core: std::sync::Arc<Core>,
     rwc: std::sync::Arc<ReadWriteCloser>,
@@ -538,7 +560,24 @@ impl RunningNode {
 
         set_log_max_bytes(config.log_max_bytes);
 
-    let core = Core::new(signing_key.clone(), cfg);
+    let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let args: Vec<String> = std::env::args()
+            .skip(1)
+            .map(|a| redact_arg_password(&a))
+            .collect();
+        tracing::info!(
+            "Starting yggdrasil {} ({}/{}) exe=\"{}\" args=[{}] config={}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            exe,
+            args.join(" "),
+            config_path.as_deref().unwrap_or("<autoconf>"),
+        );
+
+        let core = Core::new(signing_key.clone(), cfg);
         tracing::info!("Your IPv6 address is {}", core.address());
         tracing::info!("Your IPv6 subnet is {}", core.subnet());
         tracing::info!("Your public key is {}", hex::encode(core.public_key()));
