@@ -1,10 +1,85 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+const LOG_RING_CAPACITY: usize = 500;
+const LOG_BROADCAST_CAPACITY: usize = 256;
+const DEFAULT_LOG_LINES: usize = 50;
+
+struct LogHub {
+    ring: std::sync::Mutex<VecDeque<String>>,
+    tx: broadcast::Sender<String>,
+}
+
+impl LogHub {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
+        Self {
+            ring: std::sync::Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)),
+            tx,
+        }
+    }
+
+    fn record(&self, line: &str) {
+        let line = line.to_string();
+        if let Ok(mut ring) = self.ring.lock() {
+            if ring.len() >= LOG_RING_CAPACITY {
+                ring.pop_front();
+            }
+            ring.push_back(line.clone());
+            // Send under the lock so snapshot_and_subscribe never misses or duplicates a line.
+            let _ = self.tx.send(line);
+        }
+    }
+
+    fn snapshot(&self, max_lines: usize) -> Vec<String> {
+        let Ok(ring) = self.ring.lock() else {
+            return Vec::new();
+        };
+        let skip = ring.len().saturating_sub(max_lines);
+        ring.iter().skip(skip).cloned().collect()
+    }
+
+    fn snapshot_and_subscribe(
+        &self,
+        max_lines: usize,
+    ) -> (Vec<String>, broadcast::Receiver<String>) {
+        let Ok(ring) = self.ring.lock() else {
+            return (Vec::new(), self.tx.subscribe());
+        };
+        let skip = ring.len().saturating_sub(max_lines);
+        let lines = ring.iter().skip(skip).cloned().collect();
+        let rx = self.tx.subscribe();
+        (lines, rx)
+    }
+}
+
+fn log_hub() -> &'static LogHub {
+    static HUB: OnceLock<LogHub> = OnceLock::new();
+    HUB.get_or_init(LogHub::new)
+}
+
+/// Append a log line to the in-memory ring buffer exposed via admin `getLogs`.
+pub fn record_log_line(line: &str) {
+    log_hub().record(line);
+}
+
+fn parse_log_lines(args: &serde_json::Value) -> usize {
+    match args.get("lines") {
+        Some(serde_json::Value::Number(n)) => {
+            n.as_u64().unwrap_or(DEFAULT_LOG_LINES as u64) as usize
+        }
+        Some(serde_json::Value::String(s)) => s.parse::<usize>().unwrap_or(DEFAULT_LOG_LINES),
+        _ => DEFAULT_LOG_LINES,
+    }
+    .clamp(1, LOG_RING_CAPACITY)
+}
 
 use crate::address::{addr_for_key, subnet_for_key};
 use crate::core::Core;
@@ -169,6 +244,55 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
             }
         };
 
+        let follow_logs = req.request.eq_ignore_ascii_case("getlogs")
+            && req
+                .arguments
+                .get("follow")
+                .and_then(|v| v.as_bool()
+                    .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true"))))
+                .unwrap_or(false);
+        if follow_logs {
+            let lines = parse_log_lines(&req.arguments);
+            let (initial, mut rx) = log_hub().snapshot_and_subscribe(lines);
+            let resp = AdminResponse {
+                status: "success".to_string(),
+                error: None,
+                request: req,
+                response: serde_json::json!({ "lines": initial }),
+            };
+            if write_response(&mut writer, &resp).await.is_err() {
+                break;
+            }
+            let mut client_eof = [0u8; 1];
+            loop {
+                tokio::select! {
+                    r = reader.read(&mut client_eof) => {
+                        if matches!(r, Ok(0) | Err(_)) {
+                            break;
+                        }
+                    }
+                    r = rx.recv() => {
+                        let line = match r {
+                            Ok(l) => l,
+                            Err(broadcast::error::RecvError::Lagged(n)) => {
+                                format!("... [skipped {} log line(s)]", n)
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        let json = serde_json::to_string(&serde_json::json!({ "line": line }))
+                            .unwrap_or_default();
+                        if writer.write_all(json.as_bytes()).await.is_err()
+                            || writer.write_all(b"\n").await.is_err()
+                            || writer.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
         let keepalive = req.keepalive;
         let result = handle_request(&req, &core).await;
 
@@ -198,8 +322,13 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "addpeer", "removepeer", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
         })),
+
+        "getlogs" => {
+            let lines = parse_log_lines(&req.arguments);
+            Ok(serde_json::json!({ "lines": log_hub().snapshot(lines) }))
+        }
 
         "getself" => {
             let routing_entries = core.routing_entries().await;

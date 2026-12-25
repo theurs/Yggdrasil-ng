@@ -21,6 +21,26 @@ pub async fn run_ctl(
         return run_top(endpoint, Duration::from_secs_f64(interval)).await;
     }
 
+    if command.eq_ignore_ascii_case("log") || command.eq_ignore_ascii_case("logs") {
+        let lines = arguments
+            .get("lines")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50);
+        let follow = arguments
+            .get("follow")
+            .and_then(|v| {
+                v.as_bool()
+                    .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+            })
+            .unwrap_or(false);
+        return run_logs(endpoint, lines, follow).await;
+    }
+
+    if command.eq_ignore_ascii_case("restart") {
+        return run_restart();
+    }
+
     let request = serde_json::json!({
         "request": command,
         "arguments": arguments,
@@ -543,6 +563,160 @@ fn terminal_dims() -> (Option<usize>, Option<usize>) {
 /// (redirected to a file or a pipe — leave the output untruncated there).
 fn terminal_width() -> Option<usize> {
     terminal_dims().0
+}
+
+async fn run_logs(
+    endpoint: &str,
+    lines: usize,
+    follow: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = endpoint.strip_prefix("tcp://").unwrap_or(endpoint);
+    let stream = TcpStream::connect(addr).await.map_err(|e| {
+        format!("Failed to connect to admin socket at {}: {}", endpoint, e)
+    })?;
+
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+
+    let req_json = serde_json::to_string(&serde_json::json!({
+        "request": "getLogs",
+        "arguments": {
+            "lines": lines,
+            "follow": follow,
+        },
+        "keepalive": false,
+    }))?;
+    writer.write_all(req_json.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    writer.flush().await?;
+
+    let mut buf = String::new();
+    if reader.read_line(&mut buf).await? == 0 {
+        eprintln!("Empty response from admin socket");
+        std::process::exit(1);
+    }
+
+    let resp: serde_json::Value = serde_json::from_str(buf.trim())?;
+    if resp.get("status").and_then(|v| v.as_str()) != Some("success") {
+        let err = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        eprintln!("Error: {}", err);
+        std::process::exit(1);
+    }
+
+    if let Some(arr) = resp["response"].get("lines").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                println!("{}", s);
+            }
+        }
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    loop {
+        buf.clear();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            res = reader.read_line(&mut buf) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(buf.trim()) {
+                            if let Some(s) = val.get("line").and_then(|v| v.as_str()) {
+                                println!("{}", s);
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    if let Ok(status) = Command::new("systemctl")
+        .args(["restart", "yggdrasil"])
+        .status()
+    {
+        if status.success() {
+            println!("Service yggdrasil restarted.");
+            return Ok(());
+        }
+        return Err(format!("systemctl restart yggdrasil failed ({})", status).into());
+    }
+
+    let init_script = std::path::Path::new("/etc/init.d/yggdrasil");
+    if init_script.exists() {
+        let status = Command::new(init_script).arg("restart").status()?;
+        if status.success() {
+            println!("Service yggdrasil restarted.");
+            return Ok(());
+        }
+        return Err(format!("{} restart failed ({})", init_script.display(), status).into());
+    }
+
+    Err("No supported service manager found (tried systemctl and /etc/init.d/yggdrasil)".into())
+}
+
+#[cfg(windows)]
+fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let service = "yggdrasil-ng";
+    let stop_out = Command::new("sc").args(["stop", service]).output()?;
+    if !stop_out.status.success() {
+        let stdout = String::from_utf8_lossy(&stop_out.stdout);
+        let stderr = String::from_utf8_lossy(&stop_out.stderr);
+        let combined = format!("{} {}", stdout, stderr);
+        // Ignore "service has not been started" (1062) so restart still starts it.
+        if !combined.contains("1062") {
+            return Err(format!("sc stop {} failed: {}", service, combined.trim()).into());
+        }
+    }
+
+    // `sc stop` is asynchronous: wait until STOPPED (up to ~10s) before starting.
+    for _ in 0..40 {
+        let query = Command::new("sc").args(["query", service]).output()?;
+        let out = String::from_utf8_lossy(&query.stdout);
+        if out.contains("STOPPED") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
+    let start_out = Command::new("sc").args(["start", service]).output()?;
+    if !start_out.status.success() {
+        let stdout = String::from_utf8_lossy(&start_out.stdout);
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        return Err(format!(
+            "sc start {} failed: {} {}",
+            service,
+            stdout.trim(),
+            stderr.trim()
+        )
+        .into());
+    }
+    println!("Service {} restarted.", service);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "`yggdrasil restart` is supported on Linux (systemd/init.d) and Windows (SCM service)"
+            .into(),
+    )
 }
 
 fn json_str(obj: &serde_json::Value, key: &str) -> String {

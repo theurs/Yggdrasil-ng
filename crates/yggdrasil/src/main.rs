@@ -76,6 +76,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     opts.optopt("e", "endpoint", "Admin socket address (default: tcp://localhost:9001)", "URI");
     #[cfg(feature = "ctl")]
     opts.optflag("j", "json", "Output control command results as raw JSON");
+    #[cfg(feature = "ctl")]
+    opts.optflag("f", "follow", "Follow log output (with log/logs command)");
     #[cfg(windows)]
     opts.optflag("", "service", "Run as a Windows service (launched by the Service Control Manager)");
     opts.optflag("h", "help", "Print this help");
@@ -112,10 +114,16 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Parse key=value arguments
         let mut arguments = serde_json::Map::new();
+        let is_logs_cmd = command.eq_ignore_ascii_case("log") || command.eq_ignore_ascii_case("logs");
         for arg in &matches.free[1..] {
             if let Some((k, v)) = arg.split_once('=') {
                 arguments.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+            } else if is_logs_cmd && arg.parse::<usize>().is_ok() {
+                arguments.insert("lines".to_string(), serde_json::Value::String(arg.clone()));
             }
+        }
+        if is_logs_cmd && matches.opt_present("follow") {
+            arguments.insert("follow".to_string(), serde_json::Value::Bool(true));
         }
 
         return yggdrasil::ctl::run_ctl(&endpoint, json_output, &command, arguments).await;
@@ -1091,6 +1099,7 @@ impl DedupState {
     fn emit_summary(&mut self, key: &str, count: u64) {
         let msg = format!("... [repeated {}x] {}\n", count, key);
         self.sink.write_raw(msg.as_bytes());
+        yggdrasil::admin::record_log_line(msg.trim_end());
     }
 
     fn flush_expired(&mut self) {
@@ -1134,6 +1143,7 @@ impl DedupState {
             if !raw_line.ends_with(b"\n") {
                 self.sink.write_raw(b"\n");
             }
+            yggdrasil::admin::record_log_line(trimmed);
             return;
         }
 
@@ -1174,6 +1184,7 @@ impl DedupState {
         if !raw_line.ends_with(b"\n") {
             self.sink.write_raw(b"\n");
         }
+        yggdrasil::admin::record_log_line(trimmed);
     }
 }
 
@@ -1317,6 +1328,9 @@ fn print_ctl_commands() {
     println!("  Local queries:");
     println!("    list, getSelf, getPeers, getTree, getPaths, getSessions, getTUN, getMulticastInterfaces");
     println!("    top [interval=<S>]  (live peer table, default 1s)");
+    println!("  Logs & service:");
+    println!("    log|logs [N|lines=N] [-f]  (show last N log lines, default 50, optionally follow)");
+    println!("    restart  (restart the system service: systemd/init.d on Linux, SCM on Windows)");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    dump [file=<PATH>] [sample_ms=<MS>]  (write CPU/state diagnostic JSON dump)");

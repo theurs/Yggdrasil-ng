@@ -172,6 +172,8 @@ yggdrasil getTree
 - `getSessions` - Show active encrypted sessions
 - `getTUN` - Show TUN adapter status
 - `top [interval=<S>]` - Live-refreshing peer table (default: 1s)
+- `log` / `logs [N|lines=N] [-f]` - Show last N log lines from the daemon (default: 50), optionally follow
+- `restart` - Restart the system service (`yggdrasil` on Linux, `yggdrasil-ng` on Windows)
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
 *Remote queries:*
