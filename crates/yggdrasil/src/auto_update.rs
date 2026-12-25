@@ -526,7 +526,7 @@ async fn check_and_apply_update(
     state.last_attempted_version = manifest.version.clone();
     let _ = state.save_atomic(state_path);
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path, false) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
@@ -596,11 +596,18 @@ pub async fn run_manual_update(config_path: Option<&str>) -> Result<String, Stri
         ));
     }
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path, true) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
 
+    #[cfg(windows)]
+    return Ok(format!(
+        "Update to {} launched (log: {}). Wait for the installer window to finish.",
+        manifest.version,
+        msi_log_path().display()
+    ));
+    #[cfg(not(windows))]
     Ok(format!("Update to {} launched.", manifest.version))
 }
 
@@ -623,23 +630,114 @@ fn target_temp_path(version: &str, kind: InstallKind) -> Result<PathBuf, String>
 }
 
 #[cfg(all(feature = "auto-peers", windows))]
+fn msi_log_path() -> PathBuf {
+    std::env::temp_dir().join("yggdrasil-update.log")
+}
+
+#[cfg(all(feature = "auto-peers", windows))]
+fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            size,
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(all(feature = "auto-peers", windows))]
+fn launch_msi_elevated(path: &Path, log_path: &Path, ui_flag: &str) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let verb = to_wide("runas");
+    let file = to_wide("msiexec.exe");
+    let params = format!(
+        "/i \"{}\" {} /norestart /l*v \"{}\"",
+        path.display(),
+        ui_flag,
+        log_path.display()
+    );
+    let params_w = to_wide(&params);
+
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = res.0 as isize;
+    if code <= 32 {
+        if code == 5 {
+            return Err(
+                "Elevation denied or cancelled (accept the UAC prompt or run as Administrator)."
+                    .to_string(),
+            );
+        }
+        return Err(format!("failed to launch elevated msiexec (ShellExecuteW code {})", code));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "auto-peers", windows))]
 fn apply_update(
     path: &Path,
     _version: &str,
     kind: InstallKind,
     _config_path: Option<&str>,
+    interactive: bool,
 ) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if kind != InstallKind::Msi {
         return Err("unsupported update package kind on Windows".to_string());
     }
+    let log_path = msi_log_path();
+    let ui_flag = if interactive { "/passive" } else { "/qn" };
+
+    if interactive && !is_elevated() {
+        println!("Requesting administrator privileges (UAC)...");
+        return launch_msi_elevated(path, &log_path, ui_flag);
+    }
+
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     std::process::Command::new("msiexec.exe")
         .args(["/i"])
         .arg(path)
-        .args(["/qn", "/norestart"])
+        .args([ui_flag, "/norestart", "/l*v"])
+        .arg(&log_path)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("failed to launch msiexec: {}", e))?;
@@ -652,6 +750,7 @@ fn apply_update(
     version: &str,
     kind: InstallKind,
     config_path: Option<&str>,
+    _interactive: bool,
 ) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -749,6 +848,7 @@ fn apply_update(
     _version: &str,
     _kind: InstallKind,
     _config_path: Option<&str>,
+    _interactive: bool,
 ) -> Result<(), String> {
     Err("auto-update install not supported on this platform".to_string())
 }
