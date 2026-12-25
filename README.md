@@ -171,6 +171,7 @@ yggdrasil getTree
 - `getPaths` - Show cached paths to remote destinations
 - `getSessions` - Show active encrypted sessions
 - `getTUN` - Show TUN adapter status
+- `top [interval=<S>]` - Live-refreshing peer table (default: 1s)
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
 *Remote queries:*
