@@ -545,6 +545,7 @@ impl Default for RuntimePeerState {
 struct PendingReplacement {
     old_uri: String,
     new_uri: String,
+    old_rtt_ms: f64,
     started: Instant,
 }
 
@@ -794,10 +795,29 @@ async fn supervisor_loop(
                 if let Some(p) = info {
                     if p.latency_ms > 0.0 {
                         let rec = db.entries.entry(uri.clone()).or_default();
+                        let first_real_rtt = rec.last_rtt_ms.is_none();
+                        let tcp_rtt = rec.tcp_rtt_ms;
                         rec.last_rtt_ms = Some(p.latency_ms);
                         rec.last_ok_unix = now_u;
                         rec.last_seen_unix = now_u;
                         db_dirty = true;
+                        if first_real_rtt && active_auto.contains(uri) {
+                            if let Some(tcp) = tcp_rtt {
+                                if is_rtt_much_worse_than_tcp(p.latency_ms, tcp) {
+                                    tracing::debug!(
+                                        "auto_peers: {} real RTT ({:.1}ms) >> tcp RTT ({:.1}ms), scheduling early optimization",
+                                        uri,
+                                        p.latency_ms,
+                                        tcp
+                                    );
+                                    dlog.write(&format!(
+                                        "ev=rtt_mismatch uri={} tcp_rtt={:.1} real_rtt={:.1}",
+                                        uri, tcp, p.latency_ms
+                                    ));
+                                    scan_improved = true;
+                                }
+                            }
+                        }
                     }
                     if st
                         .up_since
@@ -935,40 +955,85 @@ async fn supervisor_loop(
         }
 
         // Handle pending make-before-break replacement.
+        // Wait for real SigReq/SigRes latency on the new peer before dropping
+        // the old one so proxied TCP peers with fake ~1ms connect times cannot
+        // displace genuinely faster peers.
         if let Some(rep) = pending_replace.take() {
-            let new_up = peer_by_uri
-                .get(rep.new_uri.as_str())
-                .map_or(false, |p| p.up);
-            if new_up {
-                tracing::info!(
-                    "auto_peers: replacement {} is up, dropping {}",
-                    rep.new_uri,
-                    rep.old_uri
-                );
-                dlog.write(&format!(
-                    "ev=rm uri={} reason=rep_ok by={}",
-                    rep.old_uri, rep.new_uri
-                ));
-                if active_auto.remove(&rep.old_uri) {
-                    let _ = core.remove_peer(&rep.old_uri).await;
-                    rt.remove(&rep.old_uri);
-                }
-            } else if now_inst.duration_since(rep.started) >= REPLACEMENT_TIMEOUT {
-                tracing::debug!(
-                    "auto_peers: replacement {} timed out, keeping {}",
-                    rep.new_uri,
-                    rep.old_uri
-                );
-                dlog.write(&format!(
-                    "ev=rm uri={} reason=rep_timeout kept={}",
-                    rep.new_uri, rep.old_uri
-                ));
-                if active_auto.remove(&rep.new_uri) {
-                    let _ = core.remove_peer(&rep.new_uri).await;
-                    rt.remove(&rep.new_uri);
-                }
+            if !active_auto.contains(&rep.old_uri) {
+                // Old peer was removed externally or promoted to manual; keep the new one.
             } else {
-                pending_replace = Some(rep);
+                let new_info = peer_by_uri.get(rep.new_uri.as_str()).copied();
+                let new_up = new_info.map_or(false, |p| p.up);
+                let new_rtt = new_info
+                    .filter(|p| p.up && p.latency_ms > 0.0)
+                    .map(|p| p.latency_ms);
+                let old_info = peer_by_uri.get(rep.old_uri.as_str()).copied();
+                let old_up = old_info.map_or(false, |p| p.up);
+                let old_rtt = old_info
+                    .filter(|p| p.up && p.latency_ms > 0.0)
+                    .map(|p| p.latency_ms)
+                    .unwrap_or(rep.old_rtt_ms);
+
+                if let Some(new_rtt_ms) = new_rtt {
+                    if !old_up || is_meaningfully_faster(new_rtt_ms, old_rtt) {
+                        tracing::info!(
+                            "auto_peers: replacement {} is up ({:.1}ms vs {} {:.1}ms), dropping {}",
+                            rep.new_uri,
+                            new_rtt_ms,
+                            rep.old_uri,
+                            old_rtt,
+                            rep.old_uri
+                        );
+                        dlog.write(&format!(
+                            "ev=rm uri={} reason=rep_ok by={} old_rtt={:.1} new_rtt={:.1}",
+                            rep.old_uri, rep.new_uri, old_rtt, new_rtt_ms
+                        ));
+                        if active_auto.remove(&rep.old_uri) {
+                            let _ = core.remove_peer(&rep.old_uri).await;
+                            rt.remove(&rep.old_uri);
+                        }
+                    } else {
+                        tracing::info!(
+                            "auto_peers: replacement {} real RTT ({:.1}ms) is not faster than {} ({:.1}ms), keeping {}",
+                            rep.new_uri,
+                            new_rtt_ms,
+                            rep.old_uri,
+                            old_rtt,
+                            rep.old_uri
+                        );
+                        dlog.write(&format!(
+                            "ev=rm uri={} reason=rep_slower kept={} old_rtt={:.1} new_rtt={:.1}",
+                            rep.new_uri, rep.old_uri, old_rtt, new_rtt_ms
+                        ));
+                        if active_auto.remove(&rep.new_uri) {
+                            let _ = core.remove_peer(&rep.new_uri).await;
+                            rt.remove(&rep.old_uri);
+                        }
+                    }
+                } else if now_inst.duration_since(rep.started) >= REPLACEMENT_TIMEOUT {
+                    let reason = if new_up { "rep_no_rtt" } else { "rep_timeout" };
+                    if new_up {
+                        let rec = db.entries.entry(rep.new_uri.clone()).or_default();
+                        rec.apply_cooldown(now_u);
+                        db_dirty = true;
+                    }
+                    tracing::debug!(
+                        "auto_peers: replacement {} timed out ({}), keeping {}",
+                        rep.new_uri,
+                        reason,
+                        rep.old_uri
+                    );
+                    dlog.write(&format!(
+                        "ev=rm uri={} reason={} kept={}",
+                        rep.new_uri, reason, rep.old_uri
+                    ));
+                    if active_auto.remove(&rep.new_uri) {
+                        let _ = core.remove_peer(&rep.new_uri).await;
+                        rt.remove(&rep.old_uri);
+                    }
+                } else {
+                    pending_replace = Some(rep);
+                }
             }
         }
 
@@ -1181,9 +1246,7 @@ async fn supervisor_loop(
                 if idle && worst_rtt > 20.0 {
                     let best = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, 1);
                     if let Some((new_uri, _score, new_rtt)) = best.into_iter().next() {
-                        if new_rtt <= worst_rtt * LATENCY_OPT_RATIO
-                            && worst_rtt - new_rtt >= LATENCY_OPT_MIN_DIFF_MS
-                        {
+                        if is_meaningfully_faster(new_rtt, worst_rtt) {
                             if core.add_peer(&new_uri).await.is_ok() {
                                 tracing::info!(
                                     "auto_peers: trying faster peer {} ({:.1}ms vs {} {:.1}ms)",
@@ -1201,6 +1264,7 @@ async fn supervisor_loop(
                                 pending_replace = Some(PendingReplacement {
                                     old_uri: worst_uri,
                                     new_uri,
+                                    old_rtt_ms: worst_rtt,
                                     started: now_inst,
                                 });
                             }
@@ -1278,6 +1342,14 @@ async fn supervisor_loop(
     if db_dirty {
         let _ = db.save_atomic(&settings.cache_path);
     }
+}
+
+fn is_meaningfully_faster(new_rtt_ms: f64, old_rtt_ms: f64) -> bool {
+    new_rtt_ms <= old_rtt_ms * LATENCY_OPT_RATIO && old_rtt_ms - new_rtt_ms >= LATENCY_OPT_MIN_DIFF_MS
+}
+
+fn is_rtt_much_worse_than_tcp(real_rtt_ms: f64, tcp_rtt_ms: f64) -> bool {
+    real_rtt_ms > tcp_rtt_ms * 3.0 && real_rtt_ms - tcp_rtt_ms >= LATENCY_OPT_MIN_DIFF_MS
 }
 
 /// Exclude `quic://` (cannot measure UDP RTT cheaply without a QUIC handshake),
@@ -2067,5 +2139,17 @@ mod tests {
         assert_eq!(rec.tcp_rtt_ms, Some(100.0));
         assert_eq!(rec.last_probed_unix, 10);
         assert_eq!(rec.consecutive_fails, 1);
+    }
+
+    #[test]
+    fn rtt_comparison_helpers() {
+        assert!(is_meaningfully_faster(20.0, 60.0));
+        assert!(!is_meaningfully_faster(120.0, 30.0));
+        assert!(!is_meaningfully_faster(10.0, 25.0)); // diff < 20ms
+        assert!(!is_meaningfully_faster(45.0, 60.0)); // ratio > 0.70
+
+        assert!(is_rtt_much_worse_than_tcp(120.0, 1.0));
+        assert!(!is_rtt_much_worse_than_tcp(10.0, 1.0)); // diff < 20ms
+        assert!(!is_rtt_much_worse_than_tcp(60.0, 40.0)); // <= 3x
     }
 }
