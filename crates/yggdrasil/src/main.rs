@@ -539,6 +539,7 @@ struct RunningNode {
     rwc: std::sync::Arc<ReadWriteCloser>,
     seed_task: tokio::task::JoinHandle<()>,
     auto_peers: yggdrasil::auto_peers::AutoPeers,
+    auto_updater: yggdrasil::auto_update::AutoUpdater,
     #[cfg(feature = "tun")]
     tun: Option<TunAdapter>,
     admin: Option<AdminSocket>,
@@ -691,11 +692,18 @@ impl RunningNode {
         );
         let auto_peers = yggdrasil::auto_peers::AutoPeers::start(core.clone(), ap_settings);
 
+        let upd_settings = yggdrasil::auto_update::UpdateSettings::from_config(
+            &config,
+            config_path.as_deref(),
+        );
+        let auto_updater = yggdrasil::auto_update::AutoUpdater::start(upd_settings);
+
         Ok(Self {
             core,
             rwc,
             seed_task,
             auto_peers,
+            auto_updater,
             #[cfg(feature = "tun")]
             tun,
             admin,
@@ -813,6 +821,12 @@ impl RunningNode {
             self.config_path.as_deref(),
         );
         self.auto_peers.update(ap_settings);
+
+        let upd_settings = yggdrasil::auto_update::UpdateSettings::from_config(
+            &new_cfg,
+            self.config_path.as_deref(),
+        );
+        self.auto_updater.update(upd_settings);
 
         #[cfg(feature = "ckr")]
         let (ckr_table_changed, ckr_routes_changed, ckr_tun_addrs_changed) = (
@@ -963,6 +977,7 @@ impl RunningNode {
     }
 
     async fn stop(self) {
+        self.auto_updater.shutdown().await;
         self.auto_peers.shutdown().await;
         self.seed_task.abort();
 

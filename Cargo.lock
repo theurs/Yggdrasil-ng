@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "yggdrasil"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "arc-swap",
  "blake2",
@@ -2784,6 +2784,7 @@ dependencies = [
  "sd-notify",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "socket2",
  "terminal_size",
  "thiserror",

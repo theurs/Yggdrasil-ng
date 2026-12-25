@@ -140,6 +140,11 @@ pub struct Config {
     /// Empty = disabled (default).
     #[serde(default)]
     pub auto_peers_debug_log: String,
+
+    /// Automatic update check interval (e.g. `"7d"`, `"12h"`).
+    /// Empty or `"0"` = disabled (so commenting it out disables update checks).
+    #[serde(default)]
+    pub auto_update: String,
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -295,6 +300,7 @@ impl Default for Config {
             auto_peers_count: default_auto_peers_count(),
             auto_peers_cache: String::new(),
             auto_peers_debug_log: String::new(),
+            auto_update: String::new(),
         }
     }
 }
@@ -463,6 +469,8 @@ impl Config {
 
         // Always validate firewall rules (including open_all_for CIDRs).
         crate::firewall::Firewall::new(&self.firewall)?;
+
+        crate::auto_update::parse_update_interval(&self.auto_update)?;
 
         #[cfg(feature = "ckr")]
         if self.tunnel_routing.enable {
