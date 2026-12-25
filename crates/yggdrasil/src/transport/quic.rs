@@ -79,6 +79,49 @@ fn warn_if_buffer_clamped(socket: &Socket) {
     });
 }
 
+/// Request `QUIC_SOCKET_BUFFER` for a UDP socket. On Linux, try `SO_RCVBUFFORCE` /
+/// `SO_SNDBUFFORCE` first (works with `CAP_NET_ADMIN` without modifying global
+/// `sysctl` settings), falling back to standard `SO_RCVBUF` / `SO_SNDBUF`.
+fn configure_udp_buffers(socket: &Socket) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let size = QUIC_SOCKET_BUFFER as libc::c_int;
+        let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rcv_ok = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                &size as *const _ as *const libc::c_void,
+                len,
+            ) == 0
+        };
+        let snd_ok = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUFFORCE,
+                &size as *const _ as *const libc::c_void,
+                len,
+            ) == 0
+        };
+        if !rcv_ok {
+            let _ = socket.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
+        }
+        if !snd_ok {
+            let _ = socket.set_send_buffer_size(QUIC_SOCKET_BUFFER);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
+        let _ = socket.set_send_buffer_size(QUIC_SOCKET_BUFFER);
+    }
+    warn_if_buffer_clamped(socket);
+}
+
 /// Build a QUIC endpoint on a socket we size ourselves.
 ///
 /// Socket options are otherwise left at their defaults so this behaves exactly
@@ -97,12 +140,9 @@ fn make_endpoint(
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("QUIC socket: {}", e))?;
 
-    // Best-effort: the OS silently clamps the request to its own maximum, so a
-    // node that has not raised `rmem_max` keeps the old behaviour instead of
-    // failing to start. It does get told about it, once.
-    let _ = socket.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
-    let _ = socket.set_send_buffer_size(QUIC_SOCKET_BUFFER);
-    warn_if_buffer_clamped(&socket);
+    // Best-effort: uses SO_*BUFFORCE on Linux when permitted, else falls back
+    // to standard buffer sizing (clamped by the OS) and warns once.
+    configure_udp_buffers(&socket);
 
     socket
         .bind(&bind_addr.into())
@@ -132,9 +172,7 @@ pub(crate) fn make_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSock
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| format!("QUIC socket: {}", e))?;
-    let _ = socket.set_recv_buffer_size(QUIC_SOCKET_BUFFER);
-    let _ = socket.set_send_buffer_size(QUIC_SOCKET_BUFFER);
-    warn_if_buffer_clamped(&socket);
+    configure_udp_buffers(&socket);
     socket
         .bind(&bind_addr.into())
         .map_err(|e| format!("QUIC bind {}: {}", bind_addr, e))?;
@@ -215,6 +253,18 @@ fn is_unreachable_error(s: &str) -> bool {
         || lower.contains("network is unreachable")
 }
 
+/// Zero-packet UDP route check via `connect()`. Fails immediately when the OS
+/// has no route to the destination (e.g. IPv6 on an IPv4-only host), avoiding
+/// a 5s QUIC timeout and `quinn_udp` sendmsg warnings.
+fn check_udp_route(addr: SocketAddr) -> std::io::Result<()> {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    std::net::UdpSocket::bind(bind_addr)?.connect(addr)
+}
+
 /// Strip IPv6 brackets from a URL host for use as a QUIC/TLS server name.
 fn bare_host(url: &Url) -> Result<String, String> {
     let host = url.host_str().ok_or("missing host")?;
@@ -264,8 +314,47 @@ pub(crate) async fn quic_connect(
     addrs.dedup();
 
     let (v6_addrs, v4_addrs): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
-    let mut attempt_addrs = v6_addrs.clone();
-    attempt_addrs.extend(v4_addrs.clone());
+    let mut attempt_addrs = Vec::with_capacity(v6_addrs.len() + v4_addrs.len());
+    let mut routable_v4 = Vec::with_capacity(v4_addrs.len());
+    let mut skipped_addrs = Vec::new();
+    let mut last_route_err = None;
+    for addr in v6_addrs {
+        match check_udp_route(addr) {
+            Ok(()) => attempt_addrs.push(addr),
+            Err(e) => {
+                skipped_addrs.push(addr);
+                last_route_err = Some(format!("QUIC connect: {}", e));
+            }
+        }
+    }
+    for addr in v4_addrs {
+        match check_udp_route(addr) {
+            Ok(()) => {
+                attempt_addrs.push(addr);
+                routable_v4.push(addr);
+            }
+            Err(e) => {
+                skipped_addrs.push(addr);
+                last_route_err = Some(format!("QUIC connect: {}", e));
+            }
+        }
+    }
+    if attempt_addrs.is_empty() {
+        let err = last_route_err.unwrap_or_else(|| "no routable address".to_string());
+        if skipped_addrs.len() < 2 {
+            return Err(err);
+        }
+        return Err(format!(
+            "{} (tried: {})",
+            err,
+            skipped_addrs
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let v4_addrs = routable_v4;
 
     let quic_client_config = Arc::new(
         QuicClientConfig::try_from(client_config)

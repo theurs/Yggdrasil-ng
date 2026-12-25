@@ -644,8 +644,8 @@ pub struct Links {
     core: Option<Arc<Core>>,
     active: ActiveLinks,
     peers: HashMap<String, PeerEntry>,
-    /// Track resolved IP:port to detect duplicate peers (e.g., same host via IP and domain)
-    peer_addrs: HashMap<String, String>, // "IP:port" -> original URI
+    /// Track resolved transport+IP:port to detect duplicate peers (e.g., same host via IP and domain)
+    peer_addrs: HashMap<String, String>, // "proto://IP:port" -> original URI
     listeners: HashMap<String, (CancellationToken, JoinHandle<()>)>,
     rate_handle: Option<JoinHandle<()>>,
     /// Notifier to wake all sleeping reconnect loops immediately.
@@ -953,22 +953,24 @@ impl Links {
         let port = url.port_or_known_default().ok_or("missing port")?;
         let target = format!("{}:{}", host, port);
 
-        // Attempt DNS resolution for duplicate detection.
+        // Attempt DNS resolution for duplicate detection (scoped by underlying
+        // transport so TCP-based schemes and UDP/QUIC can share an IP:port).
         // If DNS fails (e.g. device is offline), skip the check and let the
         // reconnect loop retry DNS + connect with its own backoff.
+        let transport = if use_quic { "quic" } else { "tcp" };
         let addr_key: Option<String> = match tokio::net::lookup_host(&target).await {
             Ok(addrs) => {
                 let mut resolved: Vec<_> = addrs.collect();
                 resolved.sort();
 
-                // Check if any resolved IP:port is already connected
+                // Check if any resolved transport://IP:port is already connected
                 for addr in &resolved {
-                    let ak = addr.to_string();
+                    let ak = format!("{}://{}", transport, addr);
                     if let Some(existing_uri) = self.peer_addrs.get(&ak) {
                         return Err(format!("peer {} already connected as {} (resolves to same address {})", uri, existing_uri, ak));
                     }
                 }
-                resolved.first().map(|a| a.to_string())
+                resolved.first().map(|a| format!("{}://{}", transport, a))
             }
             Err(e) => {
                 tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);

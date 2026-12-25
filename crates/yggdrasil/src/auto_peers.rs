@@ -626,6 +626,9 @@ async fn supervisor_loop(
 
     'outer: loop {
         if !first_tick {
+            // Measure wall-clock elapsed only across the sleep window so slow
+            // fetches/probes do not trigger a false sleep/wake grace period.
+            last_wall = SystemTime::now();
             let next_tick = tokio::time::Instant::now() + TICK_INTERVAL;
             loop {
                 tokio::select! {
