@@ -1162,11 +1162,27 @@ async fn supervisor_loop(
                 .cloned()
                 .collect();
             for uri in down_auto {
+                let down_long = rt
+                    .get(&uri)
+                    .and_then(|s| s.down_since)
+                    .map_or(false, |d| now_inst.duration_since(d) >= TICK_INTERVAL);
+                let cool_s = if can_penalize && down_long {
+                    let rec = db.entries.entry(uri.clone()).or_default();
+                    rec.consecutive_fails = rec.consecutive_fails.saturating_add(1);
+                    rec.apply_cooldown(now_u);
+                    db_dirty = true;
+                    rec.cooldown_until_unix.saturating_sub(now_u)
+                } else {
+                    0
+                };
                 tracing::info!(
                     "auto_peers: manual peer recovered, releasing down auto peer {}",
                     uri
                 );
-                dlog.write(&format!("ev=rm uri={} reason=manual_recovered", uri));
+                dlog.write(&format!(
+                    "ev=rm uri={} reason=manual_recovered cool_s={}",
+                    uri, cool_s
+                ));
                 active_auto.remove(&uri);
                 let _ = core.remove_peer(&uri).await;
                 rt.remove(&uri);
@@ -1194,53 +1210,59 @@ async fn supervisor_loop(
         }
 
         // Fill up to target_count (counting pending auto peers too so we don't overshoot).
+        // Skip filling during sleep/wake grace or while existing peers are mass-dropping.
         let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
         let exclude_hosts: HashSet<String> =
             tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+        let network_unstable = in_grace
+            || (up_count == 0 && tracked_count > 0 && recent_drops > 0)
+            || (tracked_count >= 2 && recent_drops >= 2 && up_count <= 1);
 
         let current_total = healthy_manual + active_auto.len();
         if current_total < settings.target_count {
-            let need = settings.target_count - current_total;
-            let mut ready =
-                pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
+            if !network_unstable {
+                let need = settings.target_count - current_total;
+                let mut ready =
+                    pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
 
-            if ready.len() < need {
-                let batch =
-                    pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, false);
-                if !batch.is_empty() {
-                    let results = tcp_probe_batch(&batch).await;
-                    let (dirty, _) =
-                        apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
-                    db_dirty |= dirty;
-                    ready = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
-                }
-            }
-
-            let mut added_hosts = exclude_hosts.clone();
-            let mut added = 0usize;
-            for (uri, score, _rtt) in ready {
-                if added >= need {
-                    break;
-                }
-                let host = uri_host_key(&uri);
-                if added_hosts.contains(&host) {
-                    continue;
-                }
-                match core.add_auto_peer(&uri).await {
-                    Ok(()) => {
-                        tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
-                        dlog.write(&format!(
-                            "ev=add uri={} reason=fill score={:.1}",
-                            uri, score
-                        ));
-                        active_auto.insert(uri.clone());
-                        rt.insert(uri, RuntimePeerState::default());
-                        added_hosts.insert(host);
-                        added += 1;
+                if ready.len() < need {
+                    let batch =
+                        pick_probe_batch(&db, &exclude_uris, now_u, TCP_PROBE_BATCH, false);
+                    if !batch.is_empty() {
+                        let results = tcp_probe_batch(&batch).await;
+                        let (dirty, _) =
+                            apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
+                        db_dirty |= dirty;
+                        ready = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
                     }
-                    Err(e) => {
-                        dlog.write(&format!("ev=add_err uri={} err=\"{}\"", uri, e));
-                        tracing::debug!("auto_peers: failed to add {}: {}", uri, e);
+                }
+
+                let mut added_hosts = exclude_hosts.clone();
+                let mut added = 0usize;
+                for (uri, score, _rtt) in ready {
+                    if added >= need {
+                        break;
+                    }
+                    let host = uri_host_key(&uri);
+                    if added_hosts.contains(&host) {
+                        continue;
+                    }
+                    match core.add_auto_peer(&uri).await {
+                        Ok(()) => {
+                            tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
+                            dlog.write(&format!(
+                                "ev=add uri={} reason=fill score={:.1}",
+                                uri, score
+                            ));
+                            active_auto.insert(uri.clone());
+                            rt.insert(uri, RuntimePeerState::default());
+                            added_hosts.insert(host);
+                            added += 1;
+                        }
+                        Err(e) => {
+                            dlog.write(&format!("ev=add_err uri={} err=\"{}\"", uri, e));
+                            tracing::debug!("auto_peers: failed to add {}: {}", uri, e);
+                        }
                     }
                 }
             }

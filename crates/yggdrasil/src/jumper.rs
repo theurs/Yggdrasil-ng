@@ -55,6 +55,8 @@ const STUN_WARN_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(feature = "quic")]
 const MAX_STUN_PROBES_PER_FAMILY: usize = 6;
 #[cfg(feature = "quic")]
+const MAX_CANDS_PER_FAMILY: usize = 3;
+#[cfg(feature = "quic")]
 const PUNCH_RETRIES: usize = 16;
 #[cfg(feature = "quic")]
 const PUNCH_INTERVAL: Duration = Duration::from_millis(250);
@@ -90,6 +92,8 @@ const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
 const FLAP_THRESHOLD: usize = 3;
 #[cfg(feature = "quic")]
 const FAIL_COOLDOWNS_SECS: &[u64] = &[15, 60, 300, 600];
+#[cfg(feature = "quic")]
+const NO_ANSWER_COOLDOWNS_SECS: &[u64] = &[30, 300, 3600, 7200];
 #[cfg(feature = "quic")]
 const PENALTY_COOLDOWNS_SECS: &[u64] = &[600, 1800];
 
@@ -502,23 +506,31 @@ impl SharedFamily {
         }
     }
 
-    async fn punch(&self, remote: SocketAddr, token: u64) -> Option<SocketAddr> {
+    async fn punch(&self, remotes: &[SocketAddr], token: u64) -> Option<SocketAddr> {
+        if remotes.is_empty() {
+            return None;
+        }
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.demux.lock().unwrap().punch_waiters.insert(token, tx);
 
-        let mut target = remote;
+        let mut active_target: Option<SocketAddr> = None;
         let mut send_ack = false;
         let mut got_ack = false;
         let mut left = PUNCH_RETRIES;
 
         while left > 0 {
             left -= 1;
-            let pkt = if send_ack {
-                encode_probe(ACK_MAGIC, token)
+            if send_ack {
+                if let Some(target) = active_target {
+                    let pkt = encode_probe(ACK_MAGIC, token);
+                    let _ = self.sender.send_to(&pkt, target);
+                }
             } else {
-                encode_probe(PROBE_MAGIC, token)
-            };
-            let _ = self.sender.send_to(&pkt, target);
+                let pkt = encode_probe(PROBE_MAGIC, token);
+                for &target in remotes {
+                    let _ = self.sender.send_to(&pkt, target);
+                }
+            }
 
             let wait = tokio::time::sleep(PUNCH_INTERVAL);
             tokio::pin!(wait);
@@ -530,16 +542,16 @@ impl SharedFamily {
                             self.demux.lock().unwrap().punch_waiters.remove(&token);
                             return None;
                         };
-                        target = from;
+                        active_target = Some(from);
                         if !is_ack && !send_ack {
                             send_ack = true;
                             let ack = encode_probe(ACK_MAGIC, token);
-                            let _ = self.sender.send_to(&ack, target);
+                            let _ = self.sender.send_to(&ack, from);
                         } else if is_ack && !got_ack {
                             got_ack = true;
                             send_ack = true;
                             let ack = encode_probe(ACK_MAGIC, token);
-                            let _ = self.sender.send_to(&ack, target);
+                            let _ = self.sender.send_to(&ack, from);
                             left = left.min(2);
                         }
                     }
@@ -548,7 +560,7 @@ impl SharedFamily {
         }
 
         self.demux.lock().unwrap().punch_waiters.remove(&token);
-        got_ack.then_some(target)
+        if got_ack { active_target } else { None }
     }
 }
 
@@ -661,8 +673,8 @@ impl StunResolver {
         if let Some(f4) = fam4.as_ref() {
             if self.v4_no_route_until.map_or(true, |t| now >= t) {
                 match resolve_family(f4, servers, &mut self.dead_v4, &mut last_err).await {
-                    FamilyStun::Ok(addr, sym) => {
-                        cands.push(addr);
+                    FamilyStun::Ok(addrs, sym) => {
+                        cands.extend(addrs);
                         symmetric |= sym;
                     }
                     FamilyStun::NoRoute => {
@@ -676,8 +688,8 @@ impl StunResolver {
         if let Some(f6) = fam6.as_ref() {
             if self.v6_no_route_until.map_or(true, |t| now >= t) {
                 match resolve_family(f6, servers, &mut self.dead_v6, &mut last_err).await {
-                    FamilyStun::Ok(addr, sym) => {
-                        cands.push(addr);
+                    FamilyStun::Ok(addrs, sym) => {
+                        cands.extend(addrs);
                         symmetric |= sym;
                     }
                     FamilyStun::NoRoute => {
@@ -718,9 +730,38 @@ impl StunResolver {
 
 #[cfg(feature = "quic")]
 enum FamilyStun {
-    Ok(SocketAddr, bool),
+    Ok(Vec<SocketAddr>, bool),
     NoRoute,
     Empty,
+}
+
+/// Deduplicate STUN observations by IP (keeping up to `max_cands`) and detect
+/// symmetric NAT only when the *same* public IP maps to different ports.
+/// Hosts with split-tunnel VPN + ISP egress legitimately yield different IPs.
+#[cfg(feature = "quic")]
+fn analyze_stun_results(results: &[SocketAddr], max_cands: usize) -> (Vec<SocketAddr>, bool) {
+    let mut cands: Vec<SocketAddr> = Vec::new();
+    for &addr in results {
+        if !cands.iter().any(|c| c.ip() == addr.ip()) {
+            cands.push(addr);
+            if cands.len() >= max_cands {
+                break;
+            }
+        }
+    }
+    let mut sym = false;
+    for i in 0..results.len() {
+        for j in (i + 1)..results.len() {
+            if results[i].ip() == results[j].ip() && results[i].port() != results[j].port() {
+                sym = true;
+                break;
+            }
+        }
+        if sym {
+            break;
+        }
+    }
+    (cands, sym)
 }
 
 #[cfg(feature = "quic")]
@@ -749,8 +790,11 @@ async fn resolve_family(
         match fam.stun_query(srv).await {
             Ok(addr) => {
                 results.push(addr);
-                if results.len() >= 2 {
-                    break; // Two responses let us detect symmetric NAT.
+                let single_ip = results.iter().all(|a| a.ip() == results[0].ip());
+                // Two responses on a single IP suffice; probe up to 4 when
+                // multiple egress IPs (e.g. VPN + ISP) are observed.
+                if (single_ip && results.len() >= 2) || results.len() >= 4 {
+                    break;
                 }
             }
             Err(StunError::NoRoute(msg)) => {
@@ -767,11 +811,11 @@ async fn resolve_family(
         }
     }
 
-    if let Some(&first) = results.first() {
-        let sym = results.len() >= 2 && results[0].port() != results[1].port();
-        FamilyStun::Ok(first, sym)
-    } else {
+    if results.is_empty() {
         FamilyStun::Empty
+    } else {
+        let (cands, sym) = analyze_stun_results(&results, MAX_CANDS_PER_FAMILY);
+        FamilyStun::Ok(cands, sym)
     }
 }
 
@@ -781,6 +825,7 @@ struct PeerJumpState {
     in_flight: bool,
     cooldown_until: Option<Instant>,
     fail_step: usize,
+    no_answer_step: usize,
     penalty_step: usize,
     disconnects: VecDeque<Instant>,
     last_attempt_id: u64,
@@ -805,6 +850,12 @@ impl PeerJumpState {
         self.fail_step = (self.fail_step + 1).min(FAIL_COOLDOWNS_SECS.len());
     }
 
+    fn record_no_answer(&mut self, now: Instant) {
+        let idx = self.no_answer_step.min(NO_ANSWER_COOLDOWNS_SECS.len() - 1);
+        self.cooldown_until = Some(now + Duration::from_secs(NO_ANSWER_COOLDOWNS_SECS[idx]));
+        self.no_answer_step = (self.no_answer_step + 1).min(NO_ANSWER_COOLDOWNS_SECS.len());
+    }
+
     fn record_penalty(&mut self, now: Instant) {
         let idx = self.penalty_step.min(PENALTY_COOLDOWNS_SECS.len() - 1);
         self.cooldown_until = Some(now + Duration::from_secs(PENALTY_COOLDOWNS_SECS[idx]));
@@ -813,11 +864,13 @@ impl PeerJumpState {
 
     fn record_ok(&mut self) {
         self.fail_step = 0;
+        self.no_answer_step = 0;
         self.cooldown_until = None;
     }
 
     fn record_stable(&mut self) {
         self.fail_step = 0;
+        self.no_answer_step = 0;
         self.penalty_step = 0;
         self.cooldown_until = None;
         self.disconnects.clear();
@@ -826,6 +879,7 @@ impl PeerJumpState {
     fn reset_on_wake(&mut self) {
         self.cooldown_until = None;
         self.fail_step = 0;
+        self.no_answer_step = 0;
         self.penalty_step = 0;
         self.disconnects.clear();
     }
@@ -861,6 +915,7 @@ enum AttemptOutcome {
         key: [u8; 32],
         reason: String,
         invalidate_stun: bool,
+        no_answer: bool,
     },
     Skipped {
         key: [u8; 32],
@@ -999,13 +1054,17 @@ async fn jumper_loop(
                             }
                         }
                     }
-                    AttemptOutcome::Failed { key, reason, invalidate_stun } => {
+                    AttemptOutcome::Failed { key, reason, invalidate_stun, no_answer } => {
                         if invalidate_stun {
                             stun.invalidate_if_stale();
                         }
                         let st = peer_states.entry(key).or_default();
                         st.in_flight = false;
-                        st.record_fail(now);
+                        if no_answer {
+                            st.record_no_answer(now);
+                        } else {
+                            st.record_fail(now);
+                        }
                         tracing::info!(
                             "jumper: attempt to {} failed: {} (cooldown={}s)",
                             short_key(&key),
@@ -1066,7 +1125,7 @@ async fn jumper_loop(
                             );
                             continue;
                         }
-                        let Some((fam, remote_cand)) = pick_common_cand(&fam4, &fam6, &cache.cands, &cands) else {
+                        let Some((fam, remote_cands)) = pick_common_cands(&fam4, &fam6, &cache.cands, &cands) else {
                             tracing::info!(
                                 "jumper: offer from {} skipped (no common candidate: local={:?}, remote={:?})",
                                 short_key(&from_key),
@@ -1088,17 +1147,17 @@ async fn jumper_loop(
                                 continue;
                             }
                         }
-                        tracing::debug!("jumper: answered offer from {}, punching {}", short_key(&from_key), remote_cand);
+                        tracing::debug!("jumper: answered offer from {}, punching {:?}", short_key(&from_key), remote_cands);
                         st.in_flight = true;
                         st.last_attempt_id = id;
                         let done_c = done_tx.clone();
                         tokio::spawn(async move {
-                            match fam.punch(remote_cand, token).await {
+                            match fam.punch(&remote_cands, token).await {
                                 Some(addr) => {
                                     tracing::debug!("jumper: responder punch ok to {} ({})", short_key(&from_key), addr);
                                 }
                                 None => {
-                                    tracing::info!("jumper: responder punch to {} ({}) failed", short_key(&from_key), remote_cand);
+                                    tracing::info!("jumper: responder punch to {} ({:?}) failed", short_key(&from_key), remote_cands);
                                 }
                             }
                             // Server side accepts in accept_loop; release in_flight after punch window.
@@ -1183,6 +1242,7 @@ async fn jumper_loop(
                                                 key: peer_key,
                                                 reason: "answer timeout".to_string(),
                                                 invalidate_stun: false,
+                                                no_answer: true,
                                             }).await;
                                             return;
                                         };
@@ -1197,11 +1257,12 @@ async fn jumper_loop(
                                                 key: peer_key,
                                                 reason: "both behind symmetric NAT".to_string(),
                                                 invalidate_stun: false,
+                                                no_answer: false,
                                             }).await;
                                             return;
                                         }
-                                        let Some((fam, remote_cand)) =
-                                            pick_common_cand(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
+                                        let Some((fam, matched_cands)) =
+                                            pick_common_cands(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
                                         else {
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
@@ -1210,15 +1271,17 @@ async fn jumper_loop(
                                                     cache.cands, remote_cands
                                                 ),
                                                 invalidate_stun: false,
+                                                no_answer: false,
                                             }).await;
                                             return;
                                         };
 
-                                        let Some(punched_addr) = fam.punch(remote_cand, token).await else {
+                                        let Some(punched_addr) = fam.punch(&matched_cands, token).await else {
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
-                                                reason: format!("punch failed to {}", remote_cand),
+                                                reason: format!("punch failed to {:?}", matched_cands),
                                                 invalidate_stun: true,
+                                                no_answer: false,
                                             }).await;
                                             return;
                                         };
@@ -1230,6 +1293,7 @@ async fn jumper_loop(
                                                     key: peer_key,
                                                     reason: format!("quic connect error {}: {}", punched_addr, e),
                                                     invalidate_stun: true,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1241,6 +1305,7 @@ async fn jumper_loop(
                                                     key: peer_key,
                                                     reason: format!("quic handshake failed {}: {}", punched_addr, e),
                                                     invalidate_stun: true,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1249,6 +1314,7 @@ async fn jumper_loop(
                                                     key: peer_key,
                                                     reason: format!("quic connect timeout {}", punched_addr),
                                                     invalidate_stun: true,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1261,6 +1327,7 @@ async fn jumper_loop(
                                                     key: peer_key,
                                                     reason: format!("quic open_bi error {}: {}", punched_addr, e),
                                                     invalidate_stun: false,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1270,6 +1337,7 @@ async fn jumper_loop(
                                                     key: peer_key,
                                                     reason: format!("quic open_bi timeout {}", punched_addr),
                                                     invalidate_stun: false,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1287,6 +1355,7 @@ async fn jumper_loop(
                                                         r_rtt.as_secs_f64() * 1000.0
                                                     ),
                                                     invalidate_stun: false,
+                                                    no_answer: false,
                                                 }).await;
                                                 return;
                                             }
@@ -1508,25 +1577,33 @@ async fn monitor_conn_quality(
 }
 
 #[cfg(feature = "quic")]
-fn pick_common_cand(
+fn pick_common_cands(
     fam4: &Option<Arc<SharedFamily>>,
     fam6: &Option<Arc<SharedFamily>>,
     local_cands: &[SocketAddr],
     remote_cands: &[SocketAddr],
-) -> Option<(Arc<SharedFamily>, SocketAddr)> {
-    if let (Some(f4), Some(_), Some(&rc)) = (
-        fam4.as_ref(),
-        local_cands.iter().find(|a| a.is_ipv4()),
-        remote_cands.iter().find(|a| a.is_ipv4()),
-    ) {
-        return Some((f4.clone(), rc));
+) -> Option<(Arc<SharedFamily>, Vec<SocketAddr>)> {
+    if let (Some(f4), Some(_)) = (fam4.as_ref(), local_cands.iter().find(|a| a.is_ipv4())) {
+        let rc: Vec<SocketAddr> = remote_cands
+            .iter()
+            .copied()
+            .filter(|a| a.is_ipv4())
+            .take(MAX_CANDS_PER_FAMILY)
+            .collect();
+        if !rc.is_empty() {
+            return Some((f4.clone(), rc));
+        }
     }
-    if let (Some(f6), Some(_), Some(&rc)) = (
-        fam6.as_ref(),
-        local_cands.iter().find(|a| a.is_ipv6()),
-        remote_cands.iter().find(|a| a.is_ipv6()),
-    ) {
-        return Some((f6.clone(), rc));
+    if let (Some(f6), Some(_)) = (fam6.as_ref(), local_cands.iter().find(|a| a.is_ipv6())) {
+        let rc: Vec<SocketAddr> = remote_cands
+            .iter()
+            .copied()
+            .filter(|a| a.is_ipv6())
+            .take(MAX_CANDS_PER_FAMILY)
+            .collect();
+        if !rc.is_empty() {
+            return Some((f6.clone(), rc));
+        }
     }
     None
 }
@@ -1619,5 +1696,40 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(50)
         ));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn stun_analysis_multi_ip_and_symmetric() {
+        let vpn: SocketAddr = "83.219.243.75:52735".parse().unwrap();
+        let isp1: SocketAddr = "95.154.67.221:55424".parse().unwrap();
+        let isp2: SocketAddr = "95.154.67.221:60000".parse().unwrap();
+
+        // Different IPs (VPN + ISP) are NOT symmetric NAT; keep both.
+        let (cands, sym) = analyze_stun_results(&[vpn, isp1], 3);
+        assert_eq!(cands, vec![vpn, isp1]);
+        assert!(!sym);
+
+        // Same IP with different ports IS symmetric NAT; dedup by IP.
+        let (cands, sym) = analyze_stun_results(&[vpn, isp1, isp2], 3);
+        assert_eq!(cands, vec![vpn, isp1]);
+        assert!(sym);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn no_answer_backoff_reaches_hours() {
+        let now = Instant::now();
+        let mut st = PeerJumpState::default();
+        st.record_no_answer(now);
+        assert!(st.cooldown_secs_left(now) <= 30);
+        st.record_no_answer(now);
+        assert!(st.cooldown_secs_left(now) >= 299);
+        st.record_no_answer(now);
+        assert!(st.cooldown_secs_left(now) >= 3599);
+        st.record_no_answer(now);
+        assert!(st.cooldown_secs_left(now) >= 7199);
+        st.record_ok();
+        assert_eq!(st.no_answer_step, 0);
     }
 }

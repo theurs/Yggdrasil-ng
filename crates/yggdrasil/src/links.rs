@@ -336,12 +336,18 @@ impl AsyncRead for CountingStream {
     fn poll_read(mut self: Pin<&mut Self>,cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = &result {
-            let bytes_read = buf.filled().len() - before;
-            self.rx_buffer += bytes_read;
-            if self.rx_buffer >= FLUSH_THRESHOLD {
+        match &result {
+            Poll::Ready(Ok(())) => {
+                let bytes_read = buf.filled().len() - before;
+                self.rx_buffer += bytes_read;
+                if self.rx_buffer >= FLUSH_THRESHOLD {
+                    self.flush_rx();
+                }
+            }
+            Poll::Pending => {
                 self.flush_rx();
             }
+            _ => {}
         }
         result
     }
@@ -1317,14 +1323,6 @@ pub(crate) async fn handle_connection(
         "outbound"
     };
     let peer_addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    tracing::info!(
-        "Connected {}: {} @ {} (v{}.{})",
-        direction,
-        remote_addr,
-        peer_addr,
-        remote_meta.major_ver,
-        remote_meta.minor_ver
-    );
 
     // Register in active links (rejects duplicate key+direction)
     let inbound = link_type == LinkType::Incoming;
@@ -1342,6 +1340,15 @@ pub(crate) async fn handle_connection(
         Some(r) => r,
         None => return Err("duplicate connection".to_string()),
     };
+
+    tracing::info!(
+        "Connected {}: {} @ {} (v{}.{})",
+        direction,
+        remote_addr,
+        peer_addr,
+        remote_meta.major_ver,
+        remote_meta.minor_ver
+    );
 
     let conn_start = Instant::now();
 
