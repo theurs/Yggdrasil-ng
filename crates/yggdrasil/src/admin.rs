@@ -322,7 +322,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "update", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
         })),
 
         "getlogs" => {
@@ -415,6 +415,12 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
                 .await
                 .map_err(|e| format!("removePeer failed: {}", e))?;
             Ok(serde_json::json!({}))
+        }
+
+        "update" => {
+            let cfg_path = core.config_path();
+            let message = crate::auto_update::run_manual_update(cfg_path.as_deref()).await?;
+            Ok(serde_json::json!({ "message": message }))
         }
 
         "getpaths" => {

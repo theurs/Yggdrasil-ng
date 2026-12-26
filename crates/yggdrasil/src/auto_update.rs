@@ -3,7 +3,32 @@
 #[cfg(feature = "auto-peers")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "auto-peers")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "auto-peers")]
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "auto-peers")]
+struct UpdateGuard;
+
+#[cfg(feature = "auto-peers")]
+impl UpdateGuard {
+    fn try_acquire() -> Option<Self> {
+        UPDATE_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+#[cfg(feature = "auto-peers")]
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(any(feature = "auto-peers", test))]
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -454,6 +479,10 @@ async fn check_and_apply_update(
     state_path: &Path,
     config_path: Option<&str>,
 ) -> Result<bool, String> {
+    let Some(_guard) = UpdateGuard::try_acquire() else {
+        tracing::debug!("auto_update: update already in progress, skipping");
+        return Ok(false);
+    };
     let manifest_bytes = https_get_bytes(MANIFEST_URL, MAX_MANIFEST_BYTES).await?;
     let sig_bytes = https_get_bytes(SIG_URL, SIGNATURE_LEN).await?;
 
@@ -526,7 +555,7 @@ async fn check_and_apply_update(
     state.last_attempted_version = manifest.version.clone();
     let _ = state.save_atomic(state_path);
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path, false) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
@@ -536,12 +565,16 @@ async fn check_and_apply_update(
 }
 
 /// Force-check GitHub Releases now and install a newer signed version if available.
-/// Bypasses `auto_update` config and cooldown state.
+/// Executed inside the daemon so both scheduled and manual updates share the
+/// daemon's privileges and run silently without UAC/installer windows.
 #[cfg(feature = "auto-peers")]
 pub async fn run_manual_update(config_path: Option<&str>) -> Result<String, String> {
     if running_in_container() {
         return Ok("Running in a container, skipping update.".to_string());
     }
+    let Some(_guard) = UpdateGuard::try_acquire() else {
+        return Err("An update is already in progress.".to_string());
+    };
 
     let manifest_bytes = https_get_bytes(MANIFEST_URL, MAX_MANIFEST_BYTES).await?;
     let sig_bytes = https_get_bytes(SIG_URL, SIGNATURE_LEN).await?;
@@ -575,9 +608,11 @@ pub async fn run_manual_update(config_path: Option<&str>) -> Result<String, Stri
         REPO, manifest.version, asset_name
     );
 
-    println!(
-        "Downloading {} ({} -> {})...",
-        asset_name, current, manifest.version
+    tracing::info!(
+        "auto_update: manual update downloading {} ({} -> {})...",
+        asset_name,
+        current,
+        manifest.version
     );
     let dest_path = target_temp_path(&manifest.version, kind)?;
     let (size, sha256) = match https_download_to_file(&url, &dest_path, info.size).await {
@@ -596,14 +631,15 @@ pub async fn run_manual_update(config_path: Option<&str>) -> Result<String, Stri
         ));
     }
 
-    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path, true) {
+    if let Err(e) = apply_update(&dest_path, &manifest.version, kind, config_path) {
         let _ = std::fs::remove_file(&dest_path);
         return Err(e);
     }
 
+    tracing::info!("auto_update: manual update to {} launched", manifest.version);
     #[cfg(windows)]
     return Ok(format!(
-        "Update to {} launched (log: {}). Wait for the installer window to finish.",
+        "Update to {} launched silently (log: {}).",
         manifest.version,
         msi_log_path().display()
     ));
@@ -635,100 +671,17 @@ fn msi_log_path() -> PathBuf {
 }
 
 #[cfg(all(feature = "auto-peers", windows))]
-fn is_elevated() -> bool {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
-            size,
-            &mut size,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
-    }
-}
-
-#[cfg(all(feature = "auto-peers", windows))]
-fn launch_msi_elevated(path: &Path, log_path: &Path, ui_flag: &str) -> Result<(), String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let to_wide = |s: &str| -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-
-    let verb = to_wide("runas");
-    let file = to_wide("msiexec.exe");
-    let params = format!(
-        "/i \"{}\" {} /norestart /l*v \"{}\"",
-        path.display(),
-        ui_flag,
-        log_path.display()
-    );
-    let params_w = to_wide(&params);
-
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(params_w.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = res.0 as isize;
-    if code <= 32 {
-        if code == 5 {
-            return Err(
-                "Elevation denied or cancelled (accept the UAC prompt or run as Administrator)."
-                    .to_string(),
-            );
-        }
-        return Err(format!("failed to launch elevated msiexec (ShellExecuteW code {})", code));
-    }
-    Ok(())
-}
-
-#[cfg(all(feature = "auto-peers", windows))]
 fn apply_update(
     path: &Path,
     _version: &str,
     kind: InstallKind,
     _config_path: Option<&str>,
-    interactive: bool,
 ) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if kind != InstallKind::Msi {
         return Err("unsupported update package kind on Windows".to_string());
     }
     let log_path = msi_log_path();
-    let ui_flag = if interactive { "/passive" } else { "/qn" };
-
-    if interactive && !is_elevated() {
-        println!("Requesting administrator privileges (UAC)...");
-        return launch_msi_elevated(path, &log_path, ui_flag);
-    }
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -736,7 +689,7 @@ fn apply_update(
     std::process::Command::new("msiexec.exe")
         .args(["/i"])
         .arg(path)
-        .args([ui_flag, "/norestart", "/l*v"])
+        .args(["/qn", "/norestart", "/l*v"])
         .arg(&log_path)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
@@ -750,7 +703,6 @@ fn apply_update(
     version: &str,
     kind: InstallKind,
     config_path: Option<&str>,
-    _interactive: bool,
 ) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -848,7 +800,6 @@ fn apply_update(
     _version: &str,
     _kind: InstallKind,
     _config_path: Option<&str>,
-    _interactive: bool,
 ) -> Result<(), String> {
     Err("auto-update install not supported on this platform".to_string())
 }

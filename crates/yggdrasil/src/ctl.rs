@@ -41,16 +41,8 @@ pub async fn run_ctl(
         return run_restart();
     }
 
-    if command.eq_ignore_ascii_case("update") {
-        let cfg_path = arguments.get("config").and_then(|v| v.as_str());
+    if command.eq_ignore_ascii_case("update") && !json_output {
         println!("Checking for updates...");
-        match crate::auto_update::run_manual_update(cfg_path).await {
-            Ok(msg) => {
-                println!("{}", msg);
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
     }
 
     let request = serde_json::json!({
@@ -256,6 +248,14 @@ pub async fn run_ctl(
                 ("Interface name", "name"),
                 ("Interface MTU", "mtu"),
             ]);
+        }
+
+        "update" => {
+            if let Some(msg) = response.get("message").and_then(|v| v.as_str()) {
+                println!("{}", msg);
+            } else {
+                println!("{}", serde_json::to_string_pretty(response)?);
+            }
         }
 
         "getdebug" => {

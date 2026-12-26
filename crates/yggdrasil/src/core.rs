@@ -57,6 +57,8 @@ pub struct Core {
     /// Name and MTU of the TUN interface, as assigned by the OS. Filled in
     /// after the adapter is created; `None` means there is no TUN.
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
+    /// Active configuration file path (`None` under `--autoconf`).
+    config_path: std::sync::Mutex<Option<String>>,
     external_ifaces_tx: watch::Sender<Vec<NetworkInterface>>,
     external_ifaces_rx: watch::Receiver<Vec<NetworkInterface>>,
 }
@@ -165,6 +167,7 @@ impl Core {
             core_write_traffic: AtomicU64::new(0),
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
+            config_path: std::sync::Mutex::new(None),
             external_ifaces_tx,
             external_ifaces_rx,
         });
@@ -581,6 +584,17 @@ impl Core {
     pub fn clear_tun_info(&self) {
         let mut slot = self.tun_info.lock().unwrap();
         *slot = None;
+    }
+
+    /// Record the active config file path (used by daemon-initiated updates).
+    pub fn set_config_path(&self, path: Option<String>) {
+        let mut slot = self.config_path.lock().unwrap();
+        *slot = path;
+    }
+
+    /// Return the active config file path, if not running with `--autoconf`.
+    pub fn config_path(&self) -> Option<String> {
+        self.config_path.lock().unwrap().clone()
     }
 
     /// Get TUN adapter status: (enabled, name, mtu). Without a TUN — disabled

@@ -184,7 +184,9 @@ const methods = {
 
 	update_now: {
 		call: function() {
-			const p = popen(`${BIN} -c ${CONF} update 2>&1`);
+			const ep = get_admin_endpoint();
+			if (!ep) return { ok: false, error: 'admin_listen disabled' };
+			const p = popen(`${BIN} -e '${ep}' update 2>&1`);
 			if (!p) return { ok: false, error: 'failed to run update' };
 			const out = trim(p.read('all') || '');
 			const rc = p.close();

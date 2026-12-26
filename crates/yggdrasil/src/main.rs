@@ -129,11 +129,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         if is_logs_cmd && matches.opt_present("follow") {
             arguments.insert("follow".to_string(), serde_json::Value::Bool(true));
         }
-        if command.eq_ignore_ascii_case("update") {
-            if let Some(cfg) = matches.opt_str("config") {
-                arguments.insert("config".to_string(), serde_json::Value::String(cfg));
-            }
-        }
 
         return yggdrasil::ctl::run_ctl(&endpoint, json_output, &command, arguments).await;
     }
@@ -663,6 +658,7 @@ impl RunningNode {
         );
 
         let core = Core::new(signing_key.clone(), cfg);
+        core.set_config_path(config_path.clone());
         tracing::info!("Your IPv6 address is {}", core.address());
         tracing::info!("Your IPv6 subnet is {}", core.subnet());
         tracing::info!("Your public key is {}", hex::encode(core.public_key()));
