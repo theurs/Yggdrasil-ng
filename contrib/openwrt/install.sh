@@ -45,16 +45,35 @@ fi
 download() {
     url="$1"
     out="$2"
-    if command -v uclient-fetch >/dev/null 2>&1; then
-        uclient-fetch -q -O "$out" "$url"
-    elif command -v curl >/dev/null 2>&1; then
-        curl -fsSL -o "$out" "$url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$out" "$url"
-    else
-        echo "Error: need uclient-fetch, curl, or wget." >&2
-        exit 1
+    tried=0
+    if command -v curl >/dev/null 2>&1; then
+        tried=1
+        if curl -fsSL -o "$out" "$url"; then
+            return 0
+        fi
+        echo "Warning: curl failed for ${url}" >&2
     fi
+    if command -v wget >/dev/null 2>&1; then
+        tried=1
+        if wget -O "$out" "$url"; then
+            return 0
+        fi
+        echo "Warning: wget failed for ${url}" >&2
+    fi
+    if command -v uclient-fetch >/dev/null 2>&1; then
+        tried=1
+        if uclient-fetch -O "$out" "$url"; then
+            return 0
+        fi
+        echo "Warning: uclient-fetch failed for ${url}" >&2
+    fi
+    if [ "$tried" -eq 0 ]; then
+        echo "Error: need curl, wget, or uclient-fetch." >&2
+    else
+        echo "Error: failed to download ${url}" >&2
+    fi
+    rm -f "$out"
+    exit 1
 }
 
 detect_mips_endian() {
@@ -99,7 +118,14 @@ verify_manifest_sig() {
     pub_der="$TMPDIR/update_pub.der"
     pub_pem="$TMPDIR/update_pub.pem"
     # ASN.1 SPKI prefix for Ed25519 public key (12 bytes) + 32-byte raw key
-    printf '%b' "$(printf '302a300506032b6570032100%s' "$UPDATE_PUBKEY_HEX" | sed 's/../\\x&/g')" > "$pub_der"
+    # Use octal escapes for BusyBox ash compatibility (no \x in printf %b).
+    hex_str="302a300506032b6570032100${UPDATE_PUBKEY_HEX}"
+    : > "$pub_der"
+    while [ -n "$hex_str" ]; do
+        pair="${hex_str%"${hex_str#??}"}"
+        hex_str="${hex_str#??}"
+        printf "\\$(printf '%03o' "$((0x$pair))")" >> "$pub_der"
+    done
     if ! openssl pkey -pubin -inform DER -in "$pub_der" -out "$pub_pem" 2>/dev/null; then
         echo "Note: openssl lacks Ed25519 support, skipping signature check (sha256 will still be verified)."
         return 0
@@ -164,7 +190,9 @@ if ! "$TMPDIR/yggdrasil" --version >/dev/null 2>&1; then
 fi
 
 echo "==> Installing /usr/bin/yggdrasil..."
-mv -f "$TMPDIR/yggdrasil" /usr/bin/yggdrasil
+cp "$TMPDIR/yggdrasil" /usr/bin/yggdrasil.tmp
+chmod 0755 /usr/bin/yggdrasil.tmp
+mv -f /usr/bin/yggdrasil.tmp /usr/bin/yggdrasil
 
 echo "==> Installing /etc/init.d/yggdrasil..."
 download "${RAW_BASE}/contrib/openwrt/init.d/yggdrasil" /etc/init.d/yggdrasil.tmp
