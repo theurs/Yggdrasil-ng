@@ -41,7 +41,19 @@ const WAKE_GRACE_PERIOD: Duration = Duration::from_secs(25);
 #[cfg(feature = "quic")]
 const STUN_CACHE_TTL: Duration = Duration::from_secs(180);
 #[cfg(feature = "quic")]
+const STUN_MIN_REFRESH: Duration = Duration::from_secs(30);
+#[cfg(feature = "quic")]
+const STUN_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(feature = "quic")]
 const STUN_TIMEOUT: Duration = Duration::from_millis(1200);
+#[cfg(feature = "quic")]
+const STUN_DEAD_TTL: Duration = Duration::from_secs(600);
+#[cfg(feature = "quic")]
+const STUN_NO_ROUTE_BACKOFF: Duration = Duration::from_secs(600);
+#[cfg(feature = "quic")]
+const STUN_WARN_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "quic")]
+const MAX_STUN_PROBES_PER_FAMILY: usize = 6;
 #[cfg(feature = "quic")]
 const PUNCH_RETRIES: usize = 16;
 #[cfg(feature = "quic")]
@@ -63,13 +75,15 @@ const QUALITY_RTT_SAMPLES: u32 = 4;
 #[cfg(feature = "quic")]
 const QUALITY_RTT_FLOOR: Duration = Duration::from_millis(100);
 #[cfg(feature = "quic")]
+const STABLE_LINK_UPTIME: Duration = Duration::from_secs(10 * 60);
+#[cfg(feature = "quic")]
 const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
 #[cfg(feature = "quic")]
 const FLAP_THRESHOLD: usize = 3;
 #[cfg(feature = "quic")]
-const FAIL_COOLDOWNS_SECS: &[u64] = &[15, 60, 300, 900];
+const FAIL_COOLDOWNS_SECS: &[u64] = &[15, 60, 300, 600];
 #[cfg(feature = "quic")]
-const PENALTY_COOLDOWNS_SECS: &[u64] = &[1800, 7200];
+const PENALTY_COOLDOWNS_SECS: &[u64] = &[600, 1800];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JumperSettings {
@@ -429,15 +443,22 @@ impl SharedFamily {
         })
     }
 
-    async fn stun_query(&self, server: &str) -> Result<SocketAddr, String> {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(server)
+    async fn stun_query(&self, server: &str) -> Result<SocketAddr, StunError> {
+        let lookup = tokio::time::timeout(STUN_DNS_TIMEOUT, tokio::net::lookup_host(server))
             .await
-            .map_err(|e| format!("dns {}: {}", server, e))?
-            .filter(|a| a.is_ipv4() == self.is_ipv4)
-            .collect();
+            .map_err(|_| StunError::Other(format!("dns timeout {}", server)))?
+            .map_err(|e| StunError::Other(format!("dns {}: {}", server, e)))?;
+        let addrs: Vec<SocketAddr> = lookup.filter(|a| a.is_ipv4() == self.is_ipv4).collect();
         let Some(target) = addrs.into_iter().next() else {
-            return Err(format!("no matching address for {}", server));
+            return Err(StunError::Other(format!("no matching address for {}", server)));
         };
+
+        if let Err(e) = check_udp_route(target) {
+            if is_no_route_err(&e) {
+                return Err(StunError::NoRoute(format!("no route to {}: {}", target, e)));
+            }
+            return Err(StunError::Other(format!("route {}: {}", target, e)));
+        }
 
         let txid: [u8; 12] = rand::random();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -446,15 +467,18 @@ impl SharedFamily {
         let pkt = encode_stun_request(&txid);
         if let Err(e) = self.sender.send_to(&pkt, target) {
             self.demux.lock().unwrap().stun_waiters.remove(&txid);
-            return Err(format!("send {}: {}", server, e));
+            if is_no_route_err(&e) {
+                return Err(StunError::NoRoute(format!("send {}: {}", server, e)));
+            }
+            return Err(StunError::Other(format!("send {}: {}", server, e)));
         }
 
         let res = tokio::time::timeout(STUN_TIMEOUT, rx).await;
         self.demux.lock().unwrap().stun_waiters.remove(&txid);
         match res {
             Ok(Ok(addr)) => Ok(addr),
-            Ok(Err(_)) => Err("stun waiter dropped".to_string()),
-            Err(_) => Err(format!("stun timeout {}", server)),
+            Ok(Err(_)) => Err(StunError::Other("stun waiter dropped".to_string())),
+            Err(_) => Err(StunError::Other(format!("stun timeout {}", server))),
         }
     }
 
@@ -509,11 +533,226 @@ impl SharedFamily {
 }
 
 #[cfg(feature = "quic")]
+enum StunError {
+    NoRoute(String),
+    Other(String),
+}
+
+#[cfg(feature = "quic")]
+fn check_udp_route(addr: SocketAddr) -> std::io::Result<()> {
+    let bind_addr = if addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    std::net::UdpSocket::bind(bind_addr)?.connect(addr)
+}
+
+#[cfg(feature = "quic")]
+fn is_no_route_err(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    let msg = err.to_string().to_ascii_lowercase();
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::AddrNotAvailable
+    ) || msg.contains("network is unreachable")
+        || msg.contains("no route to host")
+        || msg.contains("address family")
+}
+
+#[cfg(feature = "quic")]
+fn short_key(key: &[u8; 32]) -> String {
+    hex::encode(&key[..4])
+}
+
+#[cfg(feature = "quic")]
 #[derive(Clone)]
 struct StunCache {
     cands: Vec<SocketAddr>,
     symmetric: bool,
     updated: Instant,
+}
+
+#[cfg(feature = "quic")]
+#[derive(Default)]
+struct StunResolver {
+    cache: Option<StunCache>,
+    dead_v4: HashMap<String, Instant>,
+    dead_v6: HashMap<String, Instant>,
+    v4_no_route_until: Option<Instant>,
+    v6_no_route_until: Option<Instant>,
+    last_warn: Option<Instant>,
+}
+
+#[cfg(feature = "quic")]
+impl StunResolver {
+    fn reset(&mut self) {
+        self.cache = None;
+        self.dead_v4.clear();
+        self.dead_v6.clear();
+        self.v4_no_route_until = None;
+        self.v6_no_route_until = None;
+        self.last_warn = None;
+    }
+
+    fn invalidate_if_stale(&mut self) {
+        if self
+            .cache
+            .as_ref()
+            .map_or(false, |c| c.updated.elapsed() >= STUN_MIN_REFRESH)
+        {
+            self.cache = None;
+        }
+    }
+
+    fn warn_rate_limited(&mut self, msg: &str) {
+        if self
+            .last_warn
+            .map_or(true, |t| t.elapsed() >= STUN_WARN_INTERVAL)
+        {
+            self.last_warn = Some(Instant::now());
+            tracing::warn!("jumper: {}", msg);
+        } else {
+            tracing::debug!("jumper: {}", msg);
+        }
+    }
+
+    async fn resolve(
+        &mut self,
+        servers: &[String],
+        fam4: &Option<Arc<SharedFamily>>,
+        fam6: &Option<Arc<SharedFamily>>,
+    ) -> Option<StunCache> {
+        if let Some(c) = self.cache.as_ref() {
+            if c.updated.elapsed() < STUN_CACHE_TTL {
+                return Some(c.clone());
+            }
+        }
+        if servers.is_empty() {
+            self.warn_rate_limited("STUN server list is empty");
+            return None;
+        }
+
+        let now = Instant::now();
+        let mut cands = Vec::new();
+        let mut symmetric = false;
+        let mut last_err = String::new();
+
+        if let Some(f4) = fam4.as_ref() {
+            if self.v4_no_route_until.map_or(true, |t| now >= t) {
+                match resolve_family(f4, servers, &mut self.dead_v4, &mut last_err).await {
+                    FamilyStun::Ok(addr, sym) => {
+                        cands.push(addr);
+                        symmetric |= sym;
+                    }
+                    FamilyStun::NoRoute => {
+                        self.v4_no_route_until = Some(now + STUN_NO_ROUTE_BACKOFF);
+                    }
+                    FamilyStun::Empty => {}
+                }
+            }
+        }
+
+        if let Some(f6) = fam6.as_ref() {
+            if self.v6_no_route_until.map_or(true, |t| now >= t) {
+                match resolve_family(f6, servers, &mut self.dead_v6, &mut last_err).await {
+                    FamilyStun::Ok(addr, sym) => {
+                        cands.push(addr);
+                        symmetric |= sym;
+                    }
+                    FamilyStun::NoRoute => {
+                        self.v6_no_route_until = Some(now + STUN_NO_ROUTE_BACKOFF);
+                        tracing::debug!(
+                            "jumper: IPv6 STUN unavailable (no route), pausing v6 probes for {}s",
+                            STUN_NO_ROUTE_BACKOFF.as_secs()
+                        );
+                    }
+                    FamilyStun::Empty => {}
+                }
+            }
+        }
+
+        if cands.is_empty() {
+            if last_err.is_empty() {
+                self.warn_rate_limited("STUN resolution failed (no routable address family)");
+            } else {
+                self.warn_rate_limited(&format!("STUN resolution failed ({})", last_err));
+            }
+            return None;
+        }
+
+        let new_cache = StunCache {
+            cands,
+            symmetric,
+            updated: Instant::now(),
+        };
+        tracing::info!(
+            "jumper: STUN cands={:?} symmetric={}",
+            new_cache.cands,
+            new_cache.symmetric
+        );
+        self.cache = Some(new_cache.clone());
+        Some(new_cache)
+    }
+}
+
+#[cfg(feature = "quic")]
+enum FamilyStun {
+    Ok(SocketAddr, bool),
+    NoRoute,
+    Empty,
+}
+
+#[cfg(feature = "quic")]
+async fn resolve_family(
+    fam: &SharedFamily,
+    servers: &[String],
+    dead: &mut HashMap<String, Instant>,
+    last_err: &mut String,
+) -> FamilyStun {
+    dead.retain(|_, t| t.elapsed() < STUN_DEAD_TTL);
+    let mut active: Vec<String> = servers
+        .iter()
+        .filter(|s| !dead.contains_key(s.as_str()))
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        dead.clear();
+        active = servers.to_vec();
+    }
+
+    use rand::seq::SliceRandom;
+    active.shuffle(&mut rand::thread_rng());
+
+    let mut results = Vec::new();
+    for srv in active.iter().take(MAX_STUN_PROBES_PER_FAMILY) {
+        match fam.stun_query(srv).await {
+            Ok(addr) => {
+                results.push(addr);
+                if results.len() >= 2 {
+                    break; // Two responses let us detect symmetric NAT.
+                }
+            }
+            Err(StunError::NoRoute(msg)) => {
+                *last_err = msg;
+                if results.is_empty() {
+                    return FamilyStun::NoRoute;
+                }
+                break;
+            }
+            Err(StunError::Other(msg)) => {
+                *last_err = msg;
+                dead.insert(srv.clone(), Instant::now());
+            }
+        }
+    }
+
+    if let Some(&first) = results.first() {
+        let sym = results.len() >= 2 && results[0].port() != results[1].port();
+        FamilyStun::Ok(first, sym)
+    } else {
+        FamilyStun::Empty
+    }
 }
 
 #[cfg(feature = "quic")]
@@ -533,6 +772,13 @@ impl PeerJumpState {
         self.cooldown_until.map_or(false, |t| now < t)
     }
 
+    fn cooldown_secs_left(&self, now: Instant) -> u64 {
+        self.cooldown_until
+            .and_then(|t| t.checked_duration_since(now))
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
     fn record_fail(&mut self, now: Instant) {
         let idx = self.fail_step.min(FAIL_COOLDOWNS_SECS.len() - 1);
         self.cooldown_until = Some(now + Duration::from_secs(FAIL_COOLDOWNS_SECS[idx]));
@@ -550,7 +796,22 @@ impl PeerJumpState {
         self.cooldown_until = None;
     }
 
-    fn record_disconnect(&mut self, now: Instant) {
+    fn record_stable(&mut self) {
+        self.fail_step = 0;
+        self.penalty_step = 0;
+        self.cooldown_until = None;
+        self.disconnects.clear();
+    }
+
+    fn reset_on_wake(&mut self) {
+        self.cooldown_until = None;
+        self.fail_step = 0;
+        self.penalty_step = 0;
+        self.disconnects.clear();
+    }
+
+    /// Returns true if the disconnect triggered a flap penalty.
+    fn record_disconnect(&mut self, now: Instant) -> bool {
         self.disconnects.push_back(now);
         while let Some(&front) = self.disconnects.front() {
             if now.duration_since(front) > FLAP_WINDOW {
@@ -561,15 +822,29 @@ impl PeerJumpState {
         }
         if self.disconnects.len() >= FLAP_THRESHOLD {
             self.record_penalty(now);
+            true
+        } else {
+            false
         }
     }
 }
 
 #[cfg(feature = "quic")]
 enum AttemptOutcome {
-    Connected { key: [u8; 32], bad_quality: bool },
-    Failed { key: [u8; 32] },
-    Skipped { key: [u8; 32] },
+    Connected {
+        key: [u8; 32],
+        uptime: Duration,
+        bad_quality: bool,
+        error: Option<String>,
+    },
+    Failed {
+        key: [u8; 32],
+        reason: String,
+        invalidate_stun: bool,
+    },
+    Skipped {
+        key: [u8; 32],
+    },
 }
 
 #[cfg(feature = "quic")]
@@ -636,11 +911,11 @@ async fn jumper_loop(
     let mut peer_states: HashMap<[u8; 32], PeerJumpState> = HashMap::new();
     let mut pending_answers: HashMap<u64, tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool)>> =
         HashMap::new();
-    let mut stun_cache: Option<StunCache> = None;
-    let mut dead_stun: HashMap<String, Instant> = HashMap::new();
+    let mut stun = StunResolver::default();
     let mut last_wall = SystemTime::now();
     let mut grace_until: Option<Instant> = None;
     let mut settings = settings_rx.borrow().clone();
+    let mut next_tick = tokio::time::Instant::now() + TICK_INTERVAL;
 
     loop {
         tokio::select! {
@@ -649,28 +924,72 @@ async fn jumper_loop(
                 if res.is_err() {
                     break;
                 }
-                settings = settings_rx.borrow().clone();
-                if !settings.enabled {
-                    stun_cache = None;
+                let new_settings = settings_rx.borrow().clone();
+                if !new_settings.enabled || new_settings.stun_servers != settings.stun_servers {
+                    stun.reset();
                 }
+                settings = new_settings;
             }
             Some(outcome) = done_rx.recv() => {
                 let now = Instant::now();
                 match outcome {
-                    AttemptOutcome::Connected { key, bad_quality } => {
+                    AttemptOutcome::Connected { key, uptime, bad_quality, error } => {
                         let st = peer_states.entry(key).or_default();
                         st.in_flight = false;
                         if bad_quality {
                             st.record_penalty(now);
+                            tracing::info!(
+                                "jumper: direct link to {} closed (bad quality, uptime={:.0}s, cooldown={}s)",
+                                short_key(&key),
+                                uptime.as_secs_f64(),
+                                st.cooldown_secs_left(now)
+                            );
+                        } else if uptime >= STABLE_LINK_UPTIME {
+                            st.record_stable();
+                            tracing::info!(
+                                "jumper: direct link to {} closed after stable session (uptime={:.0}s, err={})",
+                                short_key(&key),
+                                uptime.as_secs_f64(),
+                                error.as_deref().unwrap_or("none")
+                            );
                         } else {
                             st.record_ok();
-                            st.record_disconnect(now);
+                            let penalized = st.record_disconnect(now);
+                            if penalized {
+                                tracing::info!(
+                                    "jumper: direct link to {} flapping ({}/{} in {}m, err={}), cooldown={}s",
+                                    short_key(&key),
+                                    st.disconnects.len(),
+                                    FLAP_THRESHOLD,
+                                    FLAP_WINDOW.as_secs() / 60,
+                                    error.as_deref().unwrap_or("none"),
+                                    st.cooldown_secs_left(now)
+                                );
+                            } else {
+                                tracing::info!(
+                                    "jumper: direct link to {} closed (uptime={:.0}s, flaps={}/{}, err={})",
+                                    short_key(&key),
+                                    uptime.as_secs_f64(),
+                                    st.disconnects.len(),
+                                    FLAP_THRESHOLD,
+                                    error.as_deref().unwrap_or("none")
+                                );
+                            }
                         }
                     }
-                    AttemptOutcome::Failed { key } => {
+                    AttemptOutcome::Failed { key, reason, invalidate_stun } => {
+                        if invalidate_stun {
+                            stun.invalidate_if_stale();
+                        }
                         let st = peer_states.entry(key).or_default();
                         st.in_flight = false;
                         st.record_fail(now);
+                        tracing::info!(
+                            "jumper: attempt to {} failed: {} (cooldown={}s)",
+                            short_key(&key),
+                            reason,
+                            st.cooldown_secs_left(now)
+                        );
                     }
                     AttemptOutcome::Skipped { key } => {
                         let st = peer_states.entry(key).or_default();
@@ -694,30 +1013,43 @@ async fn jumper_loop(
                     JumperSignal::Offer { id, token, cands, sym } => {
                         // Ignore glare if our key is larger (we are initiator for this pair).
                         if core.public_key > from_key {
+                            tracing::debug!("jumper: ignoring offer from {} (we are initiator)", short_key(&from_key));
                             continue;
                         }
                         if core.active_links.has_key(&from_key).await {
+                            tracing::debug!("jumper: ignoring offer from {} (already directly linked)", short_key(&from_key));
                             continue;
                         }
                         let now = Instant::now();
                         let st = peer_states.entry(from_key).or_default();
                         if st.in_flight || st.in_cooldown(now) {
+                            tracing::debug!(
+                                "jumper: ignoring offer from {} (in_flight={}, cooldown={}s)",
+                                short_key(&from_key),
+                                st.in_flight,
+                                st.cooldown_secs_left(now)
+                            );
                             continue;
                         }
-                        let Some(cache) = resolve_stun_cached(
-                            &settings.stun_servers,
-                            &fam4,
-                            &fam6,
-                            &mut stun_cache,
-                            &mut dead_stun,
-                        ).await else {
+                        let Some(cache) = stun.resolve(&settings.stun_servers, &fam4, &fam6).await else {
                             continue;
                         };
                         if cache.symmetric && sym {
                             st.record_fail(now);
+                            tracing::info!(
+                                "jumper: offer from {} skipped (both behind symmetric NAT, cooldown={}s)",
+                                short_key(&from_key),
+                                st.cooldown_secs_left(now)
+                            );
                             continue;
                         }
                         let Some((fam, remote_cand)) = pick_common_cand(&fam4, &fam6, &cache.cands, &cands) else {
+                            tracing::info!(
+                                "jumper: offer from {} skipped (no common candidate: local={:?}, remote={:?})",
+                                short_key(&from_key),
+                                cache.cands,
+                                cands
+                            );
                             continue;
                         };
                         let answer = JumperSignal::Answer {
@@ -727,187 +1059,246 @@ async fn jumper_loop(
                             sym: cache.symmetric,
                         };
                         if let Ok(bytes) = serde_json::to_vec(&answer) {
-                            let _ = core.proto_handler().send_jumper_message(from_key, bytes).await;
+                            if let Err(e) = core.proto_handler().send_jumper_message(from_key, bytes).await {
+                                tracing::debug!("jumper: failed to send answer to {}: {}", short_key(&from_key), e);
+                                continue;
+                            }
                         }
+                        tracing::debug!("jumper: answered offer from {}, punching {}", short_key(&from_key), remote_cand);
                         st.in_flight = true;
                         st.last_attempt_id = id;
                         let done_c = done_tx.clone();
                         tokio::spawn(async move {
-                            let _ = fam.punch(remote_cand, token).await;
+                            match fam.punch(remote_cand, token).await {
+                                Some(addr) => {
+                                    tracing::debug!("jumper: responder punch ok to {} ({})", short_key(&from_key), addr);
+                                }
+                                None => {
+                                    tracing::info!("jumper: responder punch to {} ({}) failed", short_key(&from_key), remote_cand);
+                                }
+                            }
                             // Server side accepts in accept_loop; release in_flight after punch window.
                             let _ = done_c.send(AttemptOutcome::Skipped { key: from_key }).await;
                         });
                     }
                 }
             }
-            _ = tokio::time::sleep(TICK_INTERVAL) => {
+            _ = tokio::time::sleep_until(next_tick) => {
                 // Sleep/wake detection.
                 let wall_now = SystemTime::now();
                 if let Ok(elapsed) = wall_now.duration_since(last_wall) {
                     if elapsed >= WALL_JUMP_THRESHOLD {
-                        tracing::debug!("jumper: wall-clock jumped {}s, resetting STUN cache and cooldowns", elapsed.as_secs());
-                        stun_cache = None;
-                        dead_stun.clear();
+                        tracing::info!(
+                            "jumper: wall-clock jumped {}s (sleep/wake), resetting STUN cache and cooldowns",
+                            elapsed.as_secs()
+                        );
+                        stun.reset();
                         for st in peer_states.values_mut() {
-                            st.cooldown_until = None;
-                            st.fail_step = 0;
-                            st.disconnects.clear();
+                            st.reset_on_wake();
                         }
                         grace_until = Some(Instant::now() + WAKE_GRACE_PERIOD);
                     }
                 }
-                last_wall = wall_now;
 
                 let now = Instant::now();
-                if !settings.enabled || grace_until.map_or(false, |g| now < g) {
-                    continue;
-                }
-                // Pause when completely offline.
-                if core.active_links.get_peers().await.is_empty() {
-                    continue;
-                }
-
-                let sessions = core.get_sessions().await;
-                let mut target_key = None;
-                for s in sessions {
-                    if s.key == core.public_key || core.public_key <= s.key {
-                        continue; // Larger key initiates Offer to prevent glare.
-                    }
-                    if !core.is_key_allowed(&s.key) {
-                        continue;
-                    }
-                    if core.active_links.has_key(&s.key).await {
-                        continue;
-                    }
-                    let st = peer_states.entry(s.key).or_default();
-                    if st.in_flight || st.in_cooldown(now) {
-                        continue;
-                    }
-                    target_key = Some(s.key);
-                    break;
-                }
-
-                let Some(peer_key) = target_key else {
-                    continue;
-                };
-
-                let Some(cache) = resolve_stun_cached(
-                    &settings.stun_servers,
-                    &fam4,
-                    &fam6,
-                    &mut stun_cache,
-                    &mut dead_stun,
-                ).await else {
-                    continue;
-                };
-
-                let id: u64 = rand::random();
-                let token: u64 = rand::random();
-                let (ans_tx, ans_rx) = tokio::sync::oneshot::channel();
-                pending_answers.insert(id, ans_tx);
-
-                let offer = JumperSignal::Offer {
-                    id,
-                    token,
-                    cands: cache.cands.clone(),
-                    sym: cache.symmetric,
-                };
-                let Ok(bytes) = serde_json::to_vec(&offer) else {
-                    pending_answers.remove(&id);
-                    continue;
-                };
-                if core.proto_handler().send_jumper_message(peer_key, bytes).await.is_err() {
-                    pending_answers.remove(&id);
-                    continue;
-                }
-
-                let st = peer_states.entry(peer_key).or_default();
-                st.in_flight = true;
-                st.last_attempt_id = id;
-
-                // Wait for Answer in background so the main loop stays responsive.
-                let fam4_c = fam4.clone();
-                let fam6_c = fam6.clone();
-                let core_c = core.clone();
-                let done_c = done_tx.clone();
-                tokio::spawn(async move {
-                    let Ok(Ok((remote_cands, remote_sym))) =
-                        tokio::time::timeout(Duration::from_secs(6), ans_rx).await
-                    else {
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    };
-                    if cache.symmetric && remote_sym {
-                        tracing::debug!("jumper: both peers behind symmetric NAT, skipping");
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    }
-                    let Some((fam, remote_cand)) =
-                        pick_common_cand(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
-                    else {
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    };
-
-                    let Some(punched_addr) = fam.punch(remote_cand, token).await else {
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    };
-
-                    let connecting = match fam.endpoint.connect(punched_addr, "yggdrasil") {
-                        Ok(c) => c,
-                        Err(_) => {
-                            let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                            return;
+                if settings.enabled
+                    && grace_until.map_or(true, |g| now >= g)
+                    && !core.active_links.get_peers().await.is_empty()
+                {
+                    let sessions = core.get_sessions().await;
+                    let mut target_key = None;
+                    for s in sessions {
+                        if s.key == core.public_key || core.public_key <= s.key {
+                            continue; // Larger key initiates Offer to prevent glare.
                         }
-                    };
-                    let Ok(Ok(conn)) =
-                        tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await
-                    else {
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    };
-                    let Ok(Ok((send, recv))) =
-                        tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.open_bi()).await
-                    else {
-                        conn.close(0u32.into(), b"stream error");
-                        let _ = done_c.send(AttemptOutcome::Failed { key: peer_key }).await;
-                        return;
-                    };
+                        if !core.is_key_allowed(&s.key) {
+                            continue;
+                        }
+                        if core.active_links.has_key(&s.key).await {
+                            continue;
+                        }
+                        let st = peer_states.entry(s.key).or_default();
+                        if st.in_flight || st.in_cooldown(now) {
+                            continue;
+                        }
+                        target_key = Some(s.key);
+                        break;
+                    }
 
-                    let mon_conn = conn.clone();
-                    let qstream =
-                        crate::transport::quic::wrap_stream(conn, send, recv, punched_addr);
-                    let uri = format!("quic://{}", punched_addr);
-                    tracing::info!("jumper: direct link established to {}", uri);
+                    if let Some(peer_key) = target_key {
+                        if let Some(cache) = stun.resolve(&settings.stun_servers, &fam4, &fam6).await {
+                            let id: u64 = rand::random();
+                            let token: u64 = rand::random();
+                            let (ans_tx, ans_rx) = tokio::sync::oneshot::channel();
+                            pending_answers.insert(id, ans_tx);
 
-                    let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag.clone()));
+                            let offer = JumperSignal::Offer {
+                                id,
+                                token,
+                                cands: cache.cands.clone(),
+                                sym: cache.symmetric,
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&offer) {
+                                if core.proto_handler().send_jumper_message(peer_key, bytes).await.is_ok() {
+                                    tracing::debug!("jumper: sent offer to {}", short_key(&peer_key));
+                                    let st = peer_states.entry(peer_key).or_default();
+                                    st.in_flight = true;
+                                    st.last_attempt_id = id;
 
-                    let _ = crate::links::handle_connection(
-                        crate::links::LinkType::Ephemeral,
-                        crate::links::LinkOptions::default(),
-                        crate::links::Stream::Quic(qstream),
-                        &core_c,
-                        &core_c.active_links,
-                        &uri,
-                    )
-                    .await;
+                                    // Wait for Answer in background so the main loop stays responsive.
+                                    let fam4_c = fam4.clone();
+                                    let fam6_c = fam6.clone();
+                                    let core_c = core.clone();
+                                    let done_c = done_tx.clone();
+                                    tokio::spawn(async move {
+                                        let Ok(Ok((remote_cands, remote_sym))) =
+                                            tokio::time::timeout(Duration::from_secs(6), ans_rx).await
+                                        else {
+                                            let _ = done_c.send(AttemptOutcome::Failed {
+                                                key: peer_key,
+                                                reason: "answer timeout".to_string(),
+                                                invalidate_stun: false,
+                                            }).await;
+                                            return;
+                                        };
+                                        if cache.symmetric && remote_sym {
+                                            let _ = done_c.send(AttemptOutcome::Failed {
+                                                key: peer_key,
+                                                reason: "both behind symmetric NAT".to_string(),
+                                                invalidate_stun: false,
+                                            }).await;
+                                            return;
+                                        }
+                                        let Some((fam, remote_cand)) =
+                                            pick_common_cand(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
+                                        else {
+                                            let _ = done_c.send(AttemptOutcome::Failed {
+                                                key: peer_key,
+                                                reason: format!(
+                                                    "no common candidate (local={:?}, remote={:?})",
+                                                    cache.cands, remote_cands
+                                                ),
+                                                invalidate_stun: false,
+                                            }).await;
+                                            return;
+                                        };
 
-                    q_handle.abort();
-                    let bad_quality = q_flag.load(std::sync::atomic::Ordering::Relaxed);
-                    let _ = done_c
-                        .send(AttemptOutcome::Connected {
-                            key: peer_key,
-                            bad_quality,
-                        })
-                        .await;
-                });
+                                        let Some(punched_addr) = fam.punch(remote_cand, token).await else {
+                                            let _ = done_c.send(AttemptOutcome::Failed {
+                                                key: peer_key,
+                                                reason: format!("punch failed to {}", remote_cand),
+                                                invalidate_stun: true,
+                                            }).await;
+                                            return;
+                                        };
 
-                // Prune stale unanswered entries.
-                if pending_answers.len() > 32 {
-                    pending_answers.retain(|_, tx| !tx.is_closed());
+                                        let connecting = match fam.endpoint.connect(punched_addr, "yggdrasil") {
+                                            Ok(c) => c,
+                                            Err(e) => {
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!("quic connect error {}: {}", punched_addr, e),
+                                                    invalidate_stun: true,
+                                                }).await;
+                                                return;
+                                            }
+                                        };
+                                        let conn = match tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await {
+                                            Ok(Ok(c)) => c,
+                                            Ok(Err(e)) => {
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!("quic handshake failed {}: {}", punched_addr, e),
+                                                    invalidate_stun: true,
+                                                }).await;
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!("quic connect timeout {}", punched_addr),
+                                                    invalidate_stun: true,
+                                                }).await;
+                                                return;
+                                            }
+                                        };
+                                        let (send, recv) = match tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.open_bi()).await {
+                                            Ok(Ok(s)) => s,
+                                            Ok(Err(e)) => {
+                                                conn.close(0u32.into(), b"stream error");
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!("quic open_bi error {}: {}", punched_addr, e),
+                                                    invalidate_stun: false,
+                                                }).await;
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                conn.close(0u32.into(), b"stream error");
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!("quic open_bi timeout {}", punched_addr),
+                                                    invalidate_stun: false,
+                                                }).await;
+                                                return;
+                                            }
+                                        };
+
+                                        let mon_conn = conn.clone();
+                                        let qstream =
+                                            crate::transport::quic::wrap_stream(conn, send, recv, punched_addr);
+                                        let uri = format!("quic://{}", punched_addr);
+                                        tracing::info!("jumper: direct link established to {}", uri);
+
+                                        let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                                        let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag.clone()));
+
+                                        let started = Instant::now();
+                                        let res = crate::links::handle_connection(
+                                            crate::links::LinkType::Ephemeral,
+                                            crate::links::LinkOptions::default(),
+                                            crate::links::Stream::Quic(qstream),
+                                            &core_c,
+                                            &core_c.active_links,
+                                            &uri,
+                                        )
+                                        .await;
+
+                                        q_handle.abort();
+                                        if matches!(res, Err(ref e) if e == "duplicate connection") {
+                                            tracing::debug!("jumper: direct link to {} skipped (duplicate connection)", uri);
+                                            let _ = done_c.send(AttemptOutcome::Skipped { key: peer_key }).await;
+                                            return;
+                                        }
+                                        let bad_quality = q_flag.load(std::sync::atomic::Ordering::Relaxed);
+                                        let _ = done_c
+                                            .send(AttemptOutcome::Connected {
+                                                key: peer_key,
+                                                uptime: started.elapsed(),
+                                                bad_quality,
+                                                error: res.err(),
+                                            })
+                                            .await;
+                                    });
+
+                                    // Prune stale unanswered entries.
+                                    if pending_answers.len() > 32 {
+                                        pending_answers.retain(|_, tx| !tx.is_closed());
+                                    }
+                                } else {
+                                    pending_answers.remove(&id);
+                                    tracing::debug!("jumper: failed to send offer to {}", short_key(&peer_key));
+                                }
+                            } else {
+                                pending_answers.remove(&id);
+                            }
+                        }
+                    }
                 }
+
+                // Update wall-clock after tick work so slow STUN probes never trigger false wake.
+                last_wall = SystemTime::now();
+                next_tick = tokio::time::Instant::now() + TICK_INTERVAL;
             }
         }
     }
@@ -939,14 +1330,29 @@ async fn accept_loop(
         let core_c = core.clone();
         tokio::spawn(async move {
             let remote = incoming.remote_address();
-            let Ok(Ok(conn)) = tokio::time::timeout(QUIC_CONNECT_TIMEOUT, incoming).await else {
-                return;
+            let conn = match tokio::time::timeout(QUIC_CONNECT_TIMEOUT, incoming).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    tracing::debug!("jumper: accept from {} failed: {}", remote, e);
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!("jumper: accept from {} timed out", remote);
+                    return;
+                }
             };
-            let Ok(Ok((send, recv))) =
-                tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.accept_bi()).await
-            else {
-                conn.close(1u32.into(), b"stream error");
-                return;
+            let (send, recv) = match tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.accept_bi()).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::debug!("jumper: accept_bi from {} failed: {}", remote, e);
+                    conn.close(1u32.into(), b"stream error");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!("jumper: accept_bi from {} timed out", remote);
+                    conn.close(1u32.into(), b"stream error");
+                    return;
+                }
             };
             let mon_conn = conn.clone();
             let qstream = crate::transport::quic::wrap_stream(conn, send, recv, remote);
@@ -954,7 +1360,8 @@ async fn accept_loop(
             tracing::info!("jumper: accepted direct link from {}", uri);
             let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag));
-            let _ = crate::links::handle_connection(
+            let started = Instant::now();
+            let res = crate::links::handle_connection(
                 crate::links::LinkType::Incoming,
                 crate::links::LinkOptions::default(),
                 crate::links::Stream::Quic(qstream),
@@ -964,6 +1371,14 @@ async fn accept_loop(
             )
             .await;
             q_handle.abort();
+            if let Err(e) = res {
+                tracing::info!(
+                    "jumper: accepted link from {} ended (uptime={:.0}s, err={})",
+                    uri,
+                    started.elapsed().as_secs_f64(),
+                    e
+                );
+            }
         });
     }
 }
@@ -1034,77 +1449,6 @@ async fn monitor_conn_quality(
 }
 
 #[cfg(feature = "quic")]
-async fn resolve_stun_cached(
-    servers: &[String],
-    fam4: &Option<Arc<SharedFamily>>,
-    fam6: &Option<Arc<SharedFamily>>,
-    cache: &mut Option<StunCache>,
-    dead: &mut HashMap<String, Instant>,
-) -> Option<StunCache> {
-    if let Some(c) = cache.as_ref() {
-        if c.updated.elapsed() < STUN_CACHE_TTL {
-            return Some(c.clone());
-        }
-    }
-    if servers.is_empty() {
-        return None;
-    }
-
-    // Clear expired dead entries; if all servers are marked dead, reset all.
-    dead.retain(|_, t| t.elapsed() < Duration::from_secs(600));
-    let mut active: Vec<String> = servers
-        .iter()
-        .filter(|s| !dead.contains_key(s.as_str()))
-        .cloned()
-        .collect();
-    if active.is_empty() {
-        dead.clear();
-        active = servers.to_vec();
-    }
-
-    // Shuffle servers to spread load and survive blocked ones.
-    use rand::seq::SliceRandom;
-    active.shuffle(&mut rand::thread_rng());
-
-    let mut cands = Vec::new();
-    let mut symmetric = false;
-
-    for fam in fam4.iter().chain(fam6.iter()) {
-        let mut results = Vec::new();
-        for srv in &active {
-            match fam.stun_query(srv).await {
-                Ok(addr) => {
-                    results.push(addr);
-                    if results.len() >= 2 {
-                        break; // Two responses let us detect symmetric NAT.
-                    }
-                }
-                Err(_) => {
-                    dead.insert(srv.clone(), Instant::now());
-                }
-            }
-        }
-        if let Some(&first) = results.first() {
-            if results.len() >= 2 && results[0].port() != results[1].port() {
-                symmetric = true;
-            }
-            cands.push(first);
-        }
-    }
-
-    if cands.is_empty() {
-        return None;
-    }
-    let new_cache = StunCache {
-        cands,
-        symmetric,
-        updated: Instant::now(),
-    };
-    *cache = Some(new_cache.clone());
-    Some(new_cache)
-}
-
-#[cfg(feature = "quic")]
 fn pick_common_cand(
     fam4: &Option<Arc<SharedFamily>>,
     fam6: &Option<Arc<SharedFamily>>,
@@ -1169,5 +1513,31 @@ mod tests {
         cfg.node_info_privacy = false;
         cfg.jumper = false;
         assert!(!JumperSettings::from_config(&cfg).enabled);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn peer_jump_state_recovery_and_flap() {
+        let now = Instant::now();
+        let mut st = PeerJumpState::default();
+
+        assert!(!st.record_disconnect(now));
+        assert!(!st.record_disconnect(now + Duration::from_secs(1)));
+        assert!(st.record_disconnect(now + Duration::from_secs(2)));
+        assert!(st.in_cooldown(now + Duration::from_secs(2)));
+        assert_eq!(st.penalty_step, 1);
+
+        st.record_stable();
+        assert_eq!(st.fail_step, 0);
+        assert_eq!(st.penalty_step, 0);
+        assert!(st.disconnects.is_empty());
+        assert!(!st.in_cooldown(now + Duration::from_secs(2)));
+
+        st.record_fail(now);
+        st.record_penalty(now);
+        st.reset_on_wake();
+        assert_eq!(st.fail_step, 0);
+        assert_eq!(st.penalty_step, 0);
+        assert!(!st.in_cooldown(now));
     }
 }

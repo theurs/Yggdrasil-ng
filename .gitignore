@@ -1,3 +1,5 @@
 # Project exclude paths
 /target/
 как собрать.txt
+apply.py
+apply.bat
