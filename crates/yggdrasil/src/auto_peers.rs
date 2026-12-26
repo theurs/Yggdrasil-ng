@@ -29,6 +29,11 @@ const FLAP_THRESHOLD: usize = 3;
 const STABLE_RESET_UPTIME: Duration = Duration::from_secs(3600);
 const MANUAL_RECOVERY_STABLE: Duration = Duration::from_secs(60);
 
+const CONGESTION_LOW_RATE_BPS: usize = 256 * 1024;
+const CONGESTION_RTT_RATIO: f64 = 4.0;
+const CONGESTION_MIN_ABS_MS: f64 = 120.0;
+const CONGESTION_TICKS_THRESHOLD: u32 = 4;
+
 const PROBE_INTERVAL: Duration = Duration::from_secs(150);
 const PROBE_FAIL_THRESHOLD: u32 = 2;
 
@@ -527,6 +532,8 @@ struct RuntimePeerState {
     disconnects: VecDeque<Instant>,
     last_probe: Option<Instant>,
     probe_fails: u32,
+    min_rtt_ms: Option<f64>,
+    congested_ticks: u32,
 }
 
 impl Default for RuntimePeerState {
@@ -538,6 +545,8 @@ impl Default for RuntimePeerState {
             disconnects: VecDeque::new(),
             last_probe: None,
             probe_fails: 0,
+            min_rtt_ms: None,
+            congested_ticks: 0,
         }
     }
 }
@@ -720,6 +729,8 @@ async fn supervisor_loop(
                 for st in rt.values_mut() {
                     st.disconnects.clear();
                     st.probe_fails = 0;
+                    st.congested_ticks = 0;
+                    st.min_rtt_ms = None;
                     st.down_since = None;
                 }
                 core.retry_peers_now().await;
@@ -794,9 +805,27 @@ async fn supervisor_loop(
                     st.up_since = Some(now_inst);
                     st.down_since = None;
                     st.probe_fails = 0;
+                    st.min_rtt_ms = None;
+                    st.congested_ticks = 0;
                 }
                 if let Some(p) = info {
                     if p.latency_ms > 0.0 {
+                        let min_rtt = match st.min_rtt_ms {
+                            Some(prev) => prev.min(p.latency_ms),
+                            None => p.latency_ms,
+                        };
+                        st.min_rtt_ms = Some(min_rtt);
+                        let rate = p.rx_rate.max(p.tx_rate);
+                        if !in_grace
+                            && rate > 0
+                            && rate < CONGESTION_LOW_RATE_BPS
+                            && p.latency_ms >= min_rtt * CONGESTION_RTT_RATIO
+                            && p.latency_ms - min_rtt >= CONGESTION_MIN_ABS_MS
+                        {
+                            st.congested_ticks = st.congested_ticks.saturating_add(1);
+                        } else {
+                            st.congested_ticks = 0;
+                        }
                         let rec = db.entries.entry(uri.clone()).or_default();
                         let first_real_rtt = rec.last_rtt_ms.is_none();
                         let tcp_rtt = rec.tcp_rtt_ms;
@@ -1004,13 +1033,17 @@ async fn supervisor_loop(
                             old_rtt,
                             rep.old_uri
                         );
+                        let rec = db.entries.entry(rep.new_uri.clone()).or_default();
+                        rec.last_rtt_ms = Some(new_rtt_ms);
+                        rec.last_seen_unix = now_u;
+                        db_dirty = true;
                         dlog.write(&format!(
                             "ev=rm uri={} reason=rep_slower kept={} old_rtt={:.1} new_rtt={:.1}",
                             rep.new_uri, rep.old_uri, old_rtt, new_rtt_ms
                         ));
                         if active_auto.remove(&rep.new_uri) {
                             let _ = core.remove_peer(&rep.new_uri).await;
-                            rt.remove(&rep.old_uri);
+                            rt.remove(&rep.new_uri);
                         }
                     }
                 } else if now_inst.duration_since(rep.started) >= REPLACEMENT_TIMEOUT {
@@ -1063,6 +1096,8 @@ async fn supervisor_loop(
                     .down_since
                     .map_or(false, |d| now_inst.duration_since(d) >= DEAD_TIMEOUT);
             let stalled = is_up && st.probe_fails >= PROBE_FAIL_THRESHOLD;
+            let congested =
+                is_up && up_count > 1 && st.congested_ticks >= CONGESTION_TICKS_THRESHOLD;
 
             if is_manual {
                 if is_up && !flapping && !stalled {
@@ -1074,12 +1109,14 @@ async fn supervisor_loop(
                         healthy_manual_stable += 1;
                     }
                 }
-            } else if dead || flapping || stalled {
+            } else if dead || flapping || stalled || congested {
                 if !in_grace && (can_penalize || dead) {
                     let reason = if flapping {
                         "flap"
                     } else if stalled {
                         "stalled"
+                    } else if congested {
+                        "congested"
                     } else {
                         "dead"
                     };
@@ -1189,7 +1226,7 @@ async fn supervisor_loop(
                 if added_hosts.contains(&host) {
                     continue;
                 }
-                match core.add_peer(&uri).await {
+                match core.add_auto_peer(&uri).await {
                     Ok(()) => {
                         tracing::info!("auto_peers: added {} (score={:.1})", uri, score);
                         dlog.write(&format!(
@@ -1250,7 +1287,7 @@ async fn supervisor_loop(
                     let best = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, 1);
                     if let Some((new_uri, _score, new_rtt)) = best.into_iter().next() {
                         if is_meaningfully_faster(new_rtt, worst_rtt) {
-                            if core.add_peer(&new_uri).await.is_ok() {
+                            if core.add_auto_peer(&new_uri).await.is_ok() {
                                 tracing::info!(
                                     "auto_peers: trying faster peer {} ({:.1}ms vs {} {:.1}ms)",
                                     new_uri,

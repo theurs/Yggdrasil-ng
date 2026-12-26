@@ -377,12 +377,14 @@ impl Config {
             template_text.parse().map_err(NormalizeError::ParseTemplate)?;
 
         let commented = collect_commented_keys(body);
-        let changed = merge_missing(
-            user_doc.as_table_mut(),
-            template_doc.as_table(),
-            "",
-            &commented,
-        );
+        let migrated = !migrate_legacy_config_doc(&mut user_doc).is_empty();
+        let changed = migrated
+            | merge_missing(
+                user_doc.as_table_mut(),
+                template_doc.as_table(),
+                "",
+                &commented,
+            );
         if !changed {
             return Ok(user_toml.to_string());
         }
@@ -518,6 +520,201 @@ impl Config {
             [0u8; 32]
         };
         cfg.validate(&self_key)
+    }
+
+    /// Parse a TOML config string leniently: migrates legacy `[auto_peers]`
+    /// tables to flat keys and skips fields with incompatible types (falling
+    /// back to defaults) so upgrades from older configs never prevent startup.
+    pub fn from_toml_lenient(user_toml: &str) -> Result<(Self, Vec<String>), String> {
+        let body = user_toml.strip_prefix('\u{feff}').unwrap_or(user_toml);
+        let mut doc: toml_edit::DocumentMut =
+            body.parse().map_err(|e| format!("invalid TOML: {}", e))?;
+        let mut warnings = migrate_legacy_config_doc(&mut doc);
+        let effective = if warnings.is_empty() {
+            body.to_string()
+        } else {
+            doc.to_string()
+        };
+
+        if let Ok(cfg) = toml::from_str::<Config>(&effective) {
+            return Ok((cfg, warnings));
+        }
+
+        let raw_val: toml::Value =
+            toml::from_str(&effective).map_err(|e| format!("invalid TOML: {}", e))?;
+        let Some(raw_tbl) = raw_val.as_table() else {
+            return Err("config root must be a TOML table".to_string());
+        };
+
+        let mut clean = toml::map::Map::new();
+        for (k, v) in raw_tbl {
+            let path = vec![k.clone()];
+            sanitize_toml_value_into(&mut clean, &path, v.clone(), &mut warnings);
+        }
+        let cfg = toml::Value::Table(clean)
+            .try_into::<Config>()
+            .map_err(|e| format!("failed to construct config: {}", e))?;
+        Ok((cfg, warnings))
+    }
+}
+
+fn migrate_legacy_config_doc(doc: &mut toml_edit::DocumentMut) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let legacy = doc.get("auto_peers").and_then(|item| {
+        let tbl = item.as_table_like()?;
+        let enabled = tbl
+            .get("enabled")
+            .or_else(|| tbl.get("enable"))
+            .and_then(|i| i.as_value())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let count = tbl
+            .get("count")
+            .or_else(|| tbl.get("target_count"))
+            .and_then(|i| i.as_value())
+            .and_then(|v| v.as_integer())
+            .filter(|&n| n >= 0);
+        let cache = tbl
+            .get("cache")
+            .or_else(|| tbl.get("cache_path"))
+            .and_then(|i| i.as_value())
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let debug_log = tbl
+            .get("debug_log")
+            .or_else(|| tbl.get("debug_log_path"))
+            .and_then(|i| i.as_value())
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        Some((enabled, count, cache, debug_log))
+    });
+
+    if let Some((enabled, count, cache, debug_log)) = legacy {
+        doc.remove("auto_peers");
+        doc.insert(
+            "auto_peers",
+            toml_edit::Item::Value(toml_edit::Value::from(enabled)),
+        );
+        if let Some(n) = count {
+            if doc.get("auto_peers_count").is_none() {
+                doc.insert(
+                    "auto_peers_count",
+                    toml_edit::Item::Value(toml_edit::Value::from(n)),
+                );
+            }
+        }
+        if let Some(s) = cache {
+            if doc.get("auto_peers_cache").is_none() {
+                doc.insert(
+                    "auto_peers_cache",
+                    toml_edit::Item::Value(toml_edit::Value::from(s.as_str())),
+                );
+            }
+        }
+        if let Some(s) = debug_log {
+            if doc.get("auto_peers_debug_log").is_none() {
+                doc.insert(
+                    "auto_peers_debug_log",
+                    toml_edit::Item::Value(toml_edit::Value::from(s.as_str())),
+                );
+            }
+        }
+        warnings.push(format!(
+            "migrated legacy [auto_peers] table to flat keys (auto_peers = {})",
+            enabled
+        ));
+    }
+
+    warnings
+}
+
+fn set_path(root: &mut toml::map::Map<String, toml::Value>, path: &[String], val: toml::Value) {
+    let mut cur = root;
+    for seg in &path[..path.len() - 1] {
+        cur = cur
+            .entry(seg.clone())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .expect("intermediate path segment must be a table");
+    }
+    cur.insert(path[path.len() - 1].clone(), val);
+}
+
+fn remove_path(root: &mut toml::map::Map<String, toml::Value>, path: &[String]) {
+    let mut cur = root;
+    for seg in &path[..path.len() - 1] {
+        match cur.get_mut(seg).and_then(|v| v.as_table_mut()) {
+            Some(t) => cur = t,
+            None => return,
+        }
+    }
+    cur.remove(&path[path.len() - 1]);
+}
+
+fn sanitize_toml_value_into(
+    clean_root: &mut toml::map::Map<String, toml::Value>,
+    path: &[String],
+    val: toml::Value,
+    warnings: &mut Vec<String>,
+) {
+    set_path(clean_root, path, val.clone());
+    if toml::Value::Table(clean_root.clone())
+        .try_into::<Config>()
+        .is_ok()
+    {
+        return;
+    }
+    remove_path(clean_root, path);
+
+    match val {
+        toml::Value::Table(sub) => {
+            set_path(clean_root, path, toml::Value::Table(toml::map::Map::new()));
+            if toml::Value::Table(clean_root.clone())
+                .try_into::<Config>()
+                .is_err()
+            {
+                remove_path(clean_root, path);
+                warnings.push(format!(
+                    "ignoring incompatible config key '{}', using default",
+                    path.join(".")
+                ));
+                return;
+            }
+            for (k, v) in sub {
+                let mut child = path.to_vec();
+                child.push(k);
+                sanitize_toml_value_into(clean_root, &child, v, warnings);
+            }
+        }
+        toml::Value::Array(items) => {
+            let mut kept = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                kept.push(item);
+                set_path(clean_root, path, toml::Value::Array(kept.clone()));
+                if toml::Value::Table(clean_root.clone())
+                    .try_into::<Config>()
+                    .is_err()
+                {
+                    kept.pop();
+                    warnings.push(format!(
+                        "ignoring incompatible config entry '{}[{}]'",
+                        path.join("."),
+                        i
+                    ));
+                }
+            }
+            if kept.is_empty() {
+                remove_path(clean_root, path);
+            } else {
+                set_path(clean_root, path, toml::Value::Array(kept));
+            }
+        }
+        _ => {
+            warnings.push(format!(
+                "ignoring incompatible config key '{}', using default",
+                path.join(".")
+            ));
+        }
     }
 }
 
@@ -1061,5 +1258,32 @@ mod normalize_tests {
         assert!(out.contains("\r\n"), "CRLF lost");
         let bare_lf = out.replace("\r\n", "").contains('\n');
         assert!(!bare_lf, "mixed LF found:\n{out:?}");
+    }
+
+    #[test]
+    fn migrates_legacy_auto_peers_table() {
+        let input = "private_key = \"abc\"\n\n[auto_peers]\nenabled = false\ncount = 5\ncache = \"/tmp/p.json\"\n";
+        let (cfg, warnings) = Config::from_toml_lenient(input).unwrap();
+        assert_eq!(cfg.private_key, "abc");
+        assert!(!cfg.auto_peers);
+        assert_eq!(cfg.auto_peers_count, 5);
+        assert_eq!(cfg.auto_peers_cache, "/tmp/p.json");
+        assert!(!warnings.is_empty());
+
+        let normalized = Config::normalize_config_text(input).unwrap();
+        let parsed: Config = toml::from_str(&normalized).unwrap();
+        assert!(!parsed.auto_peers);
+        assert_eq!(parsed.auto_peers_count, 5);
+    }
+
+    #[test]
+    fn lenient_parse_skips_incompatible_field_and_keeps_key() {
+        let input = "private_key = \"keepme\"\nif_mtu = \"not-a-number\"\nunknown_future = 123\n[firewall]\nenable = \"yes\"\nopen_tcp = [22, \"bad\", 443]\n";
+        let (cfg, warnings) = Config::from_toml_lenient(input).unwrap();
+        assert_eq!(cfg.private_key, "keepme");
+        assert_eq!(cfg.if_mtu, 65535);
+        assert!(cfg.firewall.enable);
+        assert_eq!(cfg.firewall.open_tcp, vec![22, 443]);
+        assert!(warnings.len() >= 3, "expected warnings, got: {:?}", warnings);
     }
 }

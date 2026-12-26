@@ -22,6 +22,11 @@ use crate::wire::{self, PeerPort};
 /// not-yet-measured link (4294) matches Go during parent selection.
 const UNKNOWN_LATENCY: Duration = Duration::from_nanos(u32::MAX as u64);
 
+/// Local cost penalty (ms) added to auto-discovered public peers so manually
+/// configured peers win ties and near-ties (e.g. 4ms local server vs 3ms public
+/// peer). Purely local; does not affect the wire protocol.
+const AUTO_PEER_COST_PENALTY_MS: u64 = 20;
+
 // ---------------------------------------------------------------------------
 // Router-level types
 // ---------------------------------------------------------------------------
@@ -126,6 +131,7 @@ pub(crate) struct PeerEntry {
     pub port: PeerPort,
     pub prio: u8,
     pub order: u64,
+    pub is_auto: bool,
 }
 
 /// Signature request (seq + nonce).
@@ -247,6 +253,8 @@ pub(crate) struct Router {
     /// Most recent raw SigReq→SigRes RTT per peer, reported as peer latency
     /// (Go's `srrt - srst`). `lags` is the smoothed, penalized value behind cost.
     pub rtts: HashMap<PeerId, Duration>,
+    /// Peer IDs created by automatic public-peer discovery (given a local cost bias).
+    pub auto_peers: HashSet<PeerId>,
 
     // Signature protocol
     pub requests: HashMap<PublicKey, SigReqState>,
@@ -286,6 +294,7 @@ impl Router {
             cache: HashMap::default(),
             lags: HashMap::default(),
             rtts: HashMap::default(),
+            auto_peers: HashSet::default(),
             requests: HashMap::default(),
             responses: HashMap::default(),
             responded: HashSet::default(),
@@ -444,6 +453,9 @@ impl Router {
             }
         }
 
+        if entry.is_auto {
+            self.auto_peers.insert(peer_id);
+        }
         self.peers
             .get_mut(&key)
             .unwrap()
@@ -481,6 +493,7 @@ impl Router {
         self.lags.remove(&peer_id);
         self.responded.remove(&peer_id);
         self.rtts.remove(&peer_id);
+        self.auto_peers.remove(&peer_id);
 
         if let Some(peers) = self.peers.get_mut(&key) {
             peers.remove(&peer_id);
@@ -1050,8 +1063,14 @@ impl Router {
 
     pub(crate) fn get_cost(&self, peer_id: PeerId) -> u64 {
         let lag = self.lags.get(&peer_id).copied().unwrap_or(UNKNOWN_LATENCY);
-        let c = lag.as_millis() as u64;
-        if c == 0 { 1 } else { c }
+        let mut c = lag.as_millis() as u64;
+        if c == 0 {
+            c = 1;
+        }
+        if self.auto_peers.contains(&peer_id) {
+            c = c.saturating_add(AUTO_PEER_COST_PENALTY_MS);
+        }
+        c
     }
 
     /// Greedy routing lookup: find the best next-hop peer.
@@ -1633,6 +1652,7 @@ mod tests {
             port: id as PeerPort,
             prio: 0,
             order: id,
+            is_auto: false,
         });
         id
     }
@@ -1737,7 +1757,7 @@ mod tests {
     /// Make `key` a directly connected peer with the given link latency and a
     /// pending response, i.e. a parent candidate for select_parent.
     fn set_candidate(router: &mut Router, key: PublicKey, id: PeerId, lag_ms: u64) {
-        let entry = PeerEntry { id, key, port: id as PeerPort, prio: 0, order: id };
+        let entry = PeerEntry { id, key, port: id as PeerPort, prio: 0, order: id, is_auto: false };
         router.peers.entry(key).or_default().insert(id, entry);
         router.lags.insert(id, Duration::from_millis(lag_ms));
         router
@@ -1803,7 +1823,7 @@ mod tests {
         set_info(&mut router, parent, unknown);
         router.peers.entry(parent).or_default().insert(
             1,
-            PeerEntry { id: 1, key: parent, port: 1, prio: 0, order: 1 },
+            PeerEntry { id: 1, key: parent, port: 1, prio: 0, order: 1, is_auto: false },
         );
 
         assert_eq!(router.select_parent(), (self_key, self_key));
@@ -1951,5 +1971,35 @@ mod tests {
         };
 
         assert!(ann.check());
+    }
+
+    #[test]
+    fn auto_peer_cost_penalty_prefers_manual_peer() {
+        let mut router = make_router();
+        let manual_key = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        let auto_key = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        router.add_peer(PeerEntry {
+            id: 1,
+            key: manual_key,
+            port: 1,
+            prio: 0,
+            order: 1,
+            is_auto: false,
+        });
+        router.add_peer(PeerEntry {
+            id: 2,
+            key: auto_key,
+            port: 2,
+            prio: 0,
+            order: 2,
+            is_auto: true,
+        });
+        router.lags.insert(1, Duration::from_millis(4));
+        router.lags.insert(2, Duration::from_millis(3));
+        assert_eq!(router.get_cost(1), 4);
+        assert_eq!(router.get_cost(2), 3 + AUTO_PEER_COST_PENALTY_MS);
+        assert!(router.get_cost(1) < router.get_cost(2));
+        router.remove_peer(2, auto_key, 2);
+        assert!(!router.auto_peers.contains(&2));
     }
 }

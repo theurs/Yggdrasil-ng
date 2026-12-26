@@ -208,6 +208,19 @@ impl EncryptedPacketConn {
     pub fn set_group_password(&self, password: &[u8]) {
         self.sessions.set_group_auth(GroupAuth::new(password));
     }
+
+    /// Accept a peer connection with an optional `is_auto` marker.
+    pub async fn handle_conn_with_options(
+        &self,
+        key: Addr,
+        conn: Box<dyn crate::types::AsyncConn>,
+        prio: u8,
+        is_auto: bool,
+    ) -> Result<()> {
+        self.inner
+            .handle_conn_with_options(key, conn, prio, is_auto)
+            .await
+    }
 }
 
 /// Background reader loop: reads from inner PacketConn, decrypts via sessions, delivers.

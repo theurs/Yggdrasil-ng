@@ -195,6 +195,7 @@ pub struct LinkOptions {
     pub password: Vec<u8>,
     pub max_backoff: Duration,
     pub tls_sni: Option<String>,
+    pub is_auto: bool,
 }
 
 impl Default for LinkOptions {
@@ -205,6 +206,7 @@ impl Default for LinkOptions {
             password: Vec::new(),
             max_backoff: DEFAULT_BACKOFF_LIMIT,
             tls_sni: None,
+            is_auto: false,
         }
     }
 }
@@ -918,6 +920,11 @@ impl Links {
 
     /// Add a persistent peer to connect to.
     pub async fn add_peer(&mut self, uri: &str) -> Result<(), String> {
+        self.add_peer_with_auto(uri, false).await
+    }
+
+    /// Add a persistent peer, optionally marked as auto-discovered.
+    pub async fn add_peer_with_auto(&mut self, uri: &str, is_auto: bool) -> Result<(), String> {
         if self.peers.contains_key(uri) {
             return Err("peer already exists".to_string());
         }
@@ -978,7 +985,8 @@ impl Links {
             }
         };
 
-        let options = parse_link_options(&url)?;
+        let mut options = parse_link_options(&url)?;
+        options.is_auto = is_auto;
         let core = self.core()?;
         let active = self.active.clone();
         let cancel = CancellationToken::new();
@@ -1342,7 +1350,7 @@ pub(crate) async fn handle_connection(
 
     // Hand off to ironwood (blocks until peer disconnects or is evicted on reload)
     let result = tokio::select! {
-        res = core.handle_conn(remote_meta.public_key, Box::new(counting_stream), priority) => {
+        res = core.handle_conn_auto(remote_meta.public_key, Box::new(counting_stream), priority, options.is_auto) => {
             res.map_err(|e| format!("ironwood: {}", e))
         }
         _ = conn_cancel.cancelled() => {

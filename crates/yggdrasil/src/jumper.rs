@@ -75,6 +75,14 @@ const QUALITY_RTT_SAMPLES: u32 = 4;
 #[cfg(feature = "quic")]
 const QUALITY_RTT_FLOOR: Duration = Duration::from_millis(100);
 #[cfg(feature = "quic")]
+const QUALITY_LOAD_PACKETS: u64 = 300;
+#[cfg(feature = "quic")]
+const RELAY_CMP_MARGIN_NUM: u32 = 5;
+#[cfg(feature = "quic")]
+const RELAY_CMP_MARGIN_DEN: u32 = 4;
+#[cfg(feature = "quic")]
+const RELAY_CMP_MIN_DIFF: Duration = Duration::from_millis(25);
+#[cfg(feature = "quic")]
 const STABLE_LINK_UPTIME: Duration = Duration::from_secs(10 * 60);
 #[cfg(feature = "quic")]
 const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -116,7 +124,19 @@ enum JumperSignal {
         token: u64,
         cands: Vec<SocketAddr>,
         sym: bool,
+        #[serde(default)]
+        prep_ms: Option<u64>,
     },
+}
+
+#[cfg(feature = "quic")]
+fn is_direct_worse_than_relay(direct_rtt: Duration, relay_rtt: Duration) -> bool {
+    if direct_rtt.is_zero() || relay_rtt.is_zero() {
+        return false;
+    }
+    direct_rtt.saturating_sub(relay_rtt) >= RELAY_CMP_MIN_DIFF
+        && direct_rtt.saturating_mul(RELAY_CMP_MARGIN_DEN)
+            > relay_rtt.saturating_mul(RELAY_CMP_MARGIN_NUM)
 }
 
 // ---------------------------------------------------------------------------
@@ -909,8 +929,10 @@ async fn jumper_loop(
     }
 
     let mut peer_states: HashMap<[u8; 32], PeerJumpState> = HashMap::new();
-    let mut pending_answers: HashMap<u64, tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool)>> =
-        HashMap::new();
+    let mut pending_answers: HashMap<
+        u64,
+        tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool, Option<u64>)>,
+    > = HashMap::new();
     let mut stun = StunResolver::default();
     let mut last_wall = SystemTime::now();
     let mut grace_until: Option<Instant> = None;
@@ -1005,9 +1027,9 @@ async fn jumper_loop(
                     continue;
                 };
                 match sig {
-                    JumperSignal::Answer { id, token: _, cands, sym } => {
+                    JumperSignal::Answer { id, token: _, cands, sym, prep_ms } => {
                         if let Some(tx) = pending_answers.remove(&id) {
-                            let _ = tx.send((cands, sym));
+                            let _ = tx.send((cands, sym, prep_ms));
                         }
                     }
                     JumperSignal::Offer { id, token, cands, sym } => {
@@ -1031,6 +1053,7 @@ async fn jumper_loop(
                             );
                             continue;
                         }
+                        let prep_started = Instant::now();
                         let Some(cache) = stun.resolve(&settings.stun_servers, &fam4, &fam6).await else {
                             continue;
                         };
@@ -1057,6 +1080,7 @@ async fn jumper_loop(
                             token,
                             cands: cache.cands.clone(),
                             sym: cache.symmetric,
+                            prep_ms: Some(prep_started.elapsed().as_millis() as u64),
                         };
                         if let Ok(bytes) = serde_json::to_vec(&answer) {
                             if let Err(e) = core.proto_handler().send_jumper_message(from_key, bytes).await {
@@ -1139,6 +1163,7 @@ async fn jumper_loop(
                                 sym: cache.symmetric,
                             };
                             if let Ok(bytes) = serde_json::to_vec(&offer) {
+                                let offer_sent = Instant::now();
                                 if core.proto_handler().send_jumper_message(peer_key, bytes).await.is_ok() {
                                     tracing::debug!("jumper: sent offer to {}", short_key(&peer_key));
                                     let st = peer_states.entry(peer_key).or_default();
@@ -1151,7 +1176,7 @@ async fn jumper_loop(
                                     let core_c = core.clone();
                                     let done_c = done_tx.clone();
                                     tokio::spawn(async move {
-                                        let Ok(Ok((remote_cands, remote_sym))) =
+                                        let Ok(Ok((remote_cands, remote_sym, prep_ms))) =
                                             tokio::time::timeout(Duration::from_secs(6), ans_rx).await
                                         else {
                                             let _ = done_c.send(AttemptOutcome::Failed {
@@ -1161,6 +1186,12 @@ async fn jumper_loop(
                                             }).await;
                                             return;
                                         };
+                                        let offer_elapsed = offer_sent.elapsed();
+                                        let relay_rtt = prep_ms.map(|p| {
+                                            offer_elapsed
+                                                .saturating_sub(Duration::from_millis(p))
+                                                .max(Duration::from_millis(1))
+                                        });
                                         if cache.symmetric && remote_sym {
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
@@ -1244,11 +1275,35 @@ async fn jumper_loop(
                                             }
                                         };
 
+                                        let direct_rtt = conn.stats().path.rtt;
+                                        if let Some(r_rtt) = relay_rtt {
+                                            if is_direct_worse_than_relay(direct_rtt, r_rtt) {
+                                                conn.close(4u32.into(), b"worse than relay");
+                                                let _ = done_c.send(AttemptOutcome::Failed {
+                                                    key: peer_key,
+                                                    reason: format!(
+                                                        "direct rtt {:.0}ms worse than relay {:.0}ms",
+                                                        direct_rtt.as_secs_f64() * 1000.0,
+                                                        r_rtt.as_secs_f64() * 1000.0
+                                                    ),
+                                                    invalidate_stun: false,
+                                                }).await;
+                                                return;
+                                            }
+                                        }
+
                                         let mon_conn = conn.clone();
                                         let qstream =
                                             crate::transport::quic::wrap_stream(conn, send, recv, punched_addr);
                                         let uri = format!("quic://{}", punched_addr);
-                                        tracing::info!("jumper: direct link established to {}", uri);
+                                        tracing::info!(
+                                            "jumper: direct link established to {} (direct={:.0}ms relay={})",
+                                            uri,
+                                            direct_rtt.as_secs_f64() * 1000.0,
+                                            relay_rtt
+                                                .map(|d| format!("{:.0}ms", d.as_secs_f64() * 1000.0))
+                                                .unwrap_or_else(|| "n/a".to_string())
+                                        );
 
                                         let q_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
                                         let q_handle = tokio::spawn(monitor_conn_quality(mon_conn, q_flag.clone()));
@@ -1423,13 +1478,17 @@ async fn monitor_conn_quality(
             }
         }
 
+        // Ignore RTT inflation under heavy traffic (normal bufferbloat),
+        // only track RTT degradation on lightly loaded links.
         if !path.rtt.is_zero() {
             let b = match base_rtt {
                 Some(prev) => prev.min(path.rtt),
                 None => path.rtt,
             };
             base_rtt = Some(b);
-            if path.rtt > QUALITY_RTT_FLOOR && path.rtt > b.saturating_mul(3) {
+            if d_sent >= QUALITY_LOAD_PACKETS {
+                rtt_strikes = 0;
+            } else if path.rtt > QUALITY_RTT_FLOOR && path.rtt > b.saturating_mul(3) {
                 rtt_strikes += 1;
                 if rtt_strikes >= QUALITY_RTT_SAMPLES {
                     tracing::warn!(
@@ -1539,5 +1598,26 @@ mod tests {
         assert_eq!(st.fail_step, 0);
         assert_eq!(st.penalty_step, 0);
         assert!(!st.in_cooldown(now));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn direct_vs_relay_comparison() {
+        assert!(is_direct_worse_than_relay(
+            Duration::from_millis(280),
+            Duration::from_millis(140)
+        ));
+        assert!(!is_direct_worse_than_relay(
+            Duration::from_millis(35),
+            Duration::from_millis(50)
+        ));
+        assert!(!is_direct_worse_than_relay(
+            Duration::from_millis(30),
+            Duration::from_millis(20)
+        ));
+        assert!(!is_direct_worse_than_relay(
+            Duration::ZERO,
+            Duration::from_millis(50)
+        ));
     }
 }

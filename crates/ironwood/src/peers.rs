@@ -51,6 +51,8 @@ pub(crate) struct PeerHandle {
     pub traffic_notify: Arc<Notify>,
     /// Lock-free diagnostic counters for this peer.
     pub counters: Arc<PeerCounters>,
+    /// Whether this link was created by automatic public-peer discovery.
+    pub is_auto: bool,
 }
 
 impl PeerHandle {
@@ -61,6 +63,7 @@ impl PeerHandle {
             port: self.port,
             prio: self.prio,
             order: self.order,
+            is_auto: self.is_auto,
         }
     }
 }
@@ -126,6 +129,7 @@ impl Peers {
         tx: mpsc::Sender<PeerMessage>,
         cancel: CancellationToken,
         pmtu: u64,
+        is_auto: bool,
     ) -> PeerHandle {
         let id = self.next_id;
         self.next_id += 1;
@@ -160,6 +164,7 @@ impl Peers {
             traffic_queue: Arc::new(tokio::sync::Mutex::new(PacketQueue::new(pmtu))),
             traffic_notify: traffic_notify.clone(),
             counters: counters.clone(),
+            is_auto,
         };
 
         self.handles
@@ -176,6 +181,7 @@ impl Peers {
                 traffic_queue: handle.traffic_queue.clone(),
                 traffic_notify,
                 counters,
+                is_auto,
             });
 
         handle

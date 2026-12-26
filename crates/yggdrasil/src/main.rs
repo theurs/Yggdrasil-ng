@@ -171,10 +171,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if matches.opt_present("config-to-json") {
         let res = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("failed to read {}: {}", config_path, e))
-            .and_then(|raw| {
-                let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                toml::from_str::<Config>(body).map_err(|e| format!("invalid TOML: {}", e))
-            })
+            .and_then(|raw| Config::from_toml_lenient(&raw).map(|(cfg, _)| cfg))
             .and_then(|cfg| serde_json::to_string(&cfg).map_err(|e| e.to_string()));
         match res {
             Ok(json) => {
@@ -269,7 +266,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     } else if !config_path.is_empty() {
         let file = File::open(&config_path)?;
         let config = std::io::read_to_string(file)?;
-        toml::from_str::<Config>(&config)?
+        let (cfg, warnings) = Config::from_toml_lenient(&config)?;
+        for w in warnings {
+            tracing::warn!("Config: {}", w);
+        }
+        cfg
     } else {
         tracing::error!("Please specify --genconf, --config, or --autoconf");
         std::process::exit(1);
@@ -371,7 +372,10 @@ async fn run_node(
         (Config::default(), String::new(), None)
     } else if !config_path.is_empty() {
         let text = std::fs::read_to_string(&config_path)?;
-        let cfg = toml::from_str::<Config>(&text)?;
+        let (cfg, warnings) = Config::from_toml_lenient(&text)?;
+        for w in warnings {
+            tracing::warn!("Config: {}", w);
+        }
         let stamp = read_file_stamp(&config_path).await;
         (cfg, text, stamp)
     } else {
@@ -440,8 +444,13 @@ async fn run_node(
                 continue;
             }
 
-            let new_cfg = match toml::from_str::<Config>(&new_text) {
-                Ok(c) => c,
+            let new_cfg = match Config::from_toml_lenient(&new_text) {
+                Ok((c, warnings)) => {
+                    for w in warnings {
+                        tracing::warn!("Config auto-reload: {}", w);
+                    }
+                    c
+                }
                 Err(e) => {
                     tracing::error!(
                         "Config auto-reload: invalid TOML in '{}', keeping current config: {}",

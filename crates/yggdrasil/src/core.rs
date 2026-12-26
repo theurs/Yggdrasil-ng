@@ -379,6 +379,19 @@ impl Core {
         self.inner.handle_conn(Addr(key), conn, priority).await
     }
 
+    /// Handle a new peer connection with an optional `is_auto` marker.
+    pub async fn handle_conn_auto(
+        &self,
+        key: [u8; 32],
+        conn: Box<dyn ironwood::types::AsyncConn>,
+        priority: u8,
+        is_auto: bool,
+    ) -> Result<(), ironwood::Error> {
+        self.inner
+            .handle_conn_with_options(Addr(key), conn, priority, is_auto)
+            .await
+    }
+
     /// Initialize the links with a reference to this core.
     pub async fn init_links(self: &Arc<Self>) {
         let mut links = self.links.lock().await;
@@ -441,6 +454,12 @@ impl Core {
     pub async fn add_peer(&self, uri: &str) -> Result<(), String> {
         let mut links = self.links.lock().await;
         links.add_peer(uri).await
+    }
+
+    /// Add an automatically discovered public peer (lower routing preference than manual peers).
+    pub async fn add_auto_peer(&self, uri: &str) -> Result<(), String> {
+        let mut links = self.links.lock().await;
+        links.add_peer_with_auto(uri, true).await
     }
 
     /// Remove a peer by URI.
