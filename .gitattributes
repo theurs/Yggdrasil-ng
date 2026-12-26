@@ -1,0 +1,6 @@
+*.sh text eol=lf
+contrib/openwrt/init.d/* text eol=lf
+contrib/deb/postinst text eol=lf
+contrib/deb/postrm text eol=lf
+contrib/openwrt/luci/** text eol=lf
+*.bat text eol=crlf

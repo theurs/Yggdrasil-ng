@@ -91,6 +91,8 @@ cargo install --path crates/yggdrasil
 Release container images are available from GitHub Container Registry.
 See [docs/CONTAINER.md](docs/CONTAINER.md) for tags, supported platforms, and Docker/Podman usage.
 
+For OpenWrt routers (one-line installer and optional LuCI web interface), see [docs/OPENWRT.md](docs/OPENWRT.md).
+
 ## Usage
 
 ### Command Line Options

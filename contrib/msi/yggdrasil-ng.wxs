@@ -73,6 +73,12 @@
           <CreateFolder />
           <RemoveFolder Id="RemoveConfigDir" On="uninstall" />
         </Component>
+        <Component Id="HelperScripts" Guid="8f2d4b71-9e63-4c58-b2a1-7d3e6f904c2b">
+          <File Id="LogsBat" Source="$(var.SrcDir)\scripts\logs.bat" KeyPath="yes" />
+          <File Id="TopBat" Source="$(var.SrcDir)\scripts\top.bat" />
+          <File Id="UpdateBat" Source="$(var.SrcDir)\scripts\update.bat" />
+          <File Id="RestartBat" Source="$(var.SrcDir)\scripts\restart.bat" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -114,6 +120,7 @@
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="WintunDll" />
       <ComponentRef Id="ConfigDir" />
+      <ComponentRef Id="HelperScripts" />
     </Feature>
 
   </Package>

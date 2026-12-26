@@ -478,6 +478,8 @@ async fn run_top(endpoint: &str, interval: Duration) -> Result<(), Box<dyn std::
         }))?
     );
 
+    let (_key_guard, mut exit_rx) = spawn_exit_key_watcher();
+
     let header = ["URI", "State", "Ping", "RX", "TX", "RX Rate", "TX Rate"];
     let mut line = String::new();
     let mut stdout = std::io::stdout().lock();
@@ -580,11 +582,171 @@ async fn run_top(endpoint: &str, interval: Duration) -> Result<(), Box<dyn std::
 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = wait_exit_key(&mut exit_rx) => break,
             _ = tokio::time::sleep(interval) => {}
         }
     }
 
     Ok(())
+}
+
+async fn wait_exit_key(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    match rx.as_mut() {
+        Some(r) => {
+            if r.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
+struct KeyGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_exit_key_watcher() -> (Option<KeyGuard>, Option<tokio::sync::oneshot::Receiver<()>>) {
+    let fd = libc::STDIN_FILENO;
+    if unsafe { libc::isatty(fd) } != 1 {
+        return (None, None);
+    }
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        return (None, None);
+    }
+    let mut raw = orig;
+    raw.c_lflag &= !(libc::ICANON | libc::ECHO); // Keep ISIG so Ctrl+C works.
+    raw.c_cc[libc::VMIN] = 0;
+    raw.c_cc[libc::VTIME] = 1; // 100ms read timeout for clean stop on Drop.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+        return (None, None);
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 8];
+        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let slice = &buf[..n as usize];
+                if (slice.len() == 1 && slice[0] == 0x1b)
+                    || slice.iter().any(|&b| b == b'q' || b == b'Q')
+                {
+                    let _ = tx.send(());
+                    break;
+                }
+            } else if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+
+    (
+        Some(KeyGuard {
+            fd,
+            orig,
+            stop,
+            thread: Some(thread),
+        }),
+        Some(rx),
+    )
+}
+
+#[cfg(windows)]
+struct KeyGuard {
+    handle: windows::Win32::Foundation::HANDLE,
+    orig_mode: windows::Win32::System::Console::CONSOLE_MODE,
+}
+
+#[cfg(windows)]
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::SetConsoleMode;
+        unsafe {
+            let _ = SetConsoleMode(self.handle, self.orig_mode);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_exit_key_watcher() -> (Option<KeyGuard>, Option<tokio::sync::oneshot::Receiver<()>>) {
+    use std::io::Read;
+    use windows::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT,
+        ENABLE_LINE_INPUT, STD_INPUT_HANDLE,
+    };
+
+    let (handle, orig_mode) = unsafe {
+        let Ok(handle) = GetStdHandle(STD_INPUT_HANDLE) else {
+            return (None, None);
+        };
+        if handle.is_invalid() {
+            return (None, None);
+        }
+        let mut mode = CONSOLE_MODE(0);
+        if GetConsoleMode(handle, &mut mode).is_err() {
+            return (None, None);
+        }
+        let new_mode = CONSOLE_MODE(mode.0 & !(ENABLE_LINE_INPUT.0 | ENABLE_ECHO_INPUT.0));
+        if SetConsoleMode(handle, new_mode).is_err() {
+            return (None, None);
+        }
+        (handle, mode)
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 8];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let slice = &buf[..n];
+                    if (slice.len() == 1 && slice[0] == 0x1b)
+                        || slice.iter().any(|&b| b == b'q' || b == b'Q')
+                    {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    (Some(KeyGuard { handle, orig_mode }), Some(rx))
+}
+
+#[cfg(not(any(unix, windows)))]
+struct KeyGuard;
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_exit_key_watcher() -> (Option<KeyGuard>, Option<tokio::sync::oneshot::Receiver<()>>) {
+    (None, None)
 }
 
 /// Remove the `key=...` query parameter from a peer URI, keeping any other params.
@@ -682,10 +844,13 @@ async fn run_logs(
         return Ok(());
     }
 
+    let (_key_guard, mut exit_rx) = spawn_exit_key_watcher();
+
     loop {
         buf.clear();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = wait_exit_key(&mut exit_rx) => break,
             res = reader.read_line(&mut buf) => {
                 match res {
                     Ok(0) => break,

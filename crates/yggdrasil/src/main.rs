@@ -65,6 +65,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     opts.optflagopt("g", "genconf", "Generate a new configuration (optionally save to FILE)", "FILE");
     opts.optflagopt("", "normalize", "Normalize a config: read from FILE (or stdin if absent), add any missing fields with defaults while preserving user values and comments, and print to stdout", "FILE");
     opts.optopt("", "normalize-inplace", "Normalize a config file in place (creates a single .bak backup if modified)", "FILE");
+    opts.optflag("", "config-to-json", "Parse config file (-c) and print as JSON to stdout");
+    opts.optopt("", "validate-config", "Validate a TOML config file and print JSON result", "FILE");
+    opts.optopt("", "apply-config-json", "Overlay JSON config from FILE onto config (-c) and validate", "FILE");
     opts.optopt("c", "config", "Config file path (default: yggdrasil.toml)", "FILE");
     opts.optflag("", "autoconf", "Run without a configuration file (use ephemeral keys)");
     opts.optflag("a", "address", "Print the IPv6 address for the given config and exit");
@@ -162,6 +165,55 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", Config::generate_config_text());
         }
         return Ok(());
+    }
+
+    // --config-to-json: parse config (-c) and print JSON for UIs (e.g. LuCI).
+    if matches.opt_present("config-to-json") {
+        let res = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("failed to read {}: {}", config_path, e))
+            .and_then(|raw| {
+                let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                toml::from_str::<Config>(body).map_err(|e| format!("invalid TOML: {}", e))
+            })
+            .and_then(|cfg| serde_json::to_string(&cfg).map_err(|e| e.to_string()));
+        match res {
+            Ok(json) => {
+                println!("{}", json);
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // --validate-config FILE: validate a TOML config file and print JSON result.
+    if let Some(path) = matches.opt_str("validate-config") {
+        match Config::validate_file(&path) {
+            Ok(()) => {
+                println!("{}", serde_json::json!({ "ok": true }));
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // --apply-config-json FILE: overlay JSON onto config (-c), validate, save atomically.
+    if let Some(json_path) = matches.opt_str("apply-config-json") {
+        match Config::apply_json_file_in_place(&config_path, &json_path) {
+            Ok(()) => {
+                println!("{}", serde_json::json!({ "ok": true }));
+                return Ok(());
+            }
+            Err(e) => {
+                println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                std::process::exit(1);
+            }
+        }
     }
 
     // --normalize-inplace FILE: update config file in place with a single .bak backup.

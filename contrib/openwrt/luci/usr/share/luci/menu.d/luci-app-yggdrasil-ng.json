@@ -1,0 +1,28 @@
+{
+	"admin/services/yggdrasil-ng": {
+		"title": "Yggdrasil NG",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-yggdrasil-ng" ]
+		}
+	},
+	"admin/services/yggdrasil-ng/status": {
+		"title": "Status",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "yggdrasil-ng/status"
+		}
+	},
+	"admin/services/yggdrasil-ng/settings": {
+		"title": "Settings",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "yggdrasil-ng/settings"
+		}
+	}
+}

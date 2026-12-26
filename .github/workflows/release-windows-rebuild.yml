@@ -104,11 +104,13 @@ jobs:
         shell: pwsh
         run: |
           $binDir = (Resolve-Path "target\${{ matrix.target }}\release").Path
+          $srcDir = (Resolve-Path "contrib\msi").Path
           $outMsi = "yggdrasil-ng-${{ steps.version.outputs.VERSION }}-${{ matrix.arch }}.msi"
 
           wix build contrib\msi\yggdrasil-ng.wxs `
             -d Version=${{ steps.version.outputs.VERSION }} `
             -d BinDir=$binDir `
+            -d SrcDir=$srcDir `
             -arch ${{ matrix.arch }} `
             -o $outMsi
 

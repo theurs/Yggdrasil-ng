@@ -434,6 +434,203 @@ impl Config {
             .map_err(|e| format!("failed to replace {}: {}", path, e))?;
         Ok(true)
     }
+
+    /// Overlay a JSON object (e.g. from LuCI) onto an existing TOML config string,
+    /// preserving comments/formatting where possible, and validate the result.
+    pub fn apply_json_overlay(orig_toml: &str, json_str: &str) -> Result<String, String> {
+        use toml_edit::DocumentMut;
+
+        let (has_bom, body) = match orig_toml.strip_prefix('\u{feff}') {
+            Some(rest) => (true, rest),
+            None => (false, orig_toml),
+        };
+        let use_crlf = body.contains("\r\n");
+
+        let json_val: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|e| format!("invalid JSON: {}", e))?;
+        let Some(obj) = json_val.as_object() else {
+            return Err("config JSON must be an object".to_string());
+        };
+
+        let mut doc: DocumentMut = body
+            .parse()
+            .map_err(|e| format!("invalid existing TOML: {}", e))?;
+
+        apply_json_map_to_table(doc.as_table_mut(), obj, "")?;
+
+        let mut rendered = doc.to_string();
+        if use_crlf {
+            rendered = rendered.replace("\r\n", "\n").replace('\n', "\r\n");
+        } else {
+            rendered = rendered.replace("\r\n", "\n");
+        }
+
+        let parsed: Config =
+            toml::from_str(&rendered).map_err(|e| format!("resulting TOML invalid: {}", e))?;
+        let self_key = if !parsed.private_key.is_empty() {
+            parsed.signing_key()?.verifying_key().to_bytes()
+        } else {
+            [0u8; 32]
+        };
+        parsed.validate(&self_key)?;
+
+        if has_bom {
+            rendered.insert(0, '\u{feff}');
+        }
+        Ok(rendered)
+    }
+
+    /// Atomically apply a JSON config overlay to `path` (keeps a single `.bak` backup).
+    pub fn apply_json_file_in_place(config_path: &str, json_path: &str) -> Result<(), String> {
+        let orig = std::fs::read_to_string(config_path)
+            .map_err(|e| format!("failed to read {}: {}", config_path, e))?;
+        let json_str = std::fs::read_to_string(json_path)
+            .map_err(|e| format!("failed to read {}: {}", json_path, e))?;
+        let updated = Self::apply_json_overlay(&orig, &json_str)?;
+        if updated == orig {
+            return Ok(());
+        }
+
+        let bak_path = format!("{}.bak", config_path);
+        let tmp_path = format!("{}.tmp", config_path);
+        std::fs::copy(config_path, &bak_path)
+            .map_err(|e| format!("failed to write backup {}: {}", bak_path, e))?;
+        std::fs::write(&tmp_path, updated.as_bytes())
+            .map_err(|e| format!("failed to write temp {}: {}", tmp_path, e))?;
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(config_path) {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
+        std::fs::rename(&tmp_path, config_path)
+            .map_err(|e| format!("failed to replace {}: {}", config_path, e))?;
+        Ok(())
+    }
+
+    /// Validate a TOML config file without modifying anything.
+    pub fn validate_file(path: &str) -> Result<(), String> {
+        let raw =
+            std::fs::read_to_string(path).map_err(|e| format!("failed to read {}: {}", path, e))?;
+        let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let cfg: Config = toml::from_str(body).map_err(|e| format!("invalid TOML: {}", e))?;
+        let self_key = if !cfg.private_key.is_empty() {
+            cfg.signing_key()?.verifying_key().to_bytes()
+        } else {
+            [0u8; 32]
+        };
+        cfg.validate(&self_key)
+    }
+}
+
+fn json_to_toml_value(val: &serde_json::Value) -> Result<toml_edit::Value, String> {
+    match val {
+        serde_json::Value::Bool(b) => Ok(toml_edit::Value::from(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(toml_edit::Value::from(i))
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .map(toml_edit::Value::from)
+                    .map_err(|_| format!("integer out of TOML range: {}", u))
+            } else if let Some(f) = n.as_f64() {
+                Ok(toml_edit::Value::from(f))
+            } else {
+                Err("unsupported JSON number".to_string())
+            }
+        }
+        serde_json::Value::String(s) => Ok(toml_edit::Value::from(s.as_str())),
+        serde_json::Value::Array(items) => {
+            let mut arr = toml_edit::Array::new();
+            for item in items {
+                arr.push(json_to_toml_value(item)?);
+            }
+            Ok(toml_edit::Value::Array(arr))
+        }
+        serde_json::Value::Object(map) => {
+            let mut tbl = toml_edit::InlineTable::new();
+            for (k, v) in map {
+                tbl.insert(k, json_to_toml_value(v)?);
+            }
+            Ok(toml_edit::Value::InlineTable(tbl))
+        }
+        serde_json::Value::Null => Err("null values are not supported in TOML".to_string()),
+    }
+}
+
+fn json_obj_to_toml_table(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<toml_edit::Table, String> {
+    let mut tbl = toml_edit::Table::new();
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        match v {
+            serde_json::Value::Object(sub) => {
+                tbl.insert(k, toml_edit::Item::Table(json_obj_to_toml_table(sub)?));
+            }
+            _ => {
+                tbl.insert(k, toml_edit::Item::Value(json_to_toml_value(v)?));
+            }
+        }
+    }
+    Ok(tbl)
+}
+
+fn apply_json_map_to_table(
+    table: &mut toml_edit::Table,
+    map: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+) -> Result<(), String> {
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        let full_key = if path.is_empty() {
+            k.clone()
+        } else {
+            format!("{}.{}", path, k)
+        };
+
+        // Free-form maps: replace cleanly so removed entries disappear.
+        if matches!(full_key.as_str(), "node_info" | "tunnel_routing.remote_subnets") {
+            if let Some(sub) = v.as_object() {
+                table.insert(k, toml_edit::Item::Table(json_obj_to_toml_table(sub)?));
+            }
+            continue;
+        }
+
+        match v {
+            serde_json::Value::Object(sub) => {
+                if let Some(existing) = table.get_mut(k).and_then(|i| i.as_table_mut()) {
+                    apply_json_map_to_table(existing, sub, &full_key)?;
+                } else {
+                    table.insert(k, toml_edit::Item::Table(json_obj_to_toml_table(sub)?));
+                }
+            }
+            serde_json::Value::Array(items)
+                if !items.is_empty() && items.iter().all(|i| i.is_object()) =>
+            {
+                let mut aot = toml_edit::ArrayOfTables::new();
+                for item in items {
+                    if let Some(obj) = item.as_object() {
+                        aot.push(json_obj_to_toml_table(obj)?);
+                    }
+                }
+                table.insert(k, toml_edit::Item::ArrayOfTables(aot));
+            }
+            serde_json::Value::Array(items) if items.is_empty() && full_key == "multicast_interfaces" => {
+                table.insert(k, toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+            }
+            _ => {
+                let mut new_val = json_to_toml_value(v)?;
+                if let Some(old_val) = table.get(k).and_then(|i| i.as_value()) {
+                    *new_val.decor_mut() = old_val.decor().clone();
+                }
+                table.insert(k, toml_edit::Item::Value(new_val));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Errors returned by [`Config::normalize_config_text`].
