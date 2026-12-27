@@ -940,10 +940,38 @@ fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let target = "system/io.github.yggdrasil-ng";
+    let plist = "/Library/LaunchDaemons/io.github.yggdrasil-ng.plist";
+
+    if let Ok(status) = Command::new("launchctl")
+        .args(["kickstart", "-k", target])
+        .status()
+    {
+        if status.success() {
+            println!("Service io.github.yggdrasil-ng restarted.");
+            return Ok(());
+        }
+    }
+
+    let _ = Command::new("launchctl").args(["bootout", target]).status();
+    let status = Command::new("launchctl")
+        .args(["bootstrap", "system", plist])
+        .status()?;
+    if status.success() {
+        println!("Service io.github.yggdrasil-ng restarted.");
+        return Ok(());
+    }
+    Err(format!("launchctl failed to restart {} ({})", target, status).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
     Err(
-        "`yggdrasil restart` is supported on Linux (systemd/init.d) and Windows (SCM service)"
+        "`yggdrasil restart` is supported on Linux (systemd/init.d), macOS (launchd), and Windows (SCM service)"
             .into(),
     )
 }

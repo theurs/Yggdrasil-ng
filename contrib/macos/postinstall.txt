@@ -1,0 +1,31 @@
+#!/bin/sh
+set -e
+
+PLIST="/Library/LaunchDaemons/io.github.yggdrasil-ng.plist"
+LABEL="io.github.yggdrasil-ng"
+BIN="/usr/local/bin/yggdrasil"
+CONF="/etc/yggdrasil/yggdrasil.toml"
+
+chmod 0755 "$BIN"
+chown root:wheel "$PLIST"
+chmod 0644 "$PLIST"
+
+mkdir -p /etc/yggdrasil /var/lib/yggdrasil /var/log
+chmod 0750 /etc/yggdrasil /var/lib/yggdrasil
+
+if [ ! -f "$CONF" ]; then
+    (umask 077; "$BIN" --genconf="$CONF" --no-replace)
+    chmod 0600 "$CONF"
+else
+    "$BIN" --normalize-inplace="$CONF" >/dev/null 2>&1 || true
+fi
+
+launchctl bootout "system/${LABEL}" >/dev/null 2>&1 \
+    || launchctl unload "$PLIST" >/dev/null 2>&1 \
+    || true
+sleep 1
+launchctl bootstrap system "$PLIST" >/dev/null 2>&1 \
+    || launchctl load -w "$PLIST" >/dev/null 2>&1 \
+    || true
+
+exit 0

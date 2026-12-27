@@ -268,6 +268,7 @@ pub(crate) fn verify_signature_with_key(
 enum InstallKind {
     Msi,
     Deb,
+    Pkg,
     Bare,
 }
 
@@ -307,6 +308,12 @@ fn select_asset(version: &str, assets: &HashMap<String, AssetInfo>) -> Option<(S
         ("windows", "x86_64") => vec![(format!("yggdrasil-ng-{}-x64.msi", version), InstallKind::Msi)],
         ("windows", "aarch64") => {
             vec![(format!("yggdrasil-ng-{}-arm64.msi", version), InstallKind::Msi)]
+        }
+        ("macos", "aarch64") | ("macos", "x86_64") => {
+            vec![(
+                format!("yggdrasil-ng-{}-macos-universal.pkg", version),
+                InstallKind::Pkg,
+            )]
         }
         #[cfg(target_os = "linux")]
         ("linux", arch) => {
@@ -657,6 +664,7 @@ fn target_temp_path(version: &str, kind: InstallKind) -> Result<PathBuf, String>
     match kind {
         InstallKind::Msi => Ok(std::env::temp_dir().join(format!("yggdrasil-update-{}.msi", version))),
         InstallKind::Deb => Ok(PathBuf::from(format!("/tmp/yggdrasil-update-{}.deb", version))),
+        InstallKind::Pkg => Ok(PathBuf::from(format!("/tmp/yggdrasil-update-{}.pkg", version))),
         InstallKind::Bare => {
             let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
             let dir = exe.parent().ok_or("current_exe has no parent dir")?;
@@ -788,6 +796,20 @@ fn apply_update(
                     .args(["-c", "sleep 1; /etc/init.d/yggdrasil restart"])
                     .spawn();
             }
+            Ok(())
+        }
+        InstallKind::Pkg => {
+            // Brief delay lets the admin socket reply before postinstall reloads launchd.
+            // AbandonProcessGroup in the plist keeps installer alive across bootout.
+            let script = format!(
+                "sleep 1; installer -pkg '{}' -target / && rm -f '{}'",
+                path.display(),
+                path.display()
+            );
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .spawn()
+                .map_err(|e| format!("failed to launch pkg installer: {}", e))?;
             Ok(())
         }
         InstallKind::Msi => Err("unsupported update package kind on Unix".to_string()),

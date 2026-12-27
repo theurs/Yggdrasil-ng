@@ -76,6 +76,30 @@ cargo build --release --target aarch64-unknown-linux-gnu
 
 ## Installation
 
+### Prebuilt releases
+
+**macOS (universal `.pkg`, Apple Silicon + Intel):**
+
+```sh
+VER=$(curl -fsSL https://github.com/theurs/Yggdrasil-ng/releases/latest/download/latest.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') && PKG="yggdrasil-ng-${VER}-macos-universal.pkg" && curl -fsSL -o "/tmp/$PKG" "https://github.com/theurs/Yggdrasil-ng/releases/download/v${VER}/${PKG}" && sudo installer -pkg "/tmp/$PKG" -target / && rm "/tmp/$PKG"
+```
+
+**Debian / Ubuntu (`amd64` `.deb`):**
+
+```sh
+VER=$(wget -qO- https://github.com/theurs/Yggdrasil-ng/releases/latest/download/latest.json | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p') && DEB="yggdrasil-ng_${VER}-1_amd64.deb" && wget -O "/tmp/$DEB" "https://github.com/theurs/Yggdrasil-ng/releases/download/v${VER}/${DEB}" && sudo dpkg -i "/tmp/$DEB" && rm "/tmp/$DEB"
+```
+
+**Windows (PowerShell as Administrator, silent MSI):**
+
+```powershell
+$ProgressPreference='SilentlyContinue'; $m = Invoke-RestMethod 'https://github.com/theurs/Yggdrasil-ng/releases/latest/download/latest.json'; $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }; $name = "yggdrasil-ng-$($m.version)-$arch.msi"; $out = "$env:TEMP\$name"; Invoke-WebRequest "https://github.com/theurs/Yggdrasil-ng/releases/download/v$($m.version)/$name" -OutFile $out; if ((Get-FileHash $out -Algorithm SHA256).Hash.ToLower() -ne $m.assets.$name.sha256) { throw 'SHA256 mismatch' }; Start-Process msiexec.exe -Wait -ArgumentList "/i `"$out`" /qn /norestart"; Remove-Item $out
+```
+
+**OpenWrt:** see [docs/OPENWRT.md](docs/OPENWRT.md) (`curl -fsSL https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/openwrt/install.sh | sh`).
+
+### From source
+
 After building, you can install the binary system-wide:
 
 ```bash
@@ -175,8 +199,8 @@ yggdrasil getTree
 - `getTUN` - Show TUN adapter status
 - `top [interval=<S>]` - Live-refreshing peer table (default: 1s)
 - `log` / `logs [N|lines=N] [-f]` - Show last N log lines from the daemon (default: 50), optionally follow
-- `restart` - Restart the system service (`yggdrasil` on Linux, `yggdrasil-ng` on Windows)
-- `update` - Check GitHub Releases for a newer signed version and install it
+- `restart` - Restart the system service (`yggdrasil` on Linux, `io.github.yggdrasil-ng` on macOS, `yggdrasil-ng` on Windows)
+- `update` - Ask the running daemon to check GitHub Releases for a newer signed version and install it
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
 *Remote queries:*
@@ -397,6 +421,38 @@ sc delete yggdrasil-ng
 
 Without the `--service` flag, the binary runs as a normal console application and shuts down on Ctrl+C.
 This is the default and recommended mode for development and testing.
+
+## Running on macOS (launchd)
+
+The `.pkg` installer is unsigned, so installing via `sudo installer -pkg ... -target /` is recommended over double-clicking.
+
+**Installed files:**
+
+| Path | Description |
+|------|-------------|
+| `/usr/local/bin/yggdrasil` | Universal binary (ARM64 + x86_64) |
+| `/Library/LaunchDaemons/io.github.yggdrasil-ng.plist` | `launchd` daemon definition (starts at boot, auto-restarts) |
+| `/etc/yggdrasil/yggdrasil.toml` | Config (generated with `chmod 600` on first install, normalized on upgrade) |
+| `/var/lib/yggdrasil/` | Persistent peer cache and update state |
+| `/var/log/yggdrasil.log` | Daemon log file (trimmed using `log_max_bytes`) |
+
+### Manage the service
+
+```sh
+sudo yggdrasil restart
+yggdrasil update
+yggdrasil logs -f
+yggdrasil top
+```
+
+### Uninstall
+
+```sh
+sudo launchctl bootout system/io.github.yggdrasil-ng 2>/dev/null || sudo launchctl unload /Library/LaunchDaemons/io.github.yggdrasil-ng.plist 2>/dev/null || true
+sudo rm -f /Library/LaunchDaemons/io.github.yggdrasil-ng.plist /usr/local/bin/yggdrasil
+# Optional: remove config, state, and log
+sudo rm -rf /etc/yggdrasil /var/lib/yggdrasil /var/log/yggdrasil.log
+```
 
 # Development
 
