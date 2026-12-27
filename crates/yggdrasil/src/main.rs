@@ -635,6 +635,10 @@ impl RunningNode {
         signing_key: SigningKey,
         config_path: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Reject malformed allowed_public_keys at startup (otherwise Core::new
+        // would silently skip them and potentially leave the node open).
+        config.allowed_keys_strict()?;
+
         let mut cfg = config.clone();
         cfg.peers = merge_peers(&config.peers, &cli_peers);
 

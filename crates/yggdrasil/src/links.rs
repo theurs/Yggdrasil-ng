@@ -977,8 +977,13 @@ impl Links {
         // If DNS fails (e.g. device is offline), skip the check and let the
         // reconnect loop retry DNS + connect with its own backoff.
         let transport = if use_quic { "quic" } else { "tcp" };
-        let addr_key: Option<String> = match tokio::net::lookup_host(&target).await {
-            Ok(addrs) => {
+        let addr_key: Option<String> = match tokio::time::timeout(
+            DIAL_TIMEOUT,
+            tokio::net::lookup_host(&target),
+        )
+        .await
+        {
+            Ok(Ok(addrs)) => {
                 let mut resolved: Vec<_> = addrs.collect();
                 resolved.sort();
 
@@ -991,8 +996,12 @@ impl Links {
                 }
                 resolved.first().map(|a| format!("{}://{}", transport, a))
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::warn!("DNS lookup failed for {} ({}), skipping duplicate check — will retry in reconnect loop", target, e);
+                None
+            }
+            Err(_) => {
+                tracing::warn!("DNS lookup timed out for {}, skipping duplicate check — will retry in reconnect loop", target);
                 None
             }
         };

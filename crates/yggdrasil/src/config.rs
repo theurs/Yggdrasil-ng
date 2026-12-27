@@ -549,6 +549,7 @@ impl Config {
         };
 
         if let Ok(cfg) = toml::from_str::<Config>(&effective) {
+            warn_misplaced_node_info_keys(&cfg.node_info, &mut warnings);
             return Ok((cfg, warnings));
         }
 
@@ -566,7 +567,22 @@ impl Config {
         let cfg = toml::Value::Table(clean)
             .try_into::<Config>()
             .map_err(|e| format!("failed to construct config: {}", e))?;
+        warn_misplaced_node_info_keys(&cfg.node_info, &mut warnings);
         Ok((cfg, warnings))
+    }
+}
+
+fn warn_misplaced_node_info_keys(node_info: &toml::Value, warnings: &mut Vec<String>) {
+    let Some(tbl) = node_info.as_table() else {
+        return;
+    };
+    for key in ["allowed_public_keys", "node_info_privacy"] {
+        if tbl.contains_key(key) {
+            warnings.push(format!(
+                "'{}' is inside [node_info], where it has NO effect (and is exposed to peers)! Move it above the [node_info] line.",
+                key
+            ));
+        }
     }
 }
 
@@ -1302,5 +1318,15 @@ mod normalize_tests {
         assert!(cfg.firewall.enable);
         assert_eq!(cfg.firewall.open_tcp, vec![22, 443]);
         assert!(warnings.len() >= 3, "expected warnings, got: {:?}", warnings);
+    }
+
+    #[test]
+    fn warns_on_misplaced_keys_under_node_info() {
+        let input = "private_key = \"\"\n[node_info]\nnode_info_privacy = true\nallowed_public_keys = [\"aa\"]\n";
+        let (cfg, warnings) = Config::from_toml_lenient(input).unwrap();
+        assert!(!cfg.node_info_privacy);
+        assert!(cfg.allowed_public_keys.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("node_info_privacy")));
+        assert!(warnings.iter().any(|w| w.contains("allowed_public_keys")));
     }
 }

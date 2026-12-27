@@ -766,14 +766,9 @@ impl Router {
             // Only retain the current path when it reaches a confirmed root.
             if valid && root < best_root {
                 let mut cost = u64::MAX;
-                if let Some(peers) = self.peers.get(&self_info_parent) {
-                    for (_, entry) in peers {
-                        let dist_to_root = dists.get(&root).copied().unwrap_or(u64::MAX);
-                        let c = dist_to_root.saturating_mul(self.get_cost(entry.id));
-                        if c < cost {
-                            cost = c;
-                        }
-                    }
+                if let Some(entry) = self.best_peer_entry_for_key(&self_info_parent) {
+                    let dist_to_root = dists.get(&root).copied().unwrap_or(u64::MAX);
+                    cost = dist_to_root.saturating_mul(self.get_cost(entry.id));
                 }
                 best_root = root;
                 best_parent = self_info_parent;
@@ -796,15 +791,10 @@ impl Router {
                 continue; // would loop
             }
             let mut cost = u64::MAX;
-            if let Some(peers) = self.peers.get(&pk) {
-                for (_, entry) in peers {
-                    // +1 for the hop to the peer, otherwise a root peer always costs 0.
-                    let dist_to_root = p_dists.get(&p_root).map_or(u64::MAX, |d| d + 1);
-                    let c = dist_to_root.saturating_mul(self.get_cost(entry.id));
-                    if c < cost {
-                        cost = c;
-                    }
-                }
+            if let Some(entry) = self.best_peer_entry_for_key(&pk) {
+                // +1 for the hop to the peer, otherwise a root peer always costs 0.
+                let dist_to_root = p_dists.get(&p_root).map_or(u64::MAX, |d| d + 1);
+                cost = dist_to_root.saturating_mul(self.get_cost(entry.id));
             }
             if p_root < best_root {
                 best_root = p_root;
@@ -831,13 +821,27 @@ impl Router {
         let self_info_parent = self.infos.get(&self_key).map(|i| i.parent).unwrap_or(self_key);
         let (best_root, best_parent) = self.select_parent();
 
+        let self_info_port = self.infos.get(&self_key).map(|i| i.port).unwrap_or(0);
+        let port_changed = best_root != self_key
+            && self_info_parent == best_parent
+            && self
+                .responses
+                .get(&best_parent)
+                .map_or(false, |res| res.port != self_info_port);
+
         let mut actions = Vec::new();
 
-        if self.refresh || self.do_root1 || self.do_root2 || self_info_parent != best_parent {
+        if self.refresh
+            || self.do_root1
+            || self.do_root2
+            || self_info_parent != best_parent
+            || port_changed
+        {
             tracing::debug!(
-                "fix: entering change block: refresh={} do_root1={} do_root2={} parent_changed={} best_parent={:?} best_root={:?}",
+                "fix: entering change block: refresh={} do_root1={} do_root2={} parent_changed={} port_changed={} best_parent={:?} best_root={:?}",
                 self.refresh, self.do_root1, self.do_root2,
                 self_info_parent != best_parent,
+                port_changed,
                 hex::encode(&best_parent[..8]), hex::encode(&best_root[..8]),
             );
             let res = self.responses.get(&best_parent).cloned();
@@ -864,7 +868,7 @@ impl Router {
                 self.do_root1 = false;
                 self.do_root2 = false;
                 actions.extend(self.send_reqs());
-            } else if !self.do_root1 {
+            } else if !self.do_root1 && !port_changed {
                 tracing::debug!("fix: setting do_root1=true");
                 self.do_root1 = true;
             }
@@ -1086,17 +1090,15 @@ impl Router {
 
         tracing::debug!("Lookup path {:?} - self_dist={}", path, self_dist);
 
-        // Collect candidates: peers closer than us
+        // Collect candidates: best (lowest-priority, then lowest-cost) link per peer key closer than us
         let mut candidates: Vec<PeerEntry> = Vec::new();
         let peer_keys: Vec<PublicKey> = self.peers.keys().copied().collect();
         for k in &peer_keys {
             let dist = self.get_dist(path, k);
             tracing::trace!("  Peer {:02x?} dist={} (closer={}) best_dist={}", hex::encode(&k[..8]), dist, dist < best_dist, best_dist);
             if dist < best_dist {
-                if let Some(peers) = self.peers.get(k) {
-                    for (_, entry) in peers {
-                        candidates.push(entry.clone());
-                    }
+                if let Some(entry) = self.best_peer_entry_for_key(k) {
+                    candidates.push(entry.clone());
                 }
             }
         }
@@ -1244,6 +1246,17 @@ impl Router {
 
     /// Route traffic to next hop or deliver locally.
     pub fn route_traffic(&mut self, tr: crate::traffic::TrafficPacket) -> Vec<RouterAction> {
+        // Deliver traffic addressed to us immediately, even if its routing
+        // coordinates are outdated and would otherwise look closer to a neighbor.
+        if tr.dest == self.crypto.public_key {
+            tracing::debug!("Traffic arrived for us: {} bytes from {:?}", tr.payload.len(), hex::encode(&tr.source[..4]));
+            // Adopt a path back to the source from its coords in the packet, so a
+            // reply needs no lookup of its own (see learn_path_from_traffic).
+            self.pathfinder.learn_path_from_traffic(&tr.source, &tr.from);
+            self.pathfinder.reset_timeout(&tr.source);
+            return vec![RouterAction::DeliverTraffic { traffic: tr }];
+        }
+
         let mut watermark = tr.watermark;
         let path = tr.path.clone();
 
@@ -1256,13 +1269,6 @@ impl Router {
                 peer_id,
                 traffic: tr,
             }]
-        } else if tr.dest == self.crypto.public_key {
-            tracing::debug!("Traffic arrived for us: {} bytes from {:?}", tr.payload.len(), hex::encode(&tr.source[..4]));
-            // Adopt a path back to the source from its coords in the packet, so a
-            // reply needs no lookup of its own (see learn_path_from_traffic).
-            self.pathfinder.learn_path_from_traffic(&tr.source, &tr.from);
-            self.pathfinder.reset_timeout(&tr.source);
-            vec![RouterAction::DeliverTraffic { traffic: tr }]
         } else {
             tracing::debug!("Broken path for traffic");
             // Path broken
@@ -1387,22 +1393,20 @@ impl Router {
         let mut actions = Vec::new();
         tracing::debug!("PathNotify: src={} dest={} path_len={}", hex::encode(&notify.source[..8]), hex::encode(&notify.dest[..8]), notify.path.len());
 
-        // Try to route towards destination
-        let mut watermark = notify.watermark;
-        if let Some(peer_id) = self.lookup(&notify.path, &mut watermark) {
-            tracing::debug!("PathNotify FWD src={} dest={} to peer={}", hex::encode(&notify.source[..8]), hex::encode(&notify.dest[..8]), peer_id);
-            let mut fwd = notify.clone();
-            fwd.watermark = watermark;
-            actions.push(RouterAction::SendPathNotify {
-                peer_id,
-                notify: fwd,
-            });
-            return actions;
-        }
-
-        // Check if it's for us
+        // Accept notifies addressed to us immediately, even with outdated coordinates.
         if notify.dest != self.crypto.public_key {
-            tracing::debug!("PathNotify not for us (dest={}), discarding", hex::encode(&notify.dest[..8]));
+            let mut watermark = notify.watermark;
+            if let Some(peer_id) = self.lookup(&notify.path, &mut watermark) {
+                tracing::debug!("PathNotify FWD src={} dest={} to peer={}", hex::encode(&notify.source[..8]), hex::encode(&notify.dest[..8]), peer_id);
+                let mut fwd = notify.clone();
+                fwd.watermark = watermark;
+                actions.push(RouterAction::SendPathNotify {
+                    peer_id,
+                    notify: fwd,
+                });
+            } else {
+                tracing::debug!("PathNotify not for us (dest={}), discarding", hex::encode(&notify.dest[..8]));
+            }
             return actions;
         }
         tracing::debug!("PathNotify RECEIVED from source={} path={:?}", hex::encode(&notify.source[..8]), notify.info.path);
@@ -1467,20 +1471,20 @@ impl Router {
 
     fn handle_broken_internal(&mut self, broken: &wire::PathBroken) -> Vec<RouterAction> {
         let mut actions = Vec::new();
-        let mut watermark = broken.watermark;
 
-        if let Some(peer_id) = self.lookup(&broken.path, &mut watermark) {
-            tracing::debug!("PathBroken: forwarding source={} dest={} to peer {}",
-                hex::encode(&broken.source[..8]), hex::encode(&broken.dest[..8]), peer_id);
-            let mut fwd = broken.clone();
-            fwd.watermark = watermark;
-            actions.push(RouterAction::SendPathBroken { peer_id, broken: fwd, });
-            return actions;
-        }
-
+        // Accept PathBroken addressed to us immediately, even with outdated coordinates.
         if broken.source != self.crypto.public_key {
-            tracing::debug!("PathBroken: discarding (not for us) source={} dest={} path={:?}",
-                hex::encode(&broken.source[..8]), hex::encode(&broken.dest[..8]), broken.path);
+            let mut watermark = broken.watermark;
+            if let Some(peer_id) = self.lookup(&broken.path, &mut watermark) {
+                tracing::debug!("PathBroken: forwarding source={} dest={} to peer {}",
+                    hex::encode(&broken.source[..8]), hex::encode(&broken.dest[..8]), peer_id);
+                let mut fwd = broken.clone();
+                fwd.watermark = watermark;
+                actions.push(RouterAction::SendPathBroken { peer_id, broken: fwd, });
+            } else {
+                tracing::debug!("PathBroken: discarding (not for us) source={} dest={} path={:?}",
+                    hex::encode(&broken.source[..8]), hex::encode(&broken.dest[..8]), broken.path);
+            }
             return actions;
         }
 
@@ -1507,13 +1511,16 @@ impl Router {
     // Helper: best peer for a key
     // -----------------------------------------------------------------------
 
-    fn best_peer_for_key(&self, key: &PublicKey) -> Option<PeerId> {
+    fn best_peer_entry_for_key(&self, key: &PublicKey) -> Option<&PeerEntry> {
         self.peers.get(key).and_then(|peers| {
             peers
                 .values()
-                .min_by_key(|e| e.prio)
-                .map(|e| e.id)
+                .min_by_key(|e| (e.prio, self.get_cost(e.id), e.order))
         })
+    }
+
+    fn best_peer_for_key(&self, key: &PublicKey) -> Option<PeerId> {
+        self.best_peer_entry_for_key(key).map(|e| e.id)
     }
 
     /// Force an immediate router refresh on the next maintenance tick.
@@ -2001,5 +2008,86 @@ mod tests {
         assert!(router.get_cost(1) < router.get_cost(2));
         router.remove_peer(2, auto_key, 2);
         assert!(!router.auto_peers.contains(&2));
+    }
+
+    #[test]
+    fn fix_updates_coords_when_same_parent_assigns_new_port() {
+        let keys = sorted_keys(2);
+        let parent = pub_key(&keys[0]);
+        let mut router = Router::new(Crypto::new(keys[1].clone()), &crate::config::Config::default());
+        let self_key = router.crypto.public_key;
+
+        set_info(&mut router, parent, parent);
+        router.infos.insert(
+            self_key,
+            RouterInfo { parent, seq: 1, nonce: 0, port: 1, psig: [0u8; 64], sig: [0u8; 64] },
+        );
+        router.peers.entry(parent).or_default().insert(
+            1,
+            PeerEntry { id: 1, key: parent, port: 5, prio: 0, order: 1, is_auto: false },
+        );
+        router.lags.insert(1, Duration::from_millis(10));
+        router.responses.insert(
+            parent,
+            SigResState { seq: 2, nonce: 99, port: 5, psig: [0u8; 64] },
+        );
+        router.refresh = false;
+        router.do_root1 = false;
+        router.do_root2 = false;
+
+        let _ = router.fix();
+        assert_eq!(router.infos[&self_key].port, 5);
+        assert_eq!(router.get_root_and_path(&self_key), (parent, vec![5]));
+    }
+
+    #[test]
+    fn route_traffic_delivers_to_self_even_with_stale_path() {
+        let mut router = make_router();
+        router.become_root();
+        let self_key = router.crypto.public_key;
+        let neighbor = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        add_test_peer(&mut router, neighbor, 1);
+        set_info(&mut router, neighbor, self_key);
+        router.infos.get_mut(&neighbor).unwrap().port = 3;
+
+        let mut tr = crate::traffic::TrafficPacket::new(neighbor, self_key, b"hi".to_vec());
+        tr.path = vec![3]; // stale coords pointing to neighbor
+
+        let actions = router.route_traffic(tr);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], RouterAction::DeliverTraffic { .. }));
+    }
+
+    #[test]
+    fn lookup_honors_link_priority_across_same_peer() {
+        let mut router = make_router();
+        router.become_root();
+        let self_key = router.crypto.public_key;
+        let peer_key = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+
+        router.add_peer(PeerEntry {
+            id: 1,
+            key: peer_key,
+            port: 1,
+            prio: 10,
+            order: 1,
+            is_auto: false,
+        });
+        router.add_peer(PeerEntry {
+            id: 2,
+            key: peer_key,
+            port: 1,
+            prio: 0,
+            order: 2,
+            is_auto: false,
+        });
+        router.lags.insert(1, Duration::from_millis(5));
+        router.lags.insert(2, Duration::from_millis(20));
+        set_info(&mut router, peer_key, self_key);
+        router.infos.get_mut(&peer_key).unwrap().port = 1;
+
+        assert_eq!(router.best_peer_for_key(&peer_key), Some(2));
+        let mut wm = u64::MAX;
+        assert_eq!(router.lookup(&[1], &mut wm), Some(2));
     }
 }

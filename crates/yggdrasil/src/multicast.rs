@@ -21,6 +21,9 @@ const MULTICAST_GROUP: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x0114
 const MULTICAST_PORT: u16 = 9001;
 const BEACON_MAX_INTERVAL: Duration = Duration::from_secs(15);
 const RECV_BUF_SIZE: usize = 2048;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTGOING_TLS_TIMEOUT: Duration = Duration::from_secs(5);
+const INCOMING_TLS_TIMEOUT: Duration = Duration::from_secs(6);
 
 // ── External interface info ──────────────────────────────────────────────
 
@@ -290,6 +293,24 @@ fn interface_display_name(entry: &getifaddrs::Interface) -> String {
     entry.name.clone()
 }
 
+/// Match an interface name against configured patterns (first match wins).
+/// A matching rule with both `beacon` and `listen` disabled acts as an exclusion.
+fn match_interface_pattern<'a>(
+    patterns: &'a [MulticastInterfaceConfig],
+    name: &str,
+) -> Option<&'a MulticastInterfaceConfig> {
+    for cfg in patterns {
+        if !glob_match(&cfg.filter, name) {
+            continue;
+        }
+        if !cfg.beacon && !cfg.listen {
+            return None;
+        }
+        return Some(cfg);
+    }
+    None
+}
+
 /// Enumerate system interfaces and match against configured patterns.
 /// Returns map of display_name -> InterfaceState.
 fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> HashMap<String, InterfaceState> {
@@ -346,15 +367,7 @@ fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> Ha
             continue;
         }
 
-        // Match against configured patterns (first match wins)
-        for cfg in patterns {
-            if !cfg.beacon && !cfg.listen {
-                continue;
-            }
-            if !glob_match(&cfg.filter, name) {
-                continue;
-            }
-
+        if let Some(cfg) = match_interface_pattern(patterns, name) {
             let password = cfg.password.as_bytes().to_vec();
             let hash = compute_auth_hash(pk, &password);
 
@@ -370,8 +383,6 @@ fn discover_interfaces(core: &Core, patterns: &[MulticastInterfaceConfig]) -> Ha
                 beacon_interval: Duration::from_secs(1),
                 last_beacon: Instant::now() - Duration::from_secs(60), // trigger immediate first beacon
             });
-
-            break; // first match wins
         }
     }
 
@@ -393,15 +404,7 @@ fn discover_from_external(
             continue;
         }
 
-        // Match against configured patterns (first match wins)
-        for cfg in patterns {
-            if !cfg.beacon && !cfg.listen {
-                continue;
-            }
-            if !glob_match(&cfg.filter, &iface.name) {
-                continue;
-            }
-
+        if let Some(cfg) = match_interface_pattern(patterns, &iface.name) {
             let password = cfg.password.as_bytes().to_vec();
             let hash = compute_auth_hash(pk, &password);
 
@@ -417,8 +420,6 @@ fn discover_from_external(
                 beacon_interval: Duration::from_secs(1),
                 last_beacon: Instant::now() - Duration::from_secs(60),
             });
-
-            break; // first match wins
         }
     }
 
@@ -692,8 +693,9 @@ async fn connect_to_peer(
     password: &[u8],
 ) -> Result<(), String> {
     // TCP connect
-    let tcp = TcpStream::connect(addr)
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
         .await
+        .map_err(|_| "TCP connect timed out".to_string())?
         .map_err(|e| format!("TCP connect: {}", e))?;
     tcp.set_nodelay(true).ok();
 
@@ -703,9 +705,9 @@ async fn connect_to_peer(
     let server_name = rustls::pki_types::ServerName::IpAddress(
         std::net::IpAddr::V6(*addr.ip()).into(),
     );
-    let tls_stream = connector
-        .connect(server_name, tcp)
+    let tls_stream = tokio::time::timeout(OUTGOING_TLS_TIMEOUT, connector.connect(server_name, tcp))
         .await
+        .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake: {}", e))?;
 
     let stream = Stream::TlsClient(tls_stream);
@@ -773,10 +775,19 @@ async fn start_tls_listener(
                             let remote_str = format!("tls://{}", remote);
 
                             tokio::spawn(async move {
-                                let tls_stream = match acceptor.accept(stream).await {
-                                    Ok(s) => s,
-                                    Err(e) => {
+                                let tls_stream = match tokio::time::timeout(
+                                    INCOMING_TLS_TIMEOUT,
+                                    acceptor.accept(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(s)) => s,
+                                    Ok(Err(e)) => {
                                         tracing::debug!("Multicast TLS accept failed from {}: {}", remote, e);
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!("Multicast TLS accept timed out from {}", remote);
                                         return;
                                     }
                                 };
@@ -849,3 +860,29 @@ use std::os::unix::io::FromRawFd;
 #[cfg(windows)]
 use std::os::windows::io::FromRawSocket;
 use blake2::digest::KeyInit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(filter: &str, beacon: bool, listen: bool) -> MulticastInterfaceConfig {
+        MulticastInterfaceConfig {
+            filter: filter.to_string(),
+            beacon,
+            listen,
+            port: 0,
+            priority: 0,
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn disabled_multicast_rule_excludes_before_wildcard() {
+        let patterns = vec![
+            rule("docker*", false, false),
+            rule("*", true, true),
+        ];
+        assert!(match_interface_pattern(&patterns, "docker0").is_none());
+        assert!(match_interface_pattern(&patterns, "eth0").is_some());
+    }
+}

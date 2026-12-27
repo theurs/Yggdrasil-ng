@@ -123,16 +123,18 @@ jumper = true
 #     "stun.stunprotocol.org:3478",
 # ]
 
-# Custom node info that is advertised to other nodes.
-# This can be any TOML table, e.g. { name = "my-node", location = "earth" }
-[node_info]
-
 # If true, your node_info will not be visible to other nodes.
+# Must stay ABOVE the [node_info] section header.
 # node_info_privacy = false
 
 # List of allowed public keys (hex-encoded). If non-empty, only peers with
 # these public keys will be allowed to connect. Leave empty to allow all peers.
+# Must stay ABOVE the [node_info] section header.
 # allowed_public_keys = []
+
+# Custom node info that is advertised to other nodes.
+# This can be any TOML table, e.g. { name = "my-node", location = "earth" }
+[node_info]
 
 # Multicast peer discovery — automatically finds and connects to nearby nodes
 # on the local network without manual configuration.
