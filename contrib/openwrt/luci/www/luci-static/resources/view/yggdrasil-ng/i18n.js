@@ -11,17 +11,19 @@ return baseclass.extend({
 			|| (document.documentElement && document.documentElement.lang)
 			|| (typeof navigator !== 'undefined' && navigator.language)
 			|| 'en';
-		var lang = String(rawLang).trim().toLowerCase();
-		if (lang === 'en' || lang.indexOf('en-') === 0 || lang.indexOf('en_') === 0) {
+		var lang = String(rawLang).trim().toLowerCase().replace(/_/g, '-');
+		if (lang === 'en' || lang.indexOf('en-') === 0) {
 			self._dict = {};
 			return Promise.resolve({});
 		}
-		var shortLang = lang.split(/[-_]/)[0];
+		var shortLang = lang.split('-')[0];
 		var url = L.resource('view/yggdrasil-ng/translations.json');
 		return request.get(url).then(function(res) {
 			if (!res || !res.ok) return {};
 			var data = res.json();
-			self._dict = (data && (data[lang] || data[shortLang])) || {};
+			var alias = (shortLang === 'zh' && lang !== 'zh-tw' && lang !== 'zh-hk') ? 'zh-cn'
+				: (shortLang === 'pt' ? 'pt-br' : null);
+			self._dict = (data && (data[lang] || data[shortLang] || (alias && data[alias]))) || {};
 			return self._dict;
 		}).catch(function() {
 			self._dict = {};
