@@ -7,7 +7,11 @@ return baseclass.extend({
 
 	load: function() {
 		var self = this;
-		var lang = (L.env && L.env.lang) ? String(L.env.lang).toLowerCase() : 'en';
+		var rawLang = (L.env && L.env.lang)
+			|| (document.documentElement && document.documentElement.lang)
+			|| (typeof navigator !== 'undefined' && navigator.language)
+			|| 'en';
+		var lang = String(rawLang).trim().toLowerCase();
 		if (lang === 'en' || lang.indexOf('en-') === 0 || lang.indexOf('en_') === 0) {
 			self._dict = {};
 			return Promise.resolve({});

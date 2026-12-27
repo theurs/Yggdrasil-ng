@@ -143,12 +143,12 @@ function addJson(sec, tab, optId, target, key, title, desc, fallback) {
 		try {
 			var parsed = JSON.parse(value);
 			if (isArr && !Array.isArray(parsed))
-				return 'Expected JSON array';
+				return i18n.tr('Expected JSON array');
 			if (!isArr && (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)))
-				return 'Expected JSON object';
+				return i18n.tr('Expected JSON object');
 			return true;
 		} catch (e) {
-			return 'Invalid JSON: ' + e.message;
+			return i18n.tr('Invalid JSON: ') + e.message;
 		}
 	};
 	o.write = function(sid, value) {
@@ -180,7 +180,7 @@ return view.extend({
 		if (!res.ok) {
 			return E('div', { 'class': 'cbi-map' }, [
 				E('h2', {}, tr('Yggdrasil NG Settings')),
-				E('div', { 'class': 'alert-message warning' }, String(res.error || 'Failed to load config')),
+				E('div', { 'class': 'alert-message warning' }, String(res.error || tr('Failed to load config'))),
 				E('h3', {}, tr('Raw /etc/yggdrasil/yggdrasil.toml')),
 				E('textarea', { 'id': 'ygg-raw-toml', 'style': 'width:100%;min-height:420px;font-family:monospace;' }, res.raw || ''),
 				E('div', { 'class': 'right', 'style': 'margin-top:8px;' }, [
@@ -239,7 +239,13 @@ return view.extend({
 		addText(s, 'general', 'group_password', cfg, 'group_password', tr('Group password'), tr('Private network password for encrypted sessions (empty = open mesh)'), { password: true });
 		addFlag(s, 'general', 'node_info_privacy', cfg, 'node_info_privacy', tr('Hide node_info'));
 		addList(s, 'general', 'allowed_public_keys', cfg, 'allowed_public_keys', tr('Allowed public keys'), tr('If non-empty, only these peer keys may connect'));
-		addText(s, 'general', 'private_key', cfg, 'private_key', tr('Private key (hex)'), tr('Changing private key changes your Yggdrasil IPv6 address and restarts the node'), { password: true });
+		var privOpt = addText(s, 'general', 'private_key', cfg, 'private_key', tr('Private key (hex)'), tr('Changing private key changes your Yggdrasil IPv6 address and restarts the node'), { password: true, optional: false });
+		privOpt.validate = function(sid, value) {
+			var v = (value || '').trim();
+			if (!v) return tr('Private key cannot be empty');
+			if (!/^[0-9a-fA-F]{128}$/.test(v)) return tr('Must be 128 hex characters');
+			return true;
+		};
 		addJson(s, 'general', 'node_info', cfg, 'node_info', tr('Node info (JSON)'), '', {});
 
 		// Peers & AutoPeers
@@ -248,6 +254,8 @@ return view.extend({
 		addInt(s, 'peers', 'auto_peers_count', cfg, 'auto_peers_count', tr('Target global peers'));
 		addText(s, 'peers', 'auto_peers_cache', cfg, 'auto_peers_cache', tr('AutoPeers cache path'), tr('Empty = automatic (/tmp/yggdrasil-peers.json on OpenWrt)'));
 		addText(s, 'peers', 'auto_peers_debug_log', cfg, 'auto_peers_debug_log', tr('AutoPeers debug log path'), tr('Empty = disabled'));
+		addFlag(s, 'peers', 'advertise_public_peer', cfg, 'advertise_public_peer', tr('Advertise as public peer (PEX)'), tr('Auto-disabled when node_info_privacy, group_password, or allowed_public_keys is set'));
+		addList(s, 'peers', 'public_peer_uris', cfg, 'public_peer_uris', tr('Public peer URIs'), tr('Optional external URIs to advertise (empty = use public non-zero-port listen addresses)'));
 
 		// Firewall
 		addFlag(s, 'firewall', 'fw_enable', cfg.firewall, 'enable', tr('Enable built-in firewall'));

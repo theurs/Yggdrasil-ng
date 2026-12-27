@@ -3,7 +3,7 @@
 		"description": "Grant access to Yggdrasil NG LuCI configuration and status",
 		"read": {
 			"ubus": {
-				"luci.yggdrasil-ng": [ "status", "get_debug", "get_logs", "get_config" ],
+				"luci.yggdrasil-ng": [ "status", "get_debug", "get_logs", "get_dumplogs", "get_config" ],
 				"service": [ "list" ]
 			}
 		},

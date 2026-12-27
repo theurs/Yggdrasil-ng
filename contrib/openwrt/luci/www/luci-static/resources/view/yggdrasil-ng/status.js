@@ -17,6 +17,12 @@ var callGetDebug = rpc.declare({
 	expect: {}
 });
 
+var callGetDumpLogs = rpc.declare({
+	object: 'luci.yggdrasil-ng',
+	method: 'get_dumplogs',
+	expect: {}
+});
+
 var callGetLogs = rpc.declare({
 	object: 'luci.yggdrasil-ng',
 	method: 'get_logs',
@@ -87,9 +93,18 @@ return view.extend({
 			'style': 'min-width:260px;margin-right:8px;'
 		});
 
+		var showRpcError = function(res, fallback) {
+			var msg = (res && res.error) ? res.error : tr(fallback);
+			ui.addNotification(null, E('p', {}, String(msg)), 'error');
+		};
+
 		var doService = function(act) {
-			return callService(act).then(function() {
+			return callService(act).then(function(res) {
+				if (!res || !res.ok)
+					showRpcError(res, 'Action failed');
 				return callStatus().then(updateUI);
+			}).catch(function(err) {
+				showRpcError({ error: err && err.message }, 'Action failed');
 			});
 		};
 
@@ -99,9 +114,11 @@ return view.extend({
 				if (res && res.ok) {
 					ui.addNotification(null, E('pre', { 'style': 'white-space:pre-wrap;margin:0;' }, res.message || tr('Update check completed.')), 'info');
 				} else {
-					ui.addNotification(null, E('p', {}, (res && res.error) || tr('Update failed')), 'error');
+					showRpcError(res, 'Update failed');
 				}
 				return callStatus().then(updateUI);
+			}).catch(function() {
+				ui.addNotification(null, E('p', {}, tr('Update request timed out (the daemon may still be downloading in the background).')), 'warning');
 			});
 		};
 
@@ -109,23 +126,81 @@ return view.extend({
 			return callGetDebug().then(function(res) {
 				var body = (res && res.ok)
 					? E('pre', { 'style': 'max-height:60vh;overflow:auto;' }, JSON.stringify(res.debug, null, 2))
-					: E('p', {}, (res && res.error) ? res.error : 'Error');
+					: E('p', {}, (res && res.error) ? res.error : tr('Error'));
 				ui.showModal(tr('Diagnostics'), [
 					body,
 					E('div', { 'class': 'right' }, [
 						E('button', { 'class': 'btn', 'click': ui.hideModal }, tr('Close'))
 					])
 				]);
+			}).catch(function(err) {
+				showRpcError({ error: err && err.message }, 'Error');
+			});
+		};
+
+		var showDumpLogs = function() {
+			return callGetDumpLogs().then(function(res) {
+				var jsonText = (res && res.ok)
+					? JSON.stringify(res.dumplogs, null, 2)
+					: '';
+				var body = (res && res.ok)
+					? E('pre', { 'style': 'max-height:60vh;overflow:auto;font-size:12px;' }, jsonText)
+					: E('p', {}, (res && res.error) ? res.error : tr('Error'));
+				var buttons = [];
+				if (res && res.ok) {
+					buttons.push(E('button', {
+						'class': 'btn cbi-button-action',
+						'style': 'margin-right:8px;',
+						'click': function() {
+							var blob = new Blob([jsonText], { type: 'application/json' });
+							var url = URL.createObjectURL(blob);
+							var a = document.createElement('a');
+							a.href = url;
+							a.download = 'yggdrasil-dumplogs.json';
+							document.body.appendChild(a);
+							a.click();
+							document.body.removeChild(a);
+							setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+						}
+					}, tr('Download JSON')));
+				}
+				buttons.push(E('button', { 'class': 'btn', 'click': ui.hideModal }, tr('Close')));
+				ui.showModal(tr('Dump Logs'), [
+					body,
+					E('div', { 'class': 'right' }, buttons)
+				]);
+			}).catch(function(err) {
+				showRpcError({ error: err && err.message }, 'Error');
 			});
 		};
 
 		var showLogs = function() {
-			return callGetLogs(100).then(function(res) {
-				var text = (res && res.ok && Array.isArray(res.lines))
-					? res.lines.join('\n')
-					: ((res && res.error) ? res.error : 'Error');
+			var pre = E('pre', { 'style': 'max-height:60vh;overflow:auto;font-size:12px;' }, '');
+			var sel = E('select', { 'class': 'cbi-input-select', 'style': 'width:auto;margin-right:8px;' }, [
+				E('option', { 'value': '50' }, '50'),
+				E('option', { 'value': '100', 'selected': 'selected' }, '100'),
+				E('option', { 'value': '250' }, '250'),
+				E('option', { 'value': '500' }, '500')
+			]);
+			var loadLines = function() {
+				var n = parseInt(sel.value, 10) || 100;
+				return callGetLogs(n).then(function(res) {
+					pre.textContent = (res && res.ok && Array.isArray(res.lines))
+						? res.lines.join('\n')
+						: ((res && res.error) ? res.error : tr('Error'));
+				}).catch(function(err) {
+					pre.textContent = (err && err.message) || tr('Error');
+				});
+			};
+			sel.addEventListener('change', loadLines);
+			loadLines().then(function() {
 				ui.showModal(tr('Logs'), [
-					E('pre', { 'style': 'max-height:60vh;overflow:auto;font-size:12px;' }, text),
+					E('div', { 'style': 'margin-bottom:8px;' }, [
+						E('span', { 'style': 'margin-right:6px;' }, tr('Lines') + ':'),
+						sel,
+						E('button', { 'class': 'btn', 'click': loadLines }, tr('Refresh'))
+					]),
+					pre,
 					E('div', { 'class': 'right' }, [
 						E('button', { 'class': 'btn', 'click': ui.hideModal }, tr('Close'))
 					])
@@ -139,6 +214,9 @@ return view.extend({
 			var badge = d.running
 				? E('span', { 'class': 'label success' }, tr('Running'))
 				: E('span', { 'class': 'label important' }, tr('Stopped'));
+			var autostartBtn = d.enabled
+				? E('button', { 'class': 'btn', 'click': function() { doService('disable'); } }, tr('Disable autostart'))
+				: E('button', { 'class': 'btn', 'click': function() { doService('enable'); } }, tr('Enable autostart'));
 
 			var rows = [
 				[tr('Service'), E('span', {}, [
@@ -146,8 +224,10 @@ return view.extend({
 					E('button', { 'class': 'btn cbi-button-apply', 'style': 'margin-left:10px;', 'click': function() { doService('start'); } }, tr('Start')), ' ',
 					E('button', { 'class': 'btn cbi-button-reset', 'click': function() { doService('stop'); } }, tr('Stop')), ' ',
 					E('button', { 'class': 'btn cbi-button-action', 'click': function() { doService('restart'); } }, tr('Restart')), ' ',
+					autostartBtn, ' ',
 					E('button', { 'class': 'btn', 'click': doUpdate }, tr('Update')), ' ',
 					E('button', { 'class': 'btn', 'click': showLogs }, tr('Logs')), ' ',
+					E('button', { 'class': 'btn', 'click': showDumpLogs }, tr('Dump Logs')), ' ',
 					E('button', { 'class': 'btn', 'click': showDebug }, tr('Diagnostics'))
 				])],
 				[tr('Version'), d.version || '-'],
@@ -165,7 +245,12 @@ return view.extend({
 					E('td', { 'class': 'td left' }, r[1])
 				]);
 			}));
-			L.dom.content(infoNode, [E('h3', {}, tr('Yggdrasil NG Status')), tbl]);
+			var header = [E('h3', {}, tr('Yggdrasil NG Status'))];
+			if (d.running && !d.admin_listen) {
+				header.push(E('div', { 'class': 'alert-message warning' }, tr('Admin socket is disabled (admin_listen = "none"). Live status and controls are unavailable.')));
+			}
+			header.push(tbl);
+			L.dom.content(infoNode, header);
 
 			var peers = d.peers || [];
 			var peerRows = [E('tr', { 'class': 'tr table-titles' }, [
@@ -200,9 +285,14 @@ return view.extend({
 					E('td', { 'class': 'td' }, p.last_error || '-'),
 					E('td', { 'class': 'td' }, (!p.inbound) ? E('button', {
 						'class': 'btn cbi-button-remove',
+						'title': tr('Removes peer until reload/restart (auto peers may reconnect)'),
 						'click': function() {
-							callPeerAction('removePeer', p.uri).then(function() {
+							callPeerAction('removePeer', p.uri).then(function(res) {
+								if (!res || !res.ok)
+									showRpcError(res, 'Action failed');
 								return callStatus().then(updateUI);
+							}).catch(function(err) {
+								showRpcError({ error: err && err.message }, 'Action failed');
 							});
 						}
 					}, tr('Remove')) : '')
@@ -218,9 +308,15 @@ return view.extend({
 						'click': function() {
 							var uri = peerInput.value.trim();
 							if (!uri) return;
-							callPeerAction('addPeer', uri).then(function() {
-								peerInput.value = '';
+							callPeerAction('addPeer', uri).then(function(res) {
+								if (res && res.ok) {
+									peerInput.value = '';
+								} else {
+									showRpcError(res, 'Action failed');
+								}
 								return callStatus().then(updateUI);
+							}).catch(function(err) {
+								showRpcError({ error: err && err.message }, 'Action failed');
 							});
 						}
 					}, tr('Add'))
