@@ -215,6 +215,7 @@ yggdrasil getTree
 
 *Diagnostics:*
 - `dump [file=<PATH>] [sample_ms=<MS>]` - Write CPU/state diagnostic JSON dump
+- `dumplogs [file=<PATH>]` - Print or save current node state plus logs since last restart
 
 By default, control commands connect to `tcp://localhost:9001`. You can specify a different address:
 
@@ -249,6 +250,8 @@ Yggdrasil-ng uses **TOML** format for configuration (unlike the Go version which
 | `auto_peers_count` | integer | Target number of healthy peers to maintain, including working manual peers (default: `3`) |
 | `auto_peers_cache` | string | Path to persist peer stats and cached public peer list (default: auto — Windows: next to config; Linux: `/var/lib/yggdrasil/peers.json`; fallback: `/tmp/yggdrasil-peers.json`) |
 | `auto_peers_debug_log` | string | Optional path for a compact `key=value` auto-peers debug log, trimmed using `log_max_bytes` (default: `""`, disabled) |
+| `advertise_public_peer` | bool | Opt-in: announce this node as a voluntary public peer via encrypted in-band Peer Exchange (PEX) (default: `false`; auto-disabled when `node_info_privacy`, `group_password`, or `allowed_public_keys` is set) |
+| `public_peer_uris` | array | Optional explicit external URIs to advertise when `advertise_public_peer = true` (when empty, publicly routable non-zero-port addresses from `listen` are used) |
 | `auto_update` | string | Auto-update check interval for signed GitHub Releases, e.g. `"7d"`, `"12h"` (default: `"7d"`; set to `""` or `"0"` to disable) |
 | `jumper` | bool | Built-in NAT traversal (direct QUIC links between Yggdrasil-ng nodes via encrypted in-band signaling, default: `true`; auto-disabled when `node_info_privacy = true`) |
 | `jumper_stun_servers` | array | STUN servers used by the built-in jumper (defaults to a list of RU/CIS and global servers) |

@@ -580,6 +580,12 @@ impl ActiveLinks {
         inner.connections.values().any(|c| &c.key == key)
     }
 
+    /// Count currently active inbound peer connections.
+    pub async fn count_inbound(&self) -> usize {
+        let inner = self.inner.lock().await;
+        inner.connections.values().filter(|c| c.inbound).count()
+    }
+
     /// Non-blocking snapshot of active links and ban list counts for diagnostics.
     pub fn try_diag(&self) -> serde_json::Value {
         let (active_locked, connections) = match self.inner.try_lock() {

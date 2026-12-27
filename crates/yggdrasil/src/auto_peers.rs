@@ -55,6 +55,19 @@ const DB_MAX_ENTRIES: usize = 1000;
 const DB_PRUNE_AGE_SECS: u64 = 30 * 24 * 3600;
 const DEBUG_LOG_SCAN_NL: usize = 4096;
 
+const PEX_MAX_ENTRIES: usize = 128;
+const PEX_TTL_SECS: u64 = 24 * 3600;
+const PEX_PRUNE_AGE_SECS: u64 = 5 * 24 * 3600;
+const PEX_RELAY_FRESH_SECS: u64 = 6 * 3600;
+const PEX_MAX_RESPONSE: usize = 12;
+const PEX_QUERY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const PEX_REQ_COOLDOWN: Duration = Duration::from_secs(60);
+const PEX_RES_COOLDOWN: Duration = Duration::from_secs(30);
+const PEX_SELF_RESIGN_SECS: u64 = 3600;
+const PEX_BUSY_INBOUND_THRESHOLD: usize = 50;
+const PEX_BUSY_COOLDOWN_SECS: u64 = 30 * 60;
+const PEX_SIGN_DOMAIN: &[u8] = b"ygg-pex-v1\0";
+
 const COOLDOWN_STEPS_SECS: &[u64] = &[600, 1800, 7200, 21600, 86400];
 
 #[cfg(feature = "auto-peers")]
@@ -84,13 +97,16 @@ pub struct AutoPeersSettings {
     pub cache_path: PathBuf,
     pub debug_log_path: Option<PathBuf>,
     pub log_max_bytes: u64,
+    pub advertise_public_peer: bool,
+    pub public_peer_uris: Vec<String>,
+    pub listen_addrs: Vec<String>,
 }
 
 impl AutoPeersSettings {
     pub fn from_config(cfg: &Config, manual_peers: Vec<String>, config_path: Option<&str>) -> Self {
-        let enabled = cfg.auto_peers
-            && cfg.group_password.is_empty()
-            && cfg.allowed_public_keys.is_empty();
+        let open_mesh = cfg.group_password.is_empty() && cfg.allowed_public_keys.is_empty();
+        let enabled = cfg.auto_peers && open_mesh;
+        let advertise_public_peer = cfg.advertise_public_peer && open_mesh && !cfg.node_info_privacy;
         let cache_path = resolve_cache_path(&cfg.auto_peers_cache, config_path);
         let debug_log_path = (!cfg.auto_peers_debug_log.trim().is_empty())
             .then(|| PathBuf::from(cfg.auto_peers_debug_log.trim()));
@@ -101,6 +117,9 @@ impl AutoPeersSettings {
             cache_path,
             debug_log_path,
             log_max_bytes: cfg.log_max_bytes,
+            advertise_public_peer,
+            public_peer_uris: cfg.public_peer_uris.clone(),
+            listen_addrs: cfg.listen.clone(),
         }
     }
 }
@@ -332,6 +351,14 @@ struct PeerRecord {
     last_ok_unix: u64,
     #[serde(default)]
     last_probed_unix: u64,
+    #[serde(default)]
+    from_pex: bool,
+    #[serde(default)]
+    pex_pubkey: String,
+    #[serde(default)]
+    pex_ts: u64,
+    #[serde(default)]
+    pex_sig: String,
 }
 
 impl PeerRecord {
@@ -384,6 +411,12 @@ impl PeerRecord {
         self.last_seen_unix = self.last_seen_unix.max(other.last_seen_unix);
         self.last_ok_unix = self.last_ok_unix.max(other.last_ok_unix);
         self.last_probed_unix = self.last_probed_unix.max(other.last_probed_unix);
+        self.from_pex &= other.from_pex;
+        if other.pex_ts > self.pex_ts && !other.pex_sig.is_empty() && !other.pex_pubkey.is_empty() {
+            self.pex_pubkey = other.pex_pubkey.clone();
+            self.pex_ts = other.pex_ts;
+            self.pex_sig = other.pex_sig.clone();
+        }
     }
 }
 
@@ -440,12 +473,20 @@ impl PeerDb {
         let now = now_unix();
         let mut changed = false;
         for uri in parse_uris_from_text(DEFAULT_PEERS_TXT) {
-            if let std::collections::hash_map::Entry::Vacant(e) = self.entries.entry(uri) {
-                e.insert(PeerRecord {
-                    last_seen_unix: now,
-                    ..Default::default()
-                });
-                changed = true;
+            match self.entries.entry(uri) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(PeerRecord {
+                        last_seen_unix: now,
+                        ..Default::default()
+                    });
+                    changed = true;
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if e.get().from_pex {
+                        e.get_mut().from_pex = false;
+                        changed = true;
+                    }
+                }
             }
         }
         changed |= self.dedup_entries();
@@ -465,6 +506,7 @@ impl PeerDb {
             let ep = uri_endpoint_key(&uri);
             if let Some(rec) = self.entries.get_mut(&uri) {
                 rec.last_seen_unix = now;
+                rec.from_pex = false;
             } else {
                 if known_eps.insert(ep) {
                     added += 1;
@@ -483,11 +525,79 @@ impl PeerDb {
         added
     }
 
-    #[allow(dead_code)]
+    fn merge_pex(&mut self, ann: &PexAnnounce, now: u64) -> bool {
+        let ep = uri_endpoint_key(&ann.uri);
+        if ann.busy {
+            // Do not relay overloaded volunteers; cool down any matching entry we know.
+            let mut changed = false;
+            for (u, rec) in self.entries.iter_mut() {
+                if uri_endpoint_key(u) == ep {
+                    rec.cooldown_until_unix =
+                        rec.cooldown_until_unix.max(now.saturating_add(PEX_BUSY_COOLDOWN_SECS));
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        if let Some(rec) = self.entries.get_mut(&ann.uri) {
+            rec.last_seen_unix = rec.last_seen_unix.max(now);
+            if ann.ts > rec.pex_ts {
+                rec.pex_pubkey = ann.pubkey.clone();
+                rec.pex_ts = ann.ts;
+                rec.pex_sig = ann.sig.clone();
+                return true;
+            }
+            return false;
+        }
+
+        // If the same endpoint already exists (e.g. unpinned website entry), merge and
+        // let `dedup_entries` keep the pinned PEX URI while preserving non-PEX origin.
+        let exists_ep = self.entries.keys().any(|u| uri_endpoint_key(u) == ep);
+        self.entries.insert(
+            ann.uri.clone(),
+            PeerRecord {
+                last_seen_unix: now,
+                from_pex: !exists_ep,
+                pex_pubkey: ann.pubkey.clone(),
+                pex_ts: ann.ts,
+                pex_sig: ann.sig.clone(),
+                ..Default::default()
+            },
+        );
+        self.dedup_entries();
+        self.prune(now);
+        true
+    }
+
     fn prune(&mut self, now: u64) {
         self.entries.retain(|_, rec| {
-            rec.last_seen_unix == 0 || now.saturating_sub(rec.last_seen_unix) < DB_PRUNE_AGE_SECS
+            let max_age = if rec.from_pex {
+                PEX_PRUNE_AGE_SECS
+            } else {
+                DB_PRUNE_AGE_SECS
+            };
+            rec.last_seen_unix == 0 || now.saturating_sub(rec.last_seen_unix) < max_age
         });
+
+        let pex_count = self.entries.values().filter(|r| r.from_pex).count();
+        if pex_count > PEX_MAX_ENTRIES {
+            let mut pex_items: Vec<(String, f64, u64)> = self
+                .entries
+                .iter()
+                .filter(|(_, v)| v.from_pex)
+                .map(|(k, v)| (k.clone(), v.score(k), v.last_ok_unix))
+                .collect();
+            pex_items.sort_by(|a, b| {
+                (b.2 > 0)
+                    .cmp(&(a.2 > 0))
+                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            for (k, _, _) in pex_items.into_iter().skip(PEX_MAX_ENTRIES) {
+                self.entries.remove(&k);
+            }
+        }
+
         if self.entries.len() > DB_MAX_ENTRIES {
             let mut items: Vec<(String, f64, u64)> = self
                 .entries
@@ -618,12 +728,22 @@ async fn supervisor_loop(
     let mut peer_events = core.subscribe_peer_events();
     let mut events_open = true;
     let mut key_to_uri: HashMap<[u8; 32], String> = HashMap::new();
+    let (pex_tx, mut pex_rx) = tokio::sync::mpsc::channel::<([u8; 32], Vec<u8>)>(32);
+    core.proto_handler().set_pex_tx(Some(pex_tx)).await;
+    let mut pex_last_req_from: HashMap<[u8; 32], Instant> = HashMap::new();
+    let mut pex_last_res_from: HashMap<[u8; 32], Instant> = HashMap::new();
+    let mut pex_last_queried: HashMap<[u8; 32], Instant> = HashMap::new();
+    let mut last_pex_query: Option<Instant> = None;
+    let mut cached_self_pex: Vec<PexAnnounce> = Vec::new();
+    let mut cached_self_pex_ts: u64 = 0;
+    let mut cached_self_pex_busy = false;
     #[cfg(feature = "auto-peers")]
     let mut last_fetch_attempt: Option<Instant> = None;
 
     dlog.write(&format!(
-        "ev=start enabled={} target={} man={} db={} cache={}",
+        "ev=start enabled={} adv={} target={} man={} db={} cache={}",
         settings.enabled as u8,
+        settings.advertise_public_peer as u8,
         settings.target_count,
         settings.manual_peers.len(),
         db.entries.len(),
@@ -654,6 +774,13 @@ async fn supervisor_loop(
                             }
                             db = PeerDb::load(&new_settings.cache_path);
                         }
+                        if new_settings.advertise_public_peer != settings.advertise_public_peer
+                            || new_settings.public_peer_uris != settings.public_peer_uris
+                            || new_settings.listen_addrs != settings.listen_addrs
+                        {
+                            cached_self_pex.clear();
+                            cached_self_pex_ts = 0;
+                        }
                         dlog.reconfigure(new_settings.debug_log_path.clone(), new_settings.log_max_bytes);
                         // Promote any auto peer that became a manual peer without dropping it.
                         for m in &new_settings.manual_peers {
@@ -670,14 +797,118 @@ async fn supervisor_loop(
                             pending_replace = None;
                         }
                         dlog.write(&format!(
-                            "ev=cfg enabled={} target={} man={} cache={}",
+                            "ev=cfg enabled={} adv={} target={} man={} cache={}",
                             new_settings.enabled as u8,
+                            new_settings.advertise_public_peer as u8,
                             new_settings.target_count,
                             new_settings.manual_peers.len(),
                             new_settings.cache_path.display()
                         ));
                         settings = new_settings;
                         break;
+                    }
+                    Some((from_key, raw)) = pex_rx.recv() => {
+                        if (!settings.enabled && !settings.advertise_public_peer)
+                            || from_key == core.public_key
+                            || !core.is_key_allowed(&from_key)
+                        {
+                            continue;
+                        }
+                        let Ok(msg) = serde_json::from_slice::<PexMsg>(&raw) else {
+                            continue;
+                        };
+                        let now_inst = Instant::now();
+                        let now_u = now_unix();
+                        match msg {
+                            PexMsg::Req { max } => {
+                                if pex_last_req_from
+                                    .get(&from_key)
+                                    .map_or(false, |t| now_inst.duration_since(*t) < PEX_REQ_COOLDOWN)
+                                {
+                                    continue;
+                                }
+                                if pex_last_req_from.len() > 256 {
+                                    pex_last_req_from
+                                        .retain(|_, t| now_inst.duration_since(*t) < PEX_REQ_COOLDOWN);
+                                }
+                                pex_last_req_from.insert(from_key, now_inst);
+
+                                let want = (max as usize).clamp(1, PEX_MAX_RESPONSE);
+                                let mut out = Vec::new();
+                                if settings.advertise_public_peer {
+                                    let busy =
+                                        core.active_links.count_inbound().await >= PEX_BUSY_INBOUND_THRESHOLD;
+                                    if cached_self_pex_ts == 0
+                                        || busy != cached_self_pex_busy
+                                        || now_u.saturating_sub(cached_self_pex_ts) >= PEX_SELF_RESIGN_SECS
+                                    {
+                                        cached_self_pex = build_self_pex_announces(
+                                            &core.signing_key,
+                                            &core.public_key,
+                                            &settings.public_peer_uris,
+                                            &settings.listen_addrs,
+                                            now_u,
+                                            busy,
+                                        );
+                                        cached_self_pex_ts = now_u;
+                                        cached_self_pex_busy = busy;
+                                    }
+                                    for a in &cached_self_pex {
+                                        if out.len() >= want {
+                                            break;
+                                        }
+                                        out.push(a.clone());
+                                    }
+                                }
+                                let rem = want.saturating_sub(out.len());
+                                if rem > 0 {
+                                    out.extend(pick_pex_relay(&db, &from_key, now_u, rem));
+                                }
+                                if !out.is_empty() {
+                                    if let Ok(bytes) = serde_json::to_vec(&PexMsg::Res { peers: out }) {
+                                        let _ = core.proto_handler().send_pex_message(from_key, bytes).await;
+                                    }
+                                }
+                            }
+                            PexMsg::Res { peers } => {
+                                if !settings.enabled {
+                                    continue;
+                                }
+                                if pex_last_res_from
+                                    .get(&from_key)
+                                    .map_or(false, |t| now_inst.duration_since(*t) < PEX_RES_COOLDOWN)
+                                {
+                                    continue;
+                                }
+                                if pex_last_res_from.len() > 256 {
+                                    pex_last_res_from
+                                        .retain(|_, t| now_inst.duration_since(*t) < PEX_RES_COOLDOWN);
+                                }
+                                pex_last_res_from.insert(from_key, now_inst);
+
+                                let self_key_hex = hex::encode(core.public_key);
+                                let mut accepted = 0usize;
+                                for ann in peers.into_iter().take(PEX_MAX_RESPONSE) {
+                                    if !verify_pex_announce(&ann, now_u) {
+                                        continue;
+                                    }
+                                    if ann.pubkey.eq_ignore_ascii_case(&self_key_hex) {
+                                        continue;
+                                    }
+                                    if db.merge_pex(&ann, now_u) {
+                                        db_dirty = true;
+                                        accepted += 1;
+                                    }
+                                }
+                                if accepted > 0 {
+                                    dlog.write(&format!(
+                                        "ev=pex_rx from={} added={}",
+                                        hex::encode(&from_key[..4]),
+                                        accepted
+                                    ));
+                                }
+                            }
+                        }
                     }
                     ev = peer_events.recv(), if events_open => {
                         match ev {
@@ -1336,6 +1567,53 @@ async fn supervisor_loop(
             }
         }
 
+        // Periodic in-band Peer Exchange (PEX) request to one peer or active session.
+        if !in_grace
+            && !offline
+            && last_pex_query.map_or(true, |t| now_inst.duration_since(t) >= PEX_QUERY_INTERVAL)
+        {
+            let mut candidates: Vec<[u8; 32]> = Vec::new();
+            for p in &peers_snap {
+                if p.up && p.key != [0u8; 32] && p.key != core.public_key {
+                    candidates.push(p.key);
+                }
+            }
+            for s in core.get_sessions().await {
+                if s.key != core.public_key && !candidates.contains(&s.key) {
+                    candidates.push(s.key);
+                }
+            }
+            candidates.retain(|k| {
+                pex_last_queried
+                    .get(k)
+                    .map_or(true, |t| now_inst.duration_since(*t) >= PEX_QUERY_INTERVAL)
+            });
+            let target = {
+                use rand::seq::SliceRandom;
+                candidates.choose(&mut rand::thread_rng()).copied()
+            };
+            if let Some(target) = target {
+                if let Ok(bytes) =
+                    serde_json::to_vec(&PexMsg::Req { max: PEX_MAX_RESPONSE as u8 })
+                {
+                    if core
+                        .proto_handler()
+                        .send_pex_message(target, bytes)
+                        .await
+                        .is_ok()
+                    {
+                        last_pex_query = Some(now_inst);
+                        if pex_last_queried.len() > 256 {
+                            pex_last_queried.retain(|_, t| {
+                                now_inst.duration_since(*t) < PEX_QUERY_INTERVAL
+                            });
+                        }
+                        pex_last_queried.insert(target, now_inst);
+                    }
+                }
+            }
+        }
+
         // Periodic compact summary for analysis.
         if last_summary.elapsed() >= SUMMARY_INTERVAL {
             last_summary = now_inst;
@@ -1396,6 +1674,7 @@ async fn supervisor_loop(
         }
     }
 
+    core.proto_handler().set_pex_tx(None).await;
     dlog.write(&format!(
         "ev=stop auto={} db={}",
         active_auto.len(),
@@ -1412,6 +1691,272 @@ fn is_meaningfully_faster(new_rtt_ms: f64, old_rtt_ms: f64) -> bool {
 
 fn is_rtt_much_worse_than_tcp(real_rtt_ms: f64, tcp_rtt_ms: f64) -> bool {
     real_rtt_ms > tcp_rtt_ms * 3.0 && real_rtt_ms - tcp_rtt_ms >= LATENCY_OPT_MIN_DIFF_MS
+}
+
+// ---------------------------------------------------------------------------
+// Signed in-band Peer Exchange (PEX) helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PexAnnounce {
+    uri: String,
+    pubkey: String,
+    ts: u64,
+    #[serde(default)]
+    busy: bool,
+    sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum PexMsg {
+    Req { max: u8 },
+    Res { peers: Vec<PexAnnounce> },
+}
+
+fn pex_sign_bytes(pubkey: &[u8; 32], ts: u64, busy: bool, uri: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PEX_SIGN_DOMAIN.len() + 32 + 8 + 1 + uri.len());
+    out.extend_from_slice(PEX_SIGN_DOMAIN);
+    out.extend_from_slice(pubkey);
+    out.extend_from_slice(&ts.to_be_bytes());
+    out.push(if busy { 1 } else { 0 });
+    out.extend_from_slice(uri.as_bytes());
+    out
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_unspecified()
+                && !cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let o = v6.octets();
+            let ula = (s[0] & 0xFE00) == 0xFC00;
+            let link_local = (s[0] & 0xFFC0) == 0xFE80;
+            let ygg = o[0] == 0x02 || o[0] == 0x03;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !ula
+                && !link_local
+                && !ygg
+        }
+    }
+}
+
+fn is_public_routable_uri(uri: &str) -> bool {
+    if !is_auto_eligible(uri) {
+        return false;
+    }
+    let Ok(url) = Url::parse(uri) else {
+        return false;
+    };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn with_pinned_key(uri: &str, pubkey_hex: &str) -> String {
+    if uri_has_pinned_key(uri) {
+        return uri.to_string();
+    }
+    if uri.contains('?') {
+        format!("{}&key={}", uri, pubkey_hex)
+    } else {
+        format!("{}?key={}", uri, pubkey_hex)
+    }
+}
+
+fn uri_pinned_key_matches(uri: &str, expected_hex: &str) -> bool {
+    Url::parse(uri).ok().map_or(false, |u| {
+        let mut found = false;
+        for (k, v) in u.query_pairs() {
+            if k == "key" {
+                if !v.eq_ignore_ascii_case(expected_hex) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    })
+}
+
+fn sign_pex_announce(
+    signing_key: &ed25519_dalek::SigningKey,
+    pubkey: &[u8; 32],
+    uri: &str,
+    ts: u64,
+    busy: bool,
+) -> PexAnnounce {
+    use ed25519_dalek::Signer;
+    let pubkey_hex = hex::encode(pubkey);
+    let pinned_uri = with_pinned_key(uri, &pubkey_hex);
+    let msg = pex_sign_bytes(pubkey, ts, busy, &pinned_uri);
+    let sig = signing_key.sign(&msg);
+    PexAnnounce {
+        uri: pinned_uri,
+        pubkey: pubkey_hex,
+        ts,
+        busy,
+        sig: hex::encode(sig.to_bytes()),
+    }
+}
+
+fn verify_pex_announce(ann: &PexAnnounce, now: u64) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    if ann.ts == 0 || now.saturating_sub(ann.ts) > PEX_TTL_SECS || ann.ts > now.saturating_add(300) {
+        return false;
+    }
+    if !is_public_routable_uri(&ann.uri) {
+        return false;
+    }
+    let Ok(pk_vec) = hex::decode(&ann.pubkey) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    if !ironwood::is_public_key_valid(&pk_arr) {
+        return false;
+    }
+    if !uri_pinned_key_matches(&ann.uri, &ann.pubkey) {
+        return false;
+    }
+    let Ok(sig_vec) = hex::decode(&ann.sig) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+    let msg = pex_sign_bytes(&pk_arr, ann.ts, ann.busy, &ann.uri);
+    vk.verify(&msg, &sig).is_ok()
+}
+
+fn derive_advertised_uris(explicit: &[String], listen_addrs: &[String]) -> Vec<String> {
+    let source = if !explicit.is_empty() {
+        explicit
+    } else {
+        listen_addrs
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in source {
+        let trimmed = raw.trim();
+        if !is_public_routable_uri(trimmed) {
+            continue;
+        }
+        let ep = uri_endpoint_key(trimmed);
+        if seen.insert(ep) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn build_self_pex_announces(
+    signing_key: &ed25519_dalek::SigningKey,
+    pubkey: &[u8; 32],
+    explicit: &[String],
+    listen_addrs: &[String],
+    ts: u64,
+    busy: bool,
+) -> Vec<PexAnnounce> {
+    let pubkey_hex = hex::encode(pubkey);
+    let mut valid_explicit = Vec::new();
+    for raw in explicit {
+        let trimmed = raw.trim();
+        if !is_public_routable_uri(trimmed) {
+            tracing::warn!(
+                "auto_peers: ignoring non-public/invalid public_peer_uris entry '{}'",
+                trimmed
+            );
+            continue;
+        }
+        if uri_has_pinned_key(trimmed) && !uri_pinned_key_matches(trimmed, &pubkey_hex) {
+            tracing::warn!(
+                "auto_peers: ignoring public_peer_uris entry '{}' with mismatched key=",
+                trimmed
+            );
+            continue;
+        }
+        valid_explicit.push(trimmed.to_string());
+    }
+
+    let uris = if !explicit.is_empty() {
+        derive_advertised_uris(&valid_explicit, &[])
+    } else {
+        derive_advertised_uris(&[], listen_addrs)
+    };
+    if uris.is_empty() {
+        tracing::warn!(
+            "auto_peers: advertise_public_peer = true, but no valid public URIs found \
+             (set public_peer_uris or use a public non-zero port in listen)"
+        );
+    }
+
+    uris.into_iter()
+        .take(4)
+        .map(|uri| sign_pex_announce(signing_key, pubkey, &uri, ts, busy))
+        .collect()
+}
+
+fn pick_pex_relay(db: &PeerDb, exclude_key: &[u8; 32], now: u64, limit: usize) -> Vec<PexAnnounce> {
+    let exclude_hex = hex::encode(exclude_key);
+    let mut eligible: Vec<PexAnnounce> = db
+        .entries
+        .iter()
+        .filter(|(_, rec)| {
+            !rec.pex_sig.is_empty()
+                && !rec.pex_pubkey.is_empty()
+                && !rec.pex_pubkey.eq_ignore_ascii_case(&exclude_hex)
+                && !rec.is_cooled(now)
+                && rec.last_rtt_ms.is_some()
+                && rec.last_ok_unix > 0
+                && now.saturating_sub(rec.last_ok_unix) <= PEX_RELAY_FRESH_SECS
+                && now.saturating_sub(rec.pex_ts) <= PEX_TTL_SECS
+        })
+        .map(|(uri, rec)| PexAnnounce {
+            uri: uri.clone(),
+            pubkey: rec.pex_pubkey.clone(),
+            ts: rec.pex_ts,
+            busy: false,
+            sig: rec.pex_sig.clone(),
+        })
+        .collect();
+
+    use rand::seq::SliceRandom;
+    eligible.shuffle(&mut rand::thread_rng());
+    eligible.truncate(limit);
+    eligible
 }
 
 /// Exclude `quic://` (cannot measure UDP RTT cheaply without a QUIC handshake),
@@ -2213,5 +2758,130 @@ mod tests {
         assert!(is_rtt_much_worse_than_tcp(120.0, 1.0));
         assert!(!is_rtt_much_worse_than_tcp(10.0, 1.0)); // diff < 20ms
         assert!(!is_rtt_much_worse_than_tcp(60.0, 40.0)); // <= 3x
+    }
+
+    #[test]
+    fn pex_sign_and_verify_roundtrip() {
+        let sk = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let pk = sk.verifying_key().to_bytes();
+        let now = now_unix();
+        let ann = sign_pex_announce(&sk, &pk, "tls://1.1.1.1:443", now, false);
+        assert!(verify_pex_announce(&ann, now));
+        assert!(ann.uri.contains("?key="));
+
+        let mut tampered_busy = ann.clone();
+        tampered_busy.busy = true;
+        assert!(!verify_pex_announce(&tampered_busy, now));
+
+        let mut tampered_uri = ann.clone();
+        tampered_uri.uri = format!("tls://1.0.0.1:443?key={}", ann.pubkey);
+        assert!(!verify_pex_announce(&tampered_uri, now));
+
+        let mut expired = ann.clone();
+        expired.ts = now.saturating_sub(PEX_TTL_SECS + 10);
+        assert!(!verify_pex_announce(&expired, now));
+
+        let wrong_key_uri = sign_pex_announce(
+            &sk,
+            &pk,
+            &format!("tls://1.1.1.1:443?key={}", "00".repeat(32)),
+            now,
+            false,
+        );
+        assert!(!verify_pex_announce(&wrong_key_uri, now));
+    }
+
+    #[test]
+    fn public_routable_uri_filters_private_and_zero_port() {
+        assert!(is_public_routable_uri("tls://1.1.1.1:443"));
+        assert!(is_public_routable_uri("tls://peer.example.com:8443"));
+        assert!(!is_public_routable_uri("tls://198.51.100.10:443"));
+        assert!(!is_public_routable_uri("tcp://0.0.0.0:0"));
+        assert!(!is_public_routable_uri("tcp://[::]:0"));
+        assert!(!is_public_routable_uri("tls://192.168.1.10:443"));
+        assert!(!is_public_routable_uri("tls://10.0.0.1:443"));
+        assert!(!is_public_routable_uri("tls://100.64.0.1:443"));
+        assert!(!is_public_routable_uri("tls://[fe80::1]:443"));
+        assert!(!is_public_routable_uri("tls://[fd00::1]:443"));
+        assert!(!is_public_routable_uri("tls://[200::1]:443"));
+        assert!(!is_public_routable_uri("tls://localhost:443"));
+        assert!(!is_public_routable_uri("quic://1.1.1.1:443"));
+    }
+
+    #[test]
+    fn pex_prune_caps_entries_without_touching_site_peers() {
+        let now = 1_700_000_000u64;
+        let mut db = PeerDb::default();
+        for i in 0..5 {
+            db.entries.insert(
+                format!("tls://203.0.113.{}:443", i + 1),
+                PeerRecord {
+                    last_seen_unix: now,
+                    from_pex: false,
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0..(PEX_MAX_ENTRIES + 30) {
+            db.entries.insert(
+                format!("tls://198.51.100.{}:{}", (i % 250) + 1, 10000 + i),
+                PeerRecord {
+                    last_seen_unix: now,
+                    from_pex: true,
+                    last_rtt_ms: Some(10.0 + i as f64),
+                    last_ok_unix: if i < 10 { now } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        db.prune(now);
+        let pex_left = db.entries.values().filter(|r| r.from_pex).count();
+        let site_left = db.entries.values().filter(|r| !r.from_pex).count();
+        assert_eq!(pex_left, PEX_MAX_ENTRIES);
+        assert_eq!(site_left, 5);
+    }
+
+    #[test]
+    fn advertise_disabled_with_privacy_or_closed_network() {
+        let mut cfg = Config::default();
+        cfg.advertise_public_peer = true;
+        assert!(AutoPeersSettings::from_config(&cfg, vec![], None).advertise_public_peer);
+        cfg.node_info_privacy = true;
+        assert!(!AutoPeersSettings::from_config(&cfg, vec![], None).advertise_public_peer);
+        cfg.node_info_privacy = false;
+        cfg.group_password = "secret".to_string();
+        assert!(!AutoPeersSettings::from_config(&cfg, vec![], None).advertise_public_peer);
+        cfg.group_password.clear();
+        cfg.allowed_public_keys.push("00".repeat(32));
+        assert!(!AutoPeersSettings::from_config(&cfg, vec![], None).advertise_public_peer);
+    }
+
+    #[test]
+    fn derive_advertised_uris_prefers_explicit() {
+        let explicit = vec!["tls://public.example.com:443".to_string()];
+        let listen = vec!["tls://1.1.1.1:8443".to_string()];
+        assert_eq!(derive_advertised_uris(&explicit, &listen), explicit);
+        assert_eq!(derive_advertised_uris(&[], &listen), listen);
+        assert!(derive_advertised_uris(&[], &["tcp://0.0.0.0:0".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn build_self_pex_filters_mismatched_key_and_does_not_fallback_to_listen() {
+        let sk = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let pk = sk.verifying_key().to_bytes();
+        let bad_explicit = vec![
+            "tls://192.168.1.10:443".to_string(),
+            format!("tls://1.1.1.1:443?key={}", "00".repeat(32)),
+        ];
+        let listen = vec!["tls://1.1.1.1:8443".to_string()];
+        assert!(build_self_pex_announces(&sk, &pk, &bad_explicit, &listen, now_unix(), false).is_empty());
+
+        let mixed = vec![
+            "tls://192.168.1.10:443".to_string(),
+            "tls://public.example.com:443".to_string(),
+        ];
+        let out = build_self_pex_announces(&sk, &pk, &mixed, &listen, now_unix(), false);
+        assert_eq!(out.len(), 1);
+        assert!(verify_pex_announce(&out[0], now_unix()));
     }
 }

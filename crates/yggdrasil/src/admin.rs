@@ -12,8 +12,13 @@ const LOG_RING_CAPACITY: usize = 500;
 const LOG_BROADCAST_CAPACITY: usize = 256;
 const DEFAULT_LOG_LINES: usize = 50;
 
+struct LogHubState {
+    ring: VecDeque<String>,
+    dropped: usize,
+}
+
 struct LogHub {
-    ring: std::sync::Mutex<VecDeque<String>>,
+    state: std::sync::Mutex<LogHubState>,
     tx: broadcast::Sender<String>,
 }
 
@@ -21,43 +26,73 @@ impl LogHub {
     fn new() -> Self {
         let (tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
         Self {
-            ring: std::sync::Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)),
+            state: std::sync::Mutex::new(LogHubState {
+                ring: VecDeque::with_capacity(LOG_RING_CAPACITY),
+                dropped: 0,
+            }),
             tx,
         }
     }
 
     fn record(&self, line: &str) {
         let line = line.to_string();
-        if let Ok(mut ring) = self.ring.lock() {
-            if ring.len() >= LOG_RING_CAPACITY {
-                ring.pop_front();
+        if let Ok(mut st) = self.state.lock() {
+            if st.ring.len() >= LOG_RING_CAPACITY {
+                st.ring.pop_front();
+                st.dropped = st.dropped.saturating_add(1);
             }
-            ring.push_back(line.clone());
+            st.ring.push_back(line.clone());
             // Send under the lock so snapshot_and_subscribe never misses or duplicates a line.
             let _ = self.tx.send(line);
         }
     }
 
     fn snapshot(&self, max_lines: usize) -> Vec<String> {
-        let Ok(ring) = self.ring.lock() else {
-            return Vec::new();
+        self.snapshot_with_dropped(max_lines).0
+    }
+
+    fn snapshot_with_dropped(&self, max_lines: usize) -> (Vec<String>, usize) {
+        let Ok(st) = self.state.lock() else {
+            return (Vec::new(), 0);
         };
-        let skip = ring.len().saturating_sub(max_lines);
-        ring.iter().skip(skip).cloned().collect()
+        let skip = st.ring.len().saturating_sub(max_lines);
+        let lines = st.ring.iter().skip(skip).cloned().collect();
+        (lines, st.dropped.saturating_add(skip))
     }
 
     fn snapshot_and_subscribe(
         &self,
         max_lines: usize,
     ) -> (Vec<String>, broadcast::Receiver<String>) {
-        let Ok(ring) = self.ring.lock() else {
+        let Ok(st) = self.state.lock() else {
             return (Vec::new(), self.tx.subscribe());
         };
-        let skip = ring.len().saturating_sub(max_lines);
-        let lines = ring.iter().skip(skip).cloned().collect();
+        let skip = st.ring.len().saturating_sub(max_lines);
+        let lines = st.ring.iter().skip(skip).cloned().collect();
         let rx = self.tx.subscribe();
         (lines, rx)
     }
+}
+
+fn redact_uri_password(uri: &str) -> String {
+    let mut out = uri.to_string();
+    let mut start = 0;
+    while let Some(pos) = out[start..].find("password=") {
+        let abs = start + pos;
+        let is_param = abs > 0 && matches!(out.as_bytes()[abs - 1], b'?' | b'&');
+        if !is_param {
+            start = abs + "password=".len();
+            continue;
+        }
+        let val_start = abs + "password=".len();
+        let val_end = out[val_start..]
+            .find('&')
+            .map(|i| val_start + i)
+            .unwrap_or(out.len());
+        out.replace_range(val_start..val_end, "***");
+        start = val_start + 3;
+    }
+    out
 }
 
 fn log_hub() -> &'static LogHub {
@@ -322,7 +357,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "update", "getdebug", "dump", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "update", "getdebug", "dump", "dumplogs", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
         })),
 
         "getlogs" => {
@@ -589,6 +624,118 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
             }))
         }
 
+        "dumplogs" => {
+            let ts_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let routing_entries = core.routing_entries().await;
+            let coordinates = core.tree_coordinates().await;
+            let (tun_enabled, tun_name, tun_mtu) = core.get_tun_status();
+            let snap = core.get_debug_snapshot().await;
+            let peers = core.get_peers().await;
+            let sessions = core.get_sessions().await;
+            let cfg = core.config.load();
+            let (logs, logs_dropped) = log_hub().snapshot_with_dropped(LOG_RING_CAPACITY);
+
+            let peers_json: Vec<serde_json::Value> = peers
+                .iter()
+                .map(|p| {
+                    let (address, key) = if p.up {
+                        (addr_for_key(&p.key).to_string(), hex::encode(p.key))
+                    } else {
+                        ("-".to_string(), "-".to_string())
+                    };
+                    serde_json::json!({
+                        "uri": redact_uri_password(&p.uri),
+                        "up": p.up,
+                        "inbound": p.inbound,
+                        "key": key,
+                        "address": address,
+                        "priority": p.priority,
+                        "cost": p.cost,
+                        "latency": p.latency_ms,
+                        "bytes_recvd": p.rx_bytes,
+                        "bytes_sent": p.tx_bytes,
+                        "rx_rate": p.rx_rate,
+                        "tx_rate": p.tx_rate,
+                        "uptime": p.uptime_secs,
+                        "last_error": p.last_error,
+                    })
+                })
+                .collect();
+
+            let sessions_json: Vec<serde_json::Value> = sessions
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "key": hex::encode(s.key),
+                        "address": addr_for_key(&s.key).to_string(),
+                        "bytes_sent": s.bytes_sent,
+                        "bytes_recvd": s.bytes_recvd,
+                        "uptime": s.uptime_seconds,
+                    })
+                })
+                .collect();
+
+            let pending_lookups: Vec<serde_json::Value> = snap
+                .pending_lookups
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "dest": p.dest_key.map(|k| addr_for_key(&k).to_string()),
+                        "age_secs": p.age_secs,
+                        "sent": p.sent,
+                        "multicast_count": p.multicast_count,
+                    })
+                })
+                .collect();
+
+            Ok(serde_json::json!({
+                "timestamp_unix": ts_unix,
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "self": {
+                    "key": hex::encode(core.public_key()),
+                    "address": core.address().to_string(),
+                    "subnet": core.subnet().to_string(),
+                    "coordinates": coordinates,
+                    "routing_entries": routing_entries,
+                },
+                "tun": {
+                    "enabled": tun_enabled,
+                    "name": tun_name,
+                    "mtu": tun_mtu,
+                },
+                "config": {
+                    "if_name": cfg.if_name,
+                    "if_mtu": cfg.if_mtu,
+                    "auto_peers": cfg.auto_peers,
+                    "auto_peers_count": cfg.auto_peers_count,
+                    "advertise_public_peer": cfg.advertise_public_peer,
+                    "jumper": cfg.jumper,
+                    "firewall_enable": cfg.firewall.enable,
+                    "node_info_privacy": cfg.node_info_privacy,
+                    "auto_update": cfg.auto_update,
+                },
+                "debug": {
+                    "tree_node_count": snap.tree_node_count,
+                    "routing_peer_count": snap.routing_peer_count,
+                    "tree_root": hex::encode(snap.tree_root),
+                    "path_cache_count": snap.path_cache_count,
+                    "broken_path_count": snap.broken_path_count,
+                    "unresponded_peers": snap.unresponded_peers,
+                    "delivery_queue_bytes": snap.delivery_queue_bytes,
+                    "pending_lookups": pending_lookups,
+                },
+                "peers": peers_json,
+                "sessions": sessions_json,
+                "logs_dropped": logs_dropped,
+                "logs": logs,
+            }))
+        }
+
         "getlookup" => {
             let key_str = req
                 .arguments
@@ -764,4 +911,25 @@ async fn write_response(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: &Adm
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_uri_password_masks_only_password() {
+        assert_eq!(
+            redact_uri_password("tls://host:443?password=secret&key=abcd"),
+            "tls://host:443?password=***&key=abcd"
+        );
+        assert_eq!(
+            redact_uri_password("tcp://host:1234?key=abcd&password=s3cr3t"),
+            "tcp://host:1234?key=abcd&password=***"
+        );
+        assert_eq!(
+            redact_uri_password("tls://host:443?key=abcd"),
+            "tls://host:443?key=abcd"
+        );
+    }
 }

@@ -154,6 +154,16 @@ pub struct Config {
     /// STUN servers used by the built-in jumper.
     #[serde(default = "default_jumper_stun_servers")]
     pub jumper_stun_servers: Vec<String>,
+
+    /// Opt-in: announce this node as a voluntary public peer via in-band Peer Exchange (PEX).
+    /// Automatically disabled when `node_info_privacy`, `group_password`, or `allowed_public_keys` is set.
+    #[serde(default)]
+    pub advertise_public_peer: bool,
+
+    /// Explicit external peer URIs to advertise when `advertise_public_peer = true`.
+    /// When empty, publicly routable entries with non-zero ports are derived from `listen`.
+    #[serde(default)]
+    pub public_peer_uris: Vec<String>,
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -333,6 +343,8 @@ impl Default for Config {
             auto_update: default_auto_update(),
             jumper: true,
             jumper_stun_servers: default_jumper_stun_servers(),
+            advertise_public_peer: false,
+            public_peer_uris: Vec::new(),
         }
     }
 }
@@ -1047,6 +1059,11 @@ impl Config {
         for addr in &self.listen {
             crate::links::validate_link_uri(addr, true)
                 .map_err(|e| format!("invalid listen '{}': {}", addr, e))?;
+        }
+
+        for uri in &self.public_peer_uris {
+            crate::links::validate_link_uri(uri, false)
+                .map_err(|e| format!("invalid public_peer_uris entry '{}': {}", uri, e))?;
         }
 
         self.allowed_keys_strict()?;

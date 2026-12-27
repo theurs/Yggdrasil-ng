@@ -77,8 +77,22 @@ pub async fn run_ctl(
 
     let resp: serde_json::Value = serde_json::from_str(line.trim())?;
 
+    let is_dumplogs = command.eq_ignore_ascii_case("dumplogs");
+    let out_file = arguments
+        .get("file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+
     if json_output {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        let text = serde_json::to_string_pretty(&resp)?;
+        if is_dumplogs {
+            if let Some(path) = out_file {
+                write_text_file(path, &text)?;
+                println!("Diagnostic dump saved to {} ({} bytes).", path, text.len());
+                return Ok(());
+            }
+        }
+        println!("{}", text);
         return Ok(());
     }
 
@@ -255,6 +269,16 @@ pub async fn run_ctl(
                 println!("{}", msg);
             } else {
                 println!("{}", serde_json::to_string_pretty(response)?);
+            }
+        }
+
+        "dumplogs" => {
+            let report = format_dumplogs(response);
+            if let Some(path) = out_file {
+                write_text_file(path, &report)?;
+                println!("Diagnostic dump saved to {} ({} bytes).", path, report.len());
+            } else {
+                print!("{}", report);
             }
         }
 
@@ -990,6 +1014,176 @@ fn json_u64(obj: &serde_json::Value, key: &str) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+fn write_text_file(path: &str, content: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, content.as_bytes())?;
+    Ok(())
+}
+
+fn format_dumplogs(r: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let s = &r["self"];
+    let t = &r["tun"];
+    let c = &r["config"];
+    let d = &r["debug"];
+
+    let _ = writeln!(
+        out,
+        "=== Yggdrasil-ng Diagnostic Dump (v{}, {}/{}, ts={}) ===",
+        json_str(r, "version"),
+        json_str(r, "os"),
+        json_str(r, "arch"),
+        json_u64(r, "timestamp_unix"),
+    );
+    let _ = writeln!(out, "Address:   {}", json_str(s, "address"));
+    let _ = writeln!(out, "Subnet:    {}", json_str(s, "subnet"));
+    let _ = writeln!(out, "Key:       {}", json_str(s, "key"));
+    let _ = writeln!(
+        out,
+        "Coords:    {}  (routing_entries={})",
+        s.get("coordinates").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+        json_u64(s, "routing_entries"),
+    );
+    let tun_enabled = t.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let _ = writeln!(
+        out,
+        "TUN:       {}",
+        if tun_enabled {
+            format!("{} (MTU {})", json_str(t, "name"), json_u64(t, "mtu"))
+        } else {
+            "disabled".into()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Config:    if_name={} if_mtu={} auto_peers={} (count={}) adv_pex={} jumper={} fw={} privacy={} auto_update={}",
+        json_str(c, "if_name"),
+        json_u64(c, "if_mtu"),
+        c.get("auto_peers").and_then(|v| v.as_bool()).unwrap_or(false),
+        json_u64(c, "auto_peers_count"),
+        c.get("advertise_public_peer").and_then(|v| v.as_bool()).unwrap_or(false),
+        c.get("jumper").and_then(|v| v.as_bool()).unwrap_or(false),
+        c.get("firewall_enable").and_then(|v| v.as_bool()).unwrap_or(false),
+        c.get("node_info_privacy").and_then(|v| v.as_bool()).unwrap_or(false),
+        json_str(c, "auto_update"),
+    );
+    let _ = writeln!(
+        out,
+        "Debug:     tree_nodes={} routing_peers={} paths={} broken={} unresponded={} rx_q={}B root={}",
+        json_u64(d, "tree_node_count"),
+        json_u64(d, "routing_peer_count"),
+        json_u64(d, "path_cache_count"),
+        json_u64(d, "broken_path_count"),
+        json_u64(d, "unresponded_peers"),
+        json_u64(d, "delivery_queue_bytes"),
+        json_str(d, "tree_root"),
+    );
+
+    if let Some(lookups) = d.get("pending_lookups").and_then(|v| v.as_array()) {
+        if !lookups.is_empty() {
+            let _ = writeln!(out, "Pending lookups ({}):", lookups.len());
+            for lk in lookups {
+                let _ = writeln!(
+                    out,
+                    "  dest={} age={:.1}s sent={} mcast={}",
+                    json_str(lk, "dest"),
+                    lk.get("age_secs").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    lk.get("sent").and_then(|v| v.as_bool()).unwrap_or(false),
+                    json_u64(lk, "multicast_count"),
+                );
+            }
+        }
+    }
+
+    let peers = r.get("peers").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let _ = writeln!(out, "\n=== Peers ({}) ===", peers.len());
+    if peers.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        let header = ["URI", "State", "Dir", "IP", "Ping", "Cost", "Uptime", "RX", "TX", "Rate(R/T)", "Error"];
+        let rows: Vec<Vec<String>> = peers
+            .iter()
+            .map(|p| {
+                let up = p.get("up").and_then(|v| v.as_bool()).unwrap_or(false);
+                let inbound = p.get("inbound").and_then(|v| v.as_bool()).unwrap_or(false);
+                let lat = p
+                    .get("latency")
+                    .and_then(|v| v.as_f64())
+                    .map(|ms| if ms > 0.0 { format!("{:.1}ms", ms) } else { "-".into() })
+                    .unwrap_or_else(|| "-".into());
+                let cost = p
+                    .get("cost")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| if c > 0 { c.to_string() } else { "-".into() })
+                    .unwrap_or_else(|| "-".into());
+                let rx_r = p.get("rx_rate").and_then(|v| v.as_u64()).unwrap_or(0);
+                let tx_r = p.get("tx_rate").and_then(|v| v.as_u64()).unwrap_or(0);
+                let rate = if rx_r > 0 || tx_r > 0 {
+                    format!("{}/{}", format_bytes(rx_r), format_bytes(tx_r))
+                } else {
+                    "-".into()
+                };
+                let err = json_str(p, "last_error");
+                vec![
+                    json_str(p, "uri"),
+                    if up { "Up" } else { "Down" }.into(),
+                    if inbound { "In" } else { "Out" }.into(),
+                    json_str(p, "address"),
+                    lat,
+                    cost,
+                    if up {
+                        p.get("uptime").and_then(|v| v.as_f64()).map(format_uptime).unwrap_or_else(|| "-".into())
+                    } else {
+                        "-".into()
+                    },
+                    format_bytes(p.get("bytes_recvd").and_then(|v| v.as_u64()).unwrap_or(0)),
+                    format_bytes(p.get("bytes_sent").and_then(|v| v.as_u64()).unwrap_or(0)),
+                    rate,
+                    if err.is_empty() { "-".into() } else { err },
+                ]
+            })
+            .collect();
+        for line in format_table(&header, &rows, None, None) {
+            let _ = writeln!(out, "{}", line);
+        }
+    }
+
+    let sessions = r.get("sessions").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let _ = writeln!(out, "\n=== Sessions ({}) ===", sessions.len());
+    if sessions.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        let header = ["Key", "IP Address", "Uptime", "RX", "TX"];
+        for line in format_table(&header, &session_rows(sessions), None, None) {
+            let _ = writeln!(out, "{}", line);
+        }
+    }
+
+    let logs = r.get("logs").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let dropped = r.get("logs_dropped").and_then(|v| v.as_u64()).unwrap_or(0);
+    if dropped > 0 {
+        let _ = writeln!(
+            out,
+            "\n=== Logs since restart ({} lines, {} older dropped) ===",
+            logs.len(),
+            dropped
+        );
+    } else {
+        let _ = writeln!(out, "\n=== Logs since restart ({} lines) ===", logs.len());
+    }
+    for line in logs {
+        if let Some(s) = line.as_str() {
+            let _ = writeln!(out, "{}", s);
+        }
+    }
+    out
+}
+
 fn print_kv(obj: &serde_json::Value, fields: &[(&str, &str)]) {
     let max_label = fields.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
     for (label, key) in fields {
@@ -1114,6 +1308,54 @@ mod tests {
     fn fit_line_clamps_narrow_terminal() {
         assert_eq!(fit_line("abcdef", 4), "abc…");
         assert_eq!(fit_line("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn format_dumplogs_includes_state_and_logs() {
+        let sample = serde_json::json!({
+            "timestamp_unix": 1700000000u64,
+            "version": "0.4.23",
+            "os": "linux",
+            "arch": "x86_64",
+            "self": {
+                "key": "abcd",
+                "address": "200::1",
+                "subnet": "300::/64",
+                "coordinates": [1, 2],
+                "routing_entries": 10
+            },
+            "tun": { "enabled": true, "name": "ygg0", "mtu": 65535 },
+            "config": {
+                "if_name": "auto",
+                "if_mtu": 65535,
+                "auto_peers": true,
+                "auto_peers_count": 3,
+                "advertise_public_peer": false,
+                "jumper": true,
+                "firewall_enable": true,
+                "node_info_privacy": false,
+                "auto_update": "7d"
+            },
+            "debug": {
+                "tree_node_count": 10,
+                "routing_peer_count": 2,
+                "tree_root": "0000",
+                "path_cache_count": 1,
+                "broken_path_count": 0,
+                "unresponded_peers": 0,
+                "delivery_queue_bytes": 0,
+                "pending_lookups": []
+            },
+            "peers": [],
+            "sessions": [],
+            "logs_dropped": 5,
+            "logs": ["INFO started", "INFO connected"]
+        });
+        let text = format_dumplogs(&sample);
+        assert!(text.contains("v0.4.23"));
+        assert!(text.contains("200::1"));
+        assert!(text.contains("5 older dropped"));
+        assert!(text.contains("INFO connected"));
     }
 }
 

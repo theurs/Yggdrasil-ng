@@ -89,6 +89,17 @@ auto_peers_count = 3
 # using log_max_bytes). Empty = disabled (default).
 # auto_peers_debug_log = ""
 
+# Opt-in: announce this node to other Yggdrasil-ng nodes as a voluntary public
+# peer via encrypted in-band Peer Exchange (PEX). Disabled by default.
+# Automatically disabled if `node_info_privacy`, `group_password`, or
+# `allowed_public_keys` is set.
+# advertise_public_peer = false
+
+# Optional explicit external URIs to advertise when `advertise_public_peer = true`
+# (useful behind port forwarding or with a domain name). When empty, public
+# non-zero-port addresses from `listen` are used automatically.
+# public_peer_uris = []
+
 # Automatically check GitHub Releases for signed updates and install them.
 # Accepts suffixes w/d/h/m/s (or seconds). Defaults to "7d" when omitted; set to "" or "0" to disable.
 auto_update = "7d"

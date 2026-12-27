@@ -1477,6 +1477,7 @@ fn print_ctl_commands() {
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
     println!("    dump [file=<PATH>] [sample_ms=<MS>]  (write CPU/state diagnostic JSON dump)");
+    println!("    dumplogs [file=<PATH>]  (print or save state snapshot + logs since last restart)");
     println!("  Peer management:");
     println!("    addPeer uri=<URI>, removePeer uri=<URI>");
     println!("  Remote queries:");
