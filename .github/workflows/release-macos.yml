@@ -12,6 +12,16 @@ on:
         description: "Existing tag to build (e.g. v0.4.21). Leave blank to use the latest tag."
         required: false
         default: ""
+      runner:
+        description: "Primary macOS runner (fallback tries macos-26 automatically)"
+        required: false
+        type: choice
+        default: "macos-15-intel"
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-26
+          - macos-15
 
 permissions:
   contents: write
@@ -42,7 +52,7 @@ jobs:
 
   build-pkg:
     needs: resolve-tag
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +63,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Refresh bundled public peers
         run: ./contrib/update-peers.sh || true
@@ -76,7 +89,89 @@ jobs:
 
           cp contrib/macos/io.github.yggdrasil-ng.plist pkgroot/Library/LaunchDaemons/
           chmod 0644 pkgroot/Library/LaunchDaemons/io.github.yggdrasil-ng.plist
-          cp contrib/macos/scripts/postinstall pkgscripts/postinstall
+          if [ -f contrib/macos/scripts/postinstall ]; then
+            tr -d '\r' < contrib/macos/scripts/postinstall > pkgscripts/postinstall
+          elif [ -f contrib/macos/postinstall.txt ]; then
+            tr -d '\r' < contrib/macos/postinstall.txt > pkgscripts/postinstall
+          else
+            echo "ERROR: postinstall script not found in contrib/macos/" >&2
+            exit 1
+          fi
+          chmod 0755 pkgscripts/postinstall
+
+      - name: Build .pkg installer
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' crates/yggdrasil/Cargo.toml | head -n1)"
+          OUT_PKG="yggdrasil-ng-${VERSION}-macos-universal.pkg"
+          pkgbuild \
+            --root pkgroot \
+            --scripts pkgscripts \
+            --identifier io.github.yggdrasil-ng \
+            --version "$VERSION" \
+            --install-location / \
+            "$OUT_PKG"
+
+      - name: Upload .pkg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yggdrasil-ng-pkg-macos
+          path: "*.pkg"
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: "*.pkg"
+
+  build-pkg-fallback:
+    needs: [resolve-tag, build-pkg]
+    if: ${{ !cancelled() && needs.build-pkg.result == 'failure' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Refresh bundled public peers
+        run: ./contrib/update-peers.sh || true
+
+      - name: Build universal binary (arm64 + x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin -p yggdrasil
+          cargo build --release --target x86_64-apple-darwin -p yggdrasil
+
+          mkdir -p pkgroot/usr/local/bin pkgroot/Library/LaunchDaemons pkgscripts
+          lipo -create \
+            target/aarch64-apple-darwin/release/yggdrasil \
+            target/x86_64-apple-darwin/release/yggdrasil \
+            -output pkgroot/usr/local/bin/yggdrasil
+          chmod 0755 pkgroot/usr/local/bin/yggdrasil
+          lipo -info pkgroot/usr/local/bin/yggdrasil
+          ./pkgroot/usr/local/bin/yggdrasil --version
+
+          cp contrib/macos/io.github.yggdrasil-ng.plist pkgroot/Library/LaunchDaemons/
+          chmod 0644 pkgroot/Library/LaunchDaemons/io.github.yggdrasil-ng.plist
+          if [ -f contrib/macos/scripts/postinstall ]; then
+            tr -d '\r' < contrib/macos/scripts/postinstall > pkgscripts/postinstall
+          elif [ -f contrib/macos/postinstall.txt ]; then
+            tr -d '\r' < contrib/macos/postinstall.txt > pkgscripts/postinstall
+          else
+            echo "ERROR: postinstall script not found in contrib/macos/" >&2
+            exit 1
+          fi
           chmod 0755 pkgscripts/postinstall
 
       - name: Build .pkg installer
@@ -105,7 +200,8 @@ jobs:
           files: "*.pkg"
 
   publish-manifest:
-    needs: [resolve-tag, build-pkg]
+    needs: [resolve-tag, build-pkg, build-pkg-fallback]
+    if: ${{ !cancelled() && (needs.build-pkg.result == 'success' || needs.build-pkg-fallback.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
