@@ -19,6 +19,7 @@ use crate::links::validate_link_uri;
 const DEFAULT_PEERS_TXT: &str = include_str!("default_peers.txt");
 
 const TICK_INTERVAL: Duration = Duration::from_secs(15);
+const STARTUP_DELAY: Duration = Duration::from_secs(5);
 const WALL_JUMP_THRESHOLD: Duration = Duration::from_secs(30);
 const WAKE_GRACE_PERIOD: Duration = Duration::from_secs(45);
 const OFFLINE_DROP_WINDOW: Duration = Duration::from_secs(45);
@@ -188,6 +189,14 @@ fn uri_has_pinned_key(uri: &str) -> bool {
     Url::parse(uri)
         .ok()
         .map_or(false, |u| u.query_pairs().any(|(k, _)| k == "key"))
+}
+
+fn uri_pinned_key(uri: &str) -> Option<String> {
+    Url::parse(uri).ok().and_then(|u| {
+        u.query_pairs()
+            .find(|(k, v)| k == "key" && !v.is_empty())
+            .map(|(_, v)| v.to_ascii_lowercase())
+    })
 }
 
 fn scheme_bonus_ms(uri: &str) -> f64 {
@@ -637,6 +646,7 @@ impl PeerDb {
 
 struct RuntimePeerState {
     was_up: bool,
+    ever_up: bool,
     down_since: Option<Instant>,
     up_since: Option<Instant>,
     disconnects: VecDeque<Instant>,
@@ -650,6 +660,7 @@ impl Default for RuntimePeerState {
     fn default() -> Self {
         Self {
             was_up: false,
+            ever_up: false,
             down_since: Some(Instant::now()),
             up_since: None,
             disconnects: VecDeque::new(),
@@ -936,6 +947,12 @@ async fn supervisor_loop(
             }
         } else {
             first_tick = false;
+            // Give manual peers a brief head start to connect and report their
+            // public keys before auto_peers fills slots or checks outage state.
+            tokio::select! {
+                _ = cancel.cancelled() => break 'outer,
+                _ = tokio::time::sleep(STARTUP_DELAY) => {}
+            }
         }
 
         if cancel.is_cancelled() {
@@ -1033,6 +1050,7 @@ async fn supervisor_loop(
             if is_up {
                 up_count += 1;
                 if !st.was_up {
+                    st.ever_up = true;
                     st.up_since = Some(now_inst);
                     st.down_since = None;
                     st.probe_fails = 0;
@@ -1120,9 +1138,10 @@ async fn supervisor_loop(
                     break;
                 }
             }
-            if st
-                .down_since
-                .map_or(false, |d| now_inst.duration_since(d) <= OFFLINE_DROP_WINDOW)
+            if st.ever_up
+                && st
+                    .down_since
+                    .map_or(false, |d| now_inst.duration_since(d) <= OFFLINE_DROP_WINDOW)
             {
                 recent_drops += 1;
             }
@@ -1445,6 +1464,16 @@ async fn supervisor_loop(
         let exclude_uris: HashSet<String> = tracked_uris.iter().cloned().collect();
         let exclude_hosts: HashSet<String> =
             tracked_uris.iter().map(|u| uri_host_key(u)).collect();
+        let mut exclude_keys: HashSet<String> = tracked_uris
+            .iter()
+            .filter_map(|u| uri_pinned_key(u))
+            .collect();
+        for p in &peers_snap {
+            if !p.inbound && p.up && p.key != [0u8; 32] {
+                exclude_keys.insert(hex::encode(p.key));
+            }
+        }
+        exclude_keys.insert(hex::encode(core.public_key));
         let network_unstable = in_grace
             || (up_count == 0 && tracked_count > 0 && recent_drops > 0)
             || (tracked_count >= 2 && recent_drops >= 2 && up_count <= 1);
@@ -1453,8 +1482,14 @@ async fn supervisor_loop(
         if current_total < settings.target_count {
             if !network_unstable {
                 let need = settings.target_count - current_total;
-                let mut ready =
-                    pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
+                let mut ready = pick_best_probed(
+                    &db,
+                    &exclude_uris,
+                    &exclude_hosts,
+                    &exclude_keys,
+                    now_u,
+                    need * 2,
+                );
 
                 if ready.len() < need {
                     let batch =
@@ -1464,11 +1499,19 @@ async fn supervisor_loop(
                         let (dirty, _) =
                             apply_probe_results(&mut db, &mut dlog, results, now_u, can_penalize);
                         db_dirty |= dirty;
-                        ready = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, need * 2);
+                        ready = pick_best_probed(
+                            &db,
+                            &exclude_uris,
+                            &exclude_hosts,
+                            &exclude_keys,
+                            now_u,
+                            need * 2,
+                        );
                     }
                 }
 
                 let mut added_hosts = exclude_hosts.clone();
+                let mut added_keys = exclude_keys.clone();
                 let mut added = 0usize;
                 for (uri, score, _rtt) in ready {
                     if added >= need {
@@ -1476,6 +1519,10 @@ async fn supervisor_loop(
                     }
                     let host = uri_host_key(&uri);
                     if added_hosts.contains(&host) {
+                        continue;
+                    }
+                    let pkey = uri_pinned_key(&uri);
+                    if pkey.as_ref().map_or(false, |k| added_keys.contains(k)) {
                         continue;
                     }
                     match core.add_auto_peer(&uri).await {
@@ -1488,6 +1535,9 @@ async fn supervisor_loop(
                             active_auto.insert(uri.clone());
                             rt.insert(uri, RuntimePeerState::default());
                             added_hosts.insert(host);
+                            if let Some(k) = pkey {
+                                added_keys.insert(k);
+                            }
                             added += 1;
                         }
                         Err(e) => {
@@ -1537,7 +1587,14 @@ async fn supervisor_loop(
                     .map_or(false, |p| p.rx_rate == 0 && p.tx_rate == 0);
 
                 if idle && worst_rtt > 20.0 {
-                    let best = pick_best_probed(&db, &exclude_uris, &exclude_hosts, now_u, 1);
+                    let best = pick_best_probed(
+                        &db,
+                        &exclude_uris,
+                        &exclude_hosts,
+                        &exclude_keys,
+                        now_u,
+                        1,
+                    );
                     if let Some((new_uri, _score, new_rtt)) = best.into_iter().next() {
                         if is_meaningfully_faster(new_rtt, worst_rtt) {
                             if core.add_auto_peer(&new_uri).await.is_ok() {
@@ -2050,6 +2107,7 @@ fn pick_best_probed(
     db: &PeerDb,
     exclude_uris: &HashSet<String>,
     exclude_hosts: &HashSet<String>,
+    exclude_keys: &HashSet<String>,
     now_u: u64,
     limit: usize,
 ) -> Vec<(String, f64, f64)> {
@@ -2059,6 +2117,9 @@ fn pick_best_probed(
         .iter()
         .filter(|(uri, _)| !exclude_uris.contains(*uri))
         .filter(|(uri, _)| !exclude_hosts.contains(&uri_host_key(uri)))
+        .filter(|(uri, _)| {
+            uri_pinned_key(uri).map_or(true, |k| !exclude_keys.contains(&k))
+        })
         .filter(|(uri, _)| is_auto_eligible(uri))
         .filter(|(uri, _)| !flapped_hosts.contains(&uri_host_key(uri)))
         .filter(|(_, rec)| !rec.is_cooled(now_u) && rec.has_rtt())
@@ -2068,10 +2129,18 @@ fn pick_best_probed(
     items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut seen_hosts = HashSet::new();
+    let mut seen_keys = HashSet::new();
     let mut out = Vec::with_capacity(limit);
     for item in items {
         let host = uri_host_key(&item.0);
+        let pkey = uri_pinned_key(&item.0);
+        if pkey.as_ref().map_or(false, |k| seen_keys.contains(k)) {
+            continue;
+        }
         if seen_hosts.insert(host) {
+            if let Some(k) = pkey {
+                seen_keys.insert(k);
+            }
             out.push(item);
             if out.len() >= limit {
                 break;
@@ -2883,5 +2952,37 @@ mod tests {
         let out = build_self_pex_announces(&sk, &pk, &mixed, &listen, now_unix(), false);
         assert_eq!(out.len(), 1);
         assert!(verify_pex_announce(&out[0], now_unix()));
+    }
+
+    #[test]
+    fn pick_best_probed_dedups_by_pinned_key() {
+        let now = now_unix();
+        let mut db = PeerDb::default();
+        let key_a = "aa".repeat(32);
+        let key_b = "bb".repeat(32);
+        db.entries.insert(
+            format!("tls://1.1.1.1:7771?key={}", key_a),
+            PeerRecord { tcp_rtt_ms: Some(2.0), last_probed_unix: now, ..Default::default() },
+        );
+        db.entries.insert(
+            format!("tls://1.0.0.1:7771?key={}", key_a),
+            PeerRecord { tcp_rtt_ms: Some(3.0), last_probed_unix: now, ..Default::default() },
+        );
+        db.entries.insert(
+            format!("tls://8.8.8.8:7771?key={}", key_b),
+            PeerRecord { tcp_rtt_ms: Some(5.0), last_probed_unix: now, ..Default::default() },
+        );
+
+        let empty = HashSet::new();
+        let picked = pick_best_probed(&db, &empty, &empty, &empty, now, 3);
+        assert_eq!(picked.len(), 2);
+        assert!(picked[0].0.contains("1.1.1.1"));
+        assert!(picked[1].0.contains("8.8.8.8"));
+
+        let mut ex_keys = HashSet::new();
+        ex_keys.insert(key_a);
+        let picked2 = pick_best_probed(&db, &empty, &empty, &ex_keys, now, 3);
+        assert_eq!(picked2.len(), 1);
+        assert!(picked2[0].0.contains("8.8.8.8"));
     }
 }
