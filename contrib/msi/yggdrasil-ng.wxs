@@ -10,7 +10,8 @@
     - Creates config at %ALLUSERSPROFILE%\Yggdrasil-ng\yggdrasil.toml (first install only)
 -->
 
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
 
   <Package
     Name="Yggdrasil NG"
@@ -29,7 +30,16 @@
       <Directory Id="INSTALLDIR" Name="Yggdrasil-ng">
 
         <Component Id="MainExecutable" Guid="7455364f-c5cb-4cd2-923e-ef8b746c0b54">
-          <File Id="YggdrasilExe" Source="$(var.BinDir)\yggdrasil.exe" KeyPath="yes" />
+          <File Id="YggdrasilExe" Source="$(var.BinDir)\yggdrasil.exe" KeyPath="yes">
+            <fw:FirewallException
+              Id="YggdrasilInboundTcpLocal"
+              Name="Yggdrasil-ng Inbound TCP (Local)"
+              Description="Allow inbound TCP connections to Yggdrasil-ng from the local subnet."
+              Protocol="tcp"
+              Profile="all"
+              Scope="localSubnet"
+              IgnoreFailure="yes" />
+          </File>
 
           <ServiceInstall
             Id="ServiceInstall"

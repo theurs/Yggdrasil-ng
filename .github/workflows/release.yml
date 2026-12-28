@@ -204,6 +204,9 @@ jobs:
       - name: Accept WiX OSMF EULA
         run: wix.exe eula accept wix7
 
+      - name: Add WiX Firewall extension
+        run: wix.exe extension add -g WixToolset.Firewall.wixext
+
       - name: Get version from Cargo.toml
         id: version
         shell: pwsh
@@ -219,6 +222,7 @@ jobs:
           $outMsi = "yggdrasil-ng-${{ steps.version.outputs.VERSION }}-${{ matrix.arch }}.msi"
 
           wix build contrib\msi\yggdrasil-ng.wxs `
+            -ext WixToolset.Firewall.wixext `
             -d Version=${{ steps.version.outputs.VERSION }} `
             -d BinDir=$binDir `
             -d SrcDir=$srcDir `
