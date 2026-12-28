@@ -47,13 +47,15 @@ const STUN_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(feature = "quic")]
 const STUN_TIMEOUT: Duration = Duration::from_millis(1200);
 #[cfg(feature = "quic")]
+const STUN_FAMILY_TIMEOUT: Duration = Duration::from_millis(2500);
+#[cfg(feature = "quic")]
 const STUN_DEAD_TTL: Duration = Duration::from_secs(600);
 #[cfg(feature = "quic")]
 const STUN_NO_ROUTE_BACKOFF: Duration = Duration::from_secs(600);
 #[cfg(feature = "quic")]
 const STUN_WARN_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(feature = "quic")]
-const MAX_STUN_PROBES_PER_FAMILY: usize = 6;
+const MAX_STUN_PROBES_PER_FAMILY: usize = 12;
 #[cfg(feature = "quic")]
 const MAX_CANDS_PER_FAMILY: usize = 3;
 #[cfg(feature = "quic")]
@@ -467,7 +469,7 @@ impl SharedFamily {
         })
     }
 
-    async fn stun_query(&self, server: &str) -> Result<SocketAddr, StunError> {
+    async fn stun_query(&self, server: &str) -> Result<(SocketAddr, Duration), StunError> {
         let lookup = tokio::time::timeout(STUN_DNS_TIMEOUT, tokio::net::lookup_host(server))
             .await
             .map_err(|_| StunError::Other(format!("dns timeout {}", server)))?
@@ -489,6 +491,7 @@ impl SharedFamily {
         self.demux.lock().unwrap().stun_waiters.insert(txid, tx);
 
         let pkt = encode_stun_request(&txid);
+        let sent = Instant::now();
         if let Err(e) = self.sender.send_to(&pkt, target) {
             self.demux.lock().unwrap().stun_waiters.remove(&txid);
             if is_no_route_err(&e) {
@@ -500,36 +503,38 @@ impl SharedFamily {
         let res = tokio::time::timeout(STUN_TIMEOUT, rx).await;
         self.demux.lock().unwrap().stun_waiters.remove(&txid);
         match res {
-            Ok(Ok(addr)) => Ok(addr),
+            Ok(Ok(addr)) => Ok((addr, sent.elapsed())),
             Ok(Err(_)) => Err(StunError::Other("stun waiter dropped".to_string())),
             Err(_) => Err(StunError::Other(format!("stun timeout {}", server))),
         }
     }
 
-    async fn punch(&self, remotes: &[SocketAddr], token: u64) -> Option<SocketAddr> {
+    async fn punch(&self, remotes: &[SocketAddr], token: u64) -> Vec<SocketAddr> {
         if remotes.is_empty() {
-            return None;
+            return Vec::new();
         }
         let (tx, mut rx) = mpsc::unbounded_channel();
         self.demux.lock().unwrap().punch_waiters.insert(token, tx);
 
-        let mut active_target: Option<SocketAddr> = None;
-        let mut send_ack = false;
-        let mut got_ack = false;
+        // Keep every peer address that replied, ordered by first ACK arrival
+        // (fastest path first), so a slower VPN exit never overwrites a direct
+        // ISP path.
+        let mut ack_targets: Vec<SocketAddr> = Vec::new();
+        let mut acked_targets: Vec<SocketAddr> = Vec::new();
+        let mut ack_replied: Vec<SocketAddr> = Vec::new();
         let mut left = PUNCH_RETRIES;
 
         while left > 0 {
             left -= 1;
-            if send_ack {
-                if let Some(target) = active_target {
-                    let pkt = encode_probe(ACK_MAGIC, token);
-                    let _ = self.sender.send_to(&pkt, target);
+            let probe = encode_probe(PROBE_MAGIC, token);
+            for &target in remotes {
+                if !ack_targets.contains(&target) {
+                    let _ = self.sender.send_to(&probe, target);
                 }
-            } else {
-                let pkt = encode_probe(PROBE_MAGIC, token);
-                for &target in remotes {
-                    let _ = self.sender.send_to(&pkt, target);
-                }
+            }
+            let ack = encode_probe(ACK_MAGIC, token);
+            for &target in &ack_targets {
+                let _ = self.sender.send_to(&ack, target);
             }
 
             let wait = tokio::time::sleep(PUNCH_INTERVAL);
@@ -540,19 +545,24 @@ impl SharedFamily {
                     msg = rx.recv() => {
                         let Some((from, is_ack)) = msg else {
                             self.demux.lock().unwrap().punch_waiters.remove(&token);
-                            return None;
+                            return acked_targets;
                         };
-                        active_target = Some(from);
-                        if !is_ack && !send_ack {
-                            send_ack = true;
+                        if !ack_targets.contains(&from) {
+                            ack_targets.push(from);
+                        }
+                        if !is_ack {
+                            if !ack_replied.contains(&from) {
+                                ack_replied.push(from);
+                                let ack = encode_probe(ACK_MAGIC, token);
+                                let _ = self.sender.send_to(&ack, from);
+                            }
+                        } else if !acked_targets.contains(&from) {
+                            acked_targets.push(from);
                             let ack = encode_probe(ACK_MAGIC, token);
                             let _ = self.sender.send_to(&ack, from);
-                        } else if is_ack && !got_ack {
-                            got_ack = true;
-                            send_ack = true;
-                            let ack = encode_probe(ACK_MAGIC, token);
-                            let _ = self.sender.send_to(&ack, from);
-                            left = left.min(2);
+                            if acked_targets.len() == 1 {
+                                left = left.min(2);
+                            }
                         }
                     }
                 }
@@ -560,7 +570,7 @@ impl SharedFamily {
         }
 
         self.demux.lock().unwrap().punch_waiters.remove(&token);
-        if got_ack { active_target } else { None }
+        acked_targets
     }
 }
 
@@ -735,38 +745,75 @@ enum FamilyStun {
     Empty,
 }
 
-/// Deduplicate STUN observations by IP (keeping up to `max_cands`) and detect
-/// symmetric NAT only when the *same* public IP maps to different ports.
-/// Hosts with split-tunnel VPN + ISP egress legitimately yield different IPs.
+/// Group STUN observations by public IP, keeping each IP's fastest observed
+/// address and whether that IP changed ports across servers (symmetric NAT).
+///
+/// On split-tunnel VPN hosts (direct ISP + VPN exits), VPN exits often
+/// randomize ports and have higher RTT while the direct ISP keeps one port and
+/// low RTT. When at least one stable-port IP exists, jumping-port IPs are
+/// dropped; remaining candidates are sorted by lowest STUN RTT. Global
+/// `symmetric` is true only when *every* observed IP changes ports.
 #[cfg(feature = "quic")]
-fn analyze_stun_results(results: &[SocketAddr], max_cands: usize) -> (Vec<SocketAddr>, bool) {
-    let mut cands: Vec<SocketAddr> = Vec::new();
-    for &addr in results {
-        if !cands.iter().any(|c| c.ip() == addr.ip()) {
-            cands.push(addr);
-            if cands.len() >= max_cands {
-                break;
+fn analyze_stun_results(
+    results: &[(SocketAddr, Duration)],
+    max_cands: usize,
+) -> (Vec<SocketAddr>, bool) {
+    struct IpGroup {
+        ip: IpAddr,
+        best_addr: SocketAddr,
+        min_rtt: Duration,
+        ports: Vec<u16>,
+        count: usize,
+    }
+
+    let mut groups: Vec<IpGroup> = Vec::new();
+    for &(addr, rtt) in results {
+        if let Some(g) = groups.iter_mut().find(|g| g.ip == addr.ip()) {
+            g.count += 1;
+            if !g.ports.contains(&addr.port()) {
+                g.ports.push(addr.port());
             }
+            if rtt < g.min_rtt {
+                g.min_rtt = rtt;
+                g.best_addr = addr;
+            }
+        } else {
+            groups.push(IpGroup {
+                ip: addr.ip(),
+                best_addr: addr,
+                min_rtt: rtt,
+                ports: vec![addr.port()],
+                count: 1,
+            });
         }
     }
-    let mut sym = false;
-    for i in 0..results.len() {
-        for j in (i + 1)..results.len() {
-            if results[i].ip() == results[j].ip() && results[i].port() != results[j].port() {
-                sym = true;
-                break;
-            }
-        }
-        if sym {
-            break;
-        }
+
+    if groups.is_empty() {
+        return (Vec::new(), false);
     }
-    (cands, sym)
+
+    let has_stable = groups.iter().any(|g| g.ports.len() == 1);
+    if has_stable {
+        groups.retain(|g| g.ports.len() == 1);
+    }
+
+    groups.sort_by(|a, b| {
+        a.min_rtt
+            .cmp(&b.min_rtt)
+            .then_with(|| b.count.cmp(&a.count))
+    });
+
+    let cands = groups
+        .into_iter()
+        .take(max_cands)
+        .map(|g| g.best_addr)
+        .collect();
+    (cands, !has_stable)
 }
 
 #[cfg(feature = "quic")]
 async fn resolve_family(
-    fam: &SharedFamily,
+    fam: &Arc<SharedFamily>,
     servers: &[String],
     dead: &mut HashMap<String, Instant>,
     last_err: &mut String,
@@ -785,34 +832,43 @@ async fn resolve_family(
     use rand::seq::SliceRandom;
     active.shuffle(&mut rand::thread_rng());
 
-    let mut results = Vec::new();
-    for srv in active.iter().take(MAX_STUN_PROBES_PER_FAMILY) {
-        match fam.stun_query(srv).await {
-            Ok(addr) => {
-                results.push(addr);
-                let single_ip = results.iter().all(|a| a.ip() == results[0].ip());
-                // Two responses on a single IP suffice; probe up to 4 when
-                // multiple egress IPs (e.g. VPN + ISP) are observed.
-                if (single_ip && results.len() >= 2) || results.len() >= 4 {
-                    break;
-                }
-            }
-            Err(StunError::NoRoute(msg)) => {
-                *last_err = msg;
-                if results.is_empty() {
-                    return FamilyStun::NoRoute;
-                }
-                break;
-            }
-            Err(StunError::Other(msg)) => {
-                *last_err = msg;
-                dead.insert(srv.clone(), Instant::now());
-            }
-        }
+    let mut set = tokio::task::JoinSet::new();
+    for srv in active.into_iter().take(MAX_STUN_PROBES_PER_FAMILY) {
+        let fam_c = fam.clone();
+        set.spawn(async move {
+            let res = fam_c.stun_query(&srv).await;
+            (srv, res)
+        });
     }
 
+    let mut results = Vec::new();
+    let mut saw_no_route = false;
+    let deadline = tokio::time::Instant::now() + STUN_FAMILY_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok((srv, res)))) => match res {
+                Ok(obs) => results.push(obs),
+                Err(StunError::NoRoute(msg)) => {
+                    *last_err = msg;
+                    saw_no_route = true;
+                }
+                Err(StunError::Other(msg)) => {
+                    *last_err = msg;
+                    dead.insert(srv, Instant::now());
+                }
+            },
+            Ok(Some(Err(_))) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    set.abort_all();
+
     if results.is_empty() {
-        FamilyStun::Empty
+        if saw_no_route {
+            FamilyStun::NoRoute
+        } else {
+            FamilyStun::Empty
+        }
     } else {
         let (cands, sym) = analyze_stun_results(&results, MAX_CANDS_PER_FAMILY);
         FamilyStun::Ok(cands, sym)
@@ -1152,13 +1208,11 @@ async fn jumper_loop(
                         st.last_attempt_id = id;
                         let done_c = done_tx.clone();
                         tokio::spawn(async move {
-                            match fam.punch(&remote_cands, token).await {
-                                Some(addr) => {
-                                    tracing::debug!("jumper: responder punch ok to {} ({})", short_key(&from_key), addr);
-                                }
-                                None => {
-                                    tracing::info!("jumper: responder punch to {} ({:?}) failed", short_key(&from_key), remote_cands);
-                                }
+                            let acked = fam.punch(&remote_cands, token).await;
+                            if let Some(addr) = acked.first() {
+                                tracing::debug!("jumper: responder punch ok to {} ({})", short_key(&from_key), addr);
+                            } else {
+                                tracing::info!("jumper: responder punch to {} ({:?}) failed", short_key(&from_key), remote_cands);
                             }
                             // Server side accepts in accept_loop; release in_flight after punch window.
                             let _ = done_c.send(AttemptOutcome::Skipped { key: from_key }).await;
@@ -1276,7 +1330,8 @@ async fn jumper_loop(
                                             return;
                                         };
 
-                                        let Some(punched_addr) = fam.punch(&matched_cands, token).await else {
+                                        let punched_addrs = fam.punch(&matched_cands, token).await;
+                                        if punched_addrs.is_empty() {
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
                                                 reason: format!("punch failed to {:?}", matched_cands),
@@ -1284,82 +1339,77 @@ async fn jumper_loop(
                                                 no_answer: false,
                                             }).await;
                                             return;
-                                        };
+                                        }
 
-                                        let connecting = match fam.endpoint.connect(punched_addr, "yggdrasil") {
-                                            Ok(c) => c,
-                                            Err(e) => {
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!("quic connect error {}: {}", punched_addr, e),
-                                                    invalidate_stun: true,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
-                                            }
-                                        };
-                                        let conn = match tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await {
-                                            Ok(Ok(c)) => c,
-                                            Ok(Err(e)) => {
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!("quic handshake failed {}: {}", punched_addr, e),
-                                                    invalidate_stun: true,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
-                                            }
-                                            Err(_) => {
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!("quic connect timeout {}", punched_addr),
-                                                    invalidate_stun: true,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
-                                            }
-                                        };
-                                        let (send, recv) = match tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.open_bi()).await {
-                                            Ok(Ok(s)) => s,
-                                            Ok(Err(e)) => {
-                                                conn.close(0u32.into(), b"stream error");
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!("quic open_bi error {}: {}", punched_addr, e),
-                                                    invalidate_stun: false,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
-                                            }
-                                            Err(_) => {
-                                                conn.close(0u32.into(), b"stream error");
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!("quic open_bi timeout {}", punched_addr),
-                                                    invalidate_stun: false,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
-                                            }
-                                        };
+                                        let mut chosen = None;
+                                        let mut last_reason = String::new();
+                                        let mut last_invalidate = true;
 
-                                        let direct_rtt = conn.stats().path.rtt;
-                                        if let Some(r_rtt) = relay_rtt {
-                                            if is_direct_worse_than_relay(direct_rtt, r_rtt) {
-                                                conn.close(4u32.into(), b"worse than relay");
-                                                let _ = done_c.send(AttemptOutcome::Failed {
-                                                    key: peer_key,
-                                                    reason: format!(
+                                        for punched_addr in punched_addrs {
+                                            let connecting = match fam.endpoint.connect(punched_addr, "yggdrasil") {
+                                                Ok(c) => c,
+                                                Err(e) => {
+                                                    last_reason = format!("quic connect error {}: {}", punched_addr, e);
+                                                    last_invalidate = true;
+                                                    continue;
+                                                }
+                                            };
+                                            let conn = match tokio::time::timeout(QUIC_CONNECT_TIMEOUT, connecting).await {
+                                                Ok(Ok(c)) => c,
+                                                Ok(Err(e)) => {
+                                                    last_reason = format!("quic handshake failed {}: {}", punched_addr, e);
+                                                    last_invalidate = true;
+                                                    continue;
+                                                }
+                                                Err(_) => {
+                                                    last_reason = format!("quic connect timeout {}", punched_addr);
+                                                    last_invalidate = true;
+                                                    continue;
+                                                }
+                                            };
+                                            let (send, recv) = match tokio::time::timeout(QUIC_STREAM_TIMEOUT, conn.open_bi()).await {
+                                                Ok(Ok(s)) => s,
+                                                Ok(Err(e)) => {
+                                                    conn.close(0u32.into(), b"stream error");
+                                                    last_reason = format!("quic open_bi error {}: {}", punched_addr, e);
+                                                    last_invalidate = false;
+                                                    continue;
+                                                }
+                                                Err(_) => {
+                                                    conn.close(0u32.into(), b"stream error");
+                                                    last_reason = format!("quic open_bi timeout {}", punched_addr);
+                                                    last_invalidate = false;
+                                                    continue;
+                                                }
+                                            };
+
+                                            let direct_rtt = conn.stats().path.rtt;
+                                            if let Some(r_rtt) = relay_rtt {
+                                                if is_direct_worse_than_relay(direct_rtt, r_rtt) {
+                                                    conn.close(4u32.into(), b"worse than relay");
+                                                    last_reason = format!(
                                                         "direct rtt {:.0}ms worse than relay {:.0}ms",
                                                         direct_rtt.as_secs_f64() * 1000.0,
                                                         r_rtt.as_secs_f64() * 1000.0
-                                                    ),
-                                                    invalidate_stun: false,
-                                                    no_answer: false,
-                                                }).await;
-                                                return;
+                                                    );
+                                                    last_invalidate = true;
+                                                    continue;
+                                                }
                                             }
+
+                                            chosen = Some((conn, send, recv, punched_addr, direct_rtt));
+                                            break;
                                         }
+
+                                        let Some((conn, send, recv, punched_addr, direct_rtt)) = chosen else {
+                                            let _ = done_c.send(AttemptOutcome::Failed {
+                                                key: peer_key,
+                                                reason: last_reason,
+                                                invalidate_stun: last_invalidate,
+                                                no_answer: false,
+                                            }).await;
+                                            return;
+                                        };
 
                                         let mon_conn = conn.clone();
                                         let qstream =
@@ -1701,18 +1751,34 @@ mod tests {
     #[cfg(feature = "quic")]
     #[test]
     fn stun_analysis_multi_ip_and_symmetric() {
-        let vpn: SocketAddr = "83.219.243.75:52735".parse().unwrap();
+        let vpn1: SocketAddr = "83.219.243.75:52735".parse().unwrap();
+        let vpn2: SocketAddr = "83.219.243.75:61000".parse().unwrap();
         let isp1: SocketAddr = "95.154.67.221:55424".parse().unwrap();
         let isp2: SocketAddr = "95.154.67.221:60000".parse().unwrap();
+        let fast = Duration::from_millis(5);
+        let slow = Duration::from_millis(120);
 
-        // Different IPs (VPN + ISP) are NOT symmetric NAT; keep both.
-        let (cands, sym) = analyze_stun_results(&[vpn, isp1], 3);
-        assert_eq!(cands, vec![vpn, isp1]);
+        // Different stable IPs are NOT symmetric NAT; lowest RTT goes first.
+        let (cands, sym) = analyze_stun_results(&[(vpn1, slow), (isp1, fast)], 3);
+        assert_eq!(cands, vec![isp1, vpn1]);
         assert!(!sym);
 
-        // Same IP with different ports IS symmetric NAT; dedup by IP.
-        let (cands, sym) = analyze_stun_results(&[vpn, isp1, isp2], 3);
-        assert_eq!(cands, vec![vpn, isp1]);
+        // Split-tunnel: symmetric VPN exit is dropped when a stable ISP IP exists.
+        let (cands, sym) = analyze_stun_results(&[(vpn1, slow), (vpn2, slow), (isp1, fast)], 3);
+        assert_eq!(cands, vec![isp1]);
+        assert!(!sym);
+
+        // Every observed IP changes ports -> symmetric NAT, deduped keeping fastest port.
+        let (cands, sym) = analyze_stun_results(
+            &[
+                (vpn1, slow),
+                (vpn2, Duration::from_millis(100)),
+                (isp1, Duration::from_millis(20)),
+                (isp2, fast),
+            ],
+            3,
+        );
+        assert_eq!(cands, vec![isp2, vpn2]);
         assert!(sym);
     }
 
