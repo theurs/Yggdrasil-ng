@@ -98,6 +98,14 @@ const FAIL_COOLDOWNS_SECS: &[u64] = &[15, 60, 300, 600];
 const NO_ANSWER_COOLDOWNS_SECS: &[u64] = &[30, 300, 3600, 7200];
 #[cfg(feature = "quic")]
 const PENALTY_COOLDOWNS_SECS: &[u64] = &[600, 1800];
+#[cfg(feature = "quic")]
+const MAX_SHARED_RELAYS: usize = 4;
+#[cfg(feature = "quic")]
+const MAX_ACTIVE_RELAY_LINKS: usize = 4;
+#[cfg(feature = "quic")]
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
+#[cfg(feature = "quic")]
+const RELAY_SESSION_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JumperSettings {
@@ -124,6 +132,8 @@ enum JumperSignal {
         token: u64,
         cands: Vec<SocketAddr>,
         sym: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relays: Vec<String>,
     },
     Answer {
         id: u64,
@@ -132,6 +142,8 @@ enum JumperSignal {
         sym: bool,
         #[serde(default)]
         prep_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relays: Vec<String>,
     },
 }
 
@@ -143,6 +155,256 @@ fn is_direct_worse_than_relay(direct_rtt: Duration, relay_rtt: Duration) -> bool
     direct_rtt.saturating_sub(relay_rtt) >= RELAY_CMP_MIN_DIFF
         && direct_rtt.saturating_mul(RELAY_CMP_MARGIN_DEN)
             > relay_rtt.saturating_mul(RELAY_CMP_MARGIN_NUM)
+}
+
+#[cfg(feature = "quic")]
+fn relay_uri_has_password(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .ok()
+        .map_or(false, |u| u.query_pairs().any(|(k, _)| k == "password"))
+}
+
+#[cfg(feature = "quic")]
+fn relay_uri_pinned_key(uri: &str) -> Option<[u8; 32]> {
+    let url = url::Url::parse(uri).ok()?;
+    let hex_key = url
+        .query_pairs()
+        .find(|(k, v)| k == "key" && !v.is_empty())
+        .map(|(_, v)| v.into_owned())?;
+    let bytes = hex::decode(hex_key).ok()?;
+    bytes.try_into().ok()
+}
+
+#[cfg(feature = "quic")]
+fn relay_uri_with_key(uri: &str, key: &[u8; 32]) -> String {
+    if relay_uri_pinned_key(uri).is_some() {
+        return uri.to_string();
+    }
+    let key_hex = hex::encode(key);
+    if uri.contains('?') {
+        format!("{}&key={}", uri, key_hex)
+    } else {
+        format!("{}?key={}", uri, key_hex)
+    }
+}
+
+#[cfg(feature = "quic")]
+fn relay_uri_host(uri: &str) -> Option<String> {
+    url::Url::parse(uri)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+#[cfg(feature = "quic")]
+fn can_use_relay_fallback(core: &Core) -> bool {
+    let cfg = core.config.load();
+    !cfg.node_info_privacy && cfg.group_password.is_empty() && cfg.allowed_public_keys.is_empty()
+}
+
+#[cfg(feature = "quic")]
+async fn collect_public_relays(core: &Core) -> Vec<String> {
+    if !can_use_relay_fallback(core) {
+        return Vec::new();
+    }
+    let mut peers: Vec<(f64, String)> = core
+        .get_peers()
+        .await
+        .into_iter()
+        .filter(|p| {
+            !p.inbound
+                && p.up
+                && p.key != [0u8; 32]
+                && !relay_uri_has_password(&p.uri)
+                && crate::auto_peers::is_public_routable_uri(&p.uri)
+        })
+        .map(|p| {
+            let rtt = if p.latency_ms > 0.0 {
+                p.latency_ms
+            } else {
+                10_000.0
+            };
+            (rtt, relay_uri_with_key(&p.uri, &p.key))
+        })
+        .collect();
+    peers.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    peers.dedup_by(|a, b| a.1 == b.1);
+    peers
+        .into_iter()
+        .take(MAX_SHARED_RELAYS)
+        .map(|(_, uri)| uri)
+        .collect()
+}
+
+#[cfg(feature = "quic")]
+async fn probe_fastest_relay(candidates: &[String]) -> Option<(String, Duration)> {
+    let mut set = tokio::task::JoinSet::new();
+    for uri in candidates {
+        let Ok(url) = url::Url::parse(uri) else {
+            continue;
+        };
+        let (Some(host), Some(port)) = (url.host_str().map(str::to_string), url.port_or_known_default()) else {
+            continue;
+        };
+        let uri_c = uri.clone();
+        set.spawn(async move {
+            let target = format!("{}:{}", host, port);
+            let t0 = Instant::now();
+            match tokio::time::timeout(RELAY_PROBE_TIMEOUT, tokio::net::TcpStream::connect(&target)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    Some((uri_c, t0.elapsed()))
+                }
+                _ => None,
+            }
+        });
+    }
+
+    let mut best: Option<(String, Duration)> = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((uri, rtt))) = res {
+            if best.as_ref().map_or(true, |(_, b_rtt)| rtt < *b_rtt) {
+                best = Some((uri, rtt));
+            }
+        }
+    }
+    best
+}
+
+#[cfg(feature = "quic")]
+fn is_relay_worth_adding(best_shared_rtt_ms: Option<f64>, candidate_rtt_ms: f64) -> bool {
+    let Some(shared) = best_shared_rtt_ms else {
+        return true;
+    };
+    shared - candidate_rtt_ms >= 20.0 && shared > candidate_rtt_ms * 1.5
+}
+
+#[cfg(feature = "quic")]
+async fn try_open_relay_fallback(
+    core: &Core,
+    peer_key: [u8; 32],
+    remote_relays: &[String],
+) -> Option<String> {
+    if !can_use_relay_fallback(core) || remote_relays.is_empty() {
+        return None;
+    }
+    let my_peers = core.get_peers().await;
+    let mut my_key_rtts: HashMap<[u8; 32], Option<f64>> = HashMap::new();
+    let mut my_host_rtts: HashMap<String, Option<f64>> = HashMap::new();
+    for p in my_peers.iter().filter(|p| p.up) {
+        let rtt = (p.latency_ms > 0.0).then_some(p.latency_ms);
+        if p.key != [0u8; 32] {
+            my_key_rtts
+                .entry(p.key)
+                .and_modify(|cur| match (*cur, rtt) {
+                    (Some(a), Some(b)) => *cur = Some(a.min(b)),
+                    (None, Some(b)) => *cur = Some(b),
+                    _ => {}
+                })
+                .or_insert(rtt);
+        }
+        if let Some(h) = relay_uri_host(&p.uri) {
+            my_host_rtts
+                .entry(h)
+                .and_modify(|cur| match (*cur, rtt) {
+                    (Some(a), Some(b)) => *cur = Some(a.min(b)),
+                    (None, Some(b)) => *cur = Some(b),
+                    _ => {}
+                })
+                .or_insert(rtt);
+        }
+    }
+
+    let mut has_shared = false;
+    let mut best_shared_rtt_ms: Option<f64> = None;
+    let mut record_shared = |rtt: Option<f64>| {
+        has_shared = true;
+        if let Some(ms) = rtt {
+            best_shared_rtt_ms = Some(match best_shared_rtt_ms {
+                Some(prev) => prev.min(ms),
+                None => ms,
+            });
+        }
+    };
+
+    let mut candidates = Vec::new();
+    for raw in remote_relays.iter().take(MAX_SHARED_RELAYS) {
+        if relay_uri_has_password(raw) || !crate::auto_peers::is_public_routable_uri(raw) {
+            continue;
+        }
+        if let Some(k) = relay_uri_pinned_key(raw) {
+            if k == core.public_key || k == peer_key {
+                continue;
+            }
+            if let Some(&lat) = my_key_rtts.get(&k) {
+                record_shared(lat);
+                continue;
+            }
+        }
+        if let Some(h) = relay_uri_host(raw) {
+            if let Some(&lat) = my_host_rtts.get(&h) {
+                record_shared(lat);
+                continue;
+            }
+        }
+        if !candidates.contains(raw) {
+            candidates.push(raw.clone());
+        }
+    }
+
+    if candidates.is_empty() || (has_shared && best_shared_rtt_ms.is_none()) {
+        return None;
+    }
+
+    let (uri, rtt) = probe_fastest_relay(&candidates).await?;
+    let cand_ms = rtt.as_secs_f64() * 1000.0;
+    if has_shared && !is_relay_worth_adding(best_shared_rtt_ms, cand_ms) {
+        tracing::debug!(
+            "jumper: keeping shared relay ({:.1}ms) over {} ({:.1}ms) for {}",
+            best_shared_rtt_ms.unwrap_or(0.0),
+            uri,
+            cand_ms,
+            short_key(&peer_key)
+        );
+        return None;
+    }
+    match core.add_auto_peer(&uri).await {
+        Ok(()) => {
+            tracing::info!(
+                "jumper: added 1-hop fallback relay {} for {} (tcp={:.1}ms, shared={})",
+                uri,
+                short_key(&peer_key),
+                cand_ms,
+                best_shared_rtt_ms
+                    .map(|ms| format!("{:.1}ms", ms))
+                    .unwrap_or_else(|| "none".to_string())
+            );
+            Some(uri)
+        }
+        Err(e) => {
+            tracing::debug!(
+                "jumper: skipped fallback relay {} for {}: {}",
+                uri,
+                short_key(&peer_key),
+                e
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+async fn remove_fallback_relay(core: &Core, uri: &str, peer_key: [u8; 32], reason: &str) {
+    if core.config.load().peers.iter().any(|p| p == uri) {
+        return;
+    }
+    if core.remove_peer(uri).await.is_ok() {
+        tracing::info!(
+            "jumper: removed 1-hop fallback relay {} for {} ({})",
+            uri,
+            short_key(&peer_key),
+            reason
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -972,6 +1234,7 @@ enum AttemptOutcome {
         reason: String,
         invalidate_stun: bool,
         no_answer: bool,
+        fallback_relay: Option<String>,
     },
     Skipped {
         key: [u8; 32],
@@ -1040,9 +1303,10 @@ async fn jumper_loop(
     }
 
     let mut peer_states: HashMap<[u8; 32], PeerJumpState> = HashMap::new();
+    let mut relay_links: HashMap<[u8; 32], (String, Option<Instant>)> = HashMap::new();
     let mut pending_answers: HashMap<
         u64,
-        tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool, Option<u64>)>,
+        tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool, Option<u64>, Vec<String>)>,
     > = HashMap::new();
     let mut stun = StunResolver::default();
     let mut last_wall = SystemTime::now();
@@ -1110,9 +1374,16 @@ async fn jumper_loop(
                             }
                         }
                     }
-                    AttemptOutcome::Failed { key, reason, invalidate_stun, no_answer } => {
+                    AttemptOutcome::Failed { key, reason, invalidate_stun, no_answer, fallback_relay } => {
                         if invalidate_stun {
                             stun.invalidate_if_stale();
+                        }
+                        if let Some(uri) = fallback_relay {
+                            if core.active_links.has_key(&key).await || relay_links.contains_key(&key) {
+                                remove_fallback_relay(&core, &uri, key, "unused").await;
+                            } else {
+                                relay_links.insert(key, (uri, None));
+                            }
                         }
                         let st = peer_states.entry(key).or_default();
                         st.in_flight = false;
@@ -1142,12 +1413,12 @@ async fn jumper_loop(
                     continue;
                 };
                 match sig {
-                    JumperSignal::Answer { id, token: _, cands, sym, prep_ms } => {
+                    JumperSignal::Answer { id, token: _, cands, sym, prep_ms, relays } => {
                         if let Some(tx) = pending_answers.remove(&id) {
-                            let _ = tx.send((cands, sym, prep_ms));
+                            let _ = tx.send((cands, sym, prep_ms, relays));
                         }
                     }
-                    JumperSignal::Offer { id, token, cands, sym } => {
+                    JumperSignal::Offer { id, token, cands, sym, relays: _ } => {
                         // Ignore glare if our key is larger (we are initiator for this pair).
                         if core.public_key > from_key {
                             tracing::debug!("jumper: ignoring offer from {} (we are initiator)", short_key(&from_key));
@@ -1172,7 +1443,19 @@ async fn jumper_loop(
                         let Some(cache) = stun.resolve(&settings.stun_servers, &fam4, &fam6).await else {
                             continue;
                         };
+                        let relays = collect_public_relays(&core).await;
                         if cache.symmetric && sym {
+                            let answer = JumperSignal::Answer {
+                                id,
+                                token,
+                                cands: cache.cands.clone(),
+                                sym: true,
+                                prep_ms: Some(prep_started.elapsed().as_millis() as u64),
+                                relays,
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&answer) {
+                                let _ = core.proto_handler().send_jumper_message(from_key, bytes).await;
+                            }
                             st.record_fail(now);
                             tracing::info!(
                                 "jumper: offer from {} skipped (both behind symmetric NAT, cooldown={}s)",
@@ -1182,6 +1465,17 @@ async fn jumper_loop(
                             continue;
                         }
                         let Some((fam, remote_cands)) = pick_common_cands(&fam4, &fam6, &cache.cands, &cands) else {
+                            let answer = JumperSignal::Answer {
+                                id,
+                                token,
+                                cands: cache.cands.clone(),
+                                sym: cache.symmetric,
+                                prep_ms: Some(prep_started.elapsed().as_millis() as u64),
+                                relays,
+                            };
+                            if let Ok(bytes) = serde_json::to_vec(&answer) {
+                                let _ = core.proto_handler().send_jumper_message(from_key, bytes).await;
+                            }
                             tracing::info!(
                                 "jumper: offer from {} skipped (no common candidate: local={:?}, remote={:?})",
                                 short_key(&from_key),
@@ -1196,6 +1490,7 @@ async fn jumper_loop(
                             cands: cache.cands.clone(),
                             sym: cache.symmetric,
                             prep_ms: Some(prep_started.elapsed().as_millis() as u64),
+                            relays,
                         };
                         if let Ok(bytes) = serde_json::to_vec(&answer) {
                             if let Err(e) = core.proto_handler().send_jumper_message(from_key, bytes).await {
@@ -1238,6 +1533,26 @@ async fn jumper_loop(
                 }
 
                 let now = Instant::now();
+                if !relay_links.is_empty() {
+                    let sessions = core.get_sessions().await;
+                    let mut to_remove = Vec::new();
+                    for (&peer_key, (uri, gone_since)) in relay_links.iter_mut() {
+                        if core.active_links.has_key(&peer_key).await {
+                            to_remove.push((peer_key, uri.clone(), "direct link up"));
+                        } else if !sessions.iter().any(|s| s.key == peer_key) {
+                            let since = gone_since.get_or_insert(now);
+                            if now.duration_since(*since) >= RELAY_SESSION_GRACE {
+                                to_remove.push((peer_key, uri.clone(), "session closed"));
+                            }
+                        } else {
+                            *gone_since = None;
+                        }
+                    }
+                    for (peer_key, uri, reason) in to_remove {
+                        relay_links.remove(&peer_key);
+                        remove_fallback_relay(&core, &uri, peer_key, reason).await;
+                    }
+                }
                 if settings.enabled
                     && grace_until.map_or(true, |g| now >= g)
                     && !core.active_links.get_peers().await.is_empty()
@@ -1274,6 +1589,7 @@ async fn jumper_loop(
                                 token,
                                 cands: cache.cands.clone(),
                                 sym: cache.symmetric,
+                                relays: Vec::new(),
                             };
                             if let Ok(bytes) = serde_json::to_vec(&offer) {
                                 let offer_sent = Instant::now();
@@ -1282,6 +1598,8 @@ async fn jumper_loop(
                                     let st = peer_states.entry(peer_key).or_default();
                                     st.in_flight = true;
                                     st.last_attempt_id = id;
+                                    let allow_relay_fallback = !relay_links.contains_key(&peer_key)
+                                        && relay_links.len() < MAX_ACTIVE_RELAY_LINKS;
 
                                     // Wait for Answer in background so the main loop stays responsive.
                                     let fam4_c = fam4.clone();
@@ -1289,7 +1607,7 @@ async fn jumper_loop(
                                     let core_c = core.clone();
                                     let done_c = done_tx.clone();
                                     tokio::spawn(async move {
-                                        let Ok(Ok((remote_cands, remote_sym, prep_ms))) =
+                                        let Ok(Ok((remote_cands, remote_sym, prep_ms, remote_relays))) =
                                             tokio::time::timeout(Duration::from_secs(6), ans_rx).await
                                         else {
                                             let _ = done_c.send(AttemptOutcome::Failed {
@@ -1297,6 +1615,7 @@ async fn jumper_loop(
                                                 reason: "answer timeout".to_string(),
                                                 invalidate_stun: false,
                                                 no_answer: true,
+                                                fallback_relay: None,
                                             }).await;
                                             return;
                                         };
@@ -1307,17 +1626,28 @@ async fn jumper_loop(
                                                 .max(Duration::from_millis(1))
                                         });
                                         if cache.symmetric && remote_sym {
+                                            let fallback_relay = if allow_relay_fallback {
+                                                try_open_relay_fallback(&core_c, peer_key, &remote_relays).await
+                                            } else {
+                                                None
+                                            };
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
                                                 reason: "both behind symmetric NAT".to_string(),
                                                 invalidate_stun: false,
                                                 no_answer: false,
+                                                fallback_relay,
                                             }).await;
                                             return;
                                         }
                                         let Some((fam, matched_cands)) =
                                             pick_common_cands(&fam4_c, &fam6_c, &cache.cands, &remote_cands)
                                         else {
+                                            let fallback_relay = if allow_relay_fallback {
+                                                try_open_relay_fallback(&core_c, peer_key, &remote_relays).await
+                                            } else {
+                                                None
+                                            };
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
                                                 reason: format!(
@@ -1326,17 +1656,24 @@ async fn jumper_loop(
                                                 ),
                                                 invalidate_stun: false,
                                                 no_answer: false,
+                                                fallback_relay,
                                             }).await;
                                             return;
                                         };
 
                                         let punched_addrs = fam.punch(&matched_cands, token).await;
                                         if punched_addrs.is_empty() {
+                                            let fallback_relay = if allow_relay_fallback {
+                                                try_open_relay_fallback(&core_c, peer_key, &remote_relays).await
+                                            } else {
+                                                None
+                                            };
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
                                                 reason: format!("punch failed to {:?}", matched_cands),
                                                 invalidate_stun: true,
                                                 no_answer: false,
+                                                fallback_relay,
                                             }).await;
                                             return;
                                         }
@@ -1402,11 +1739,17 @@ async fn jumper_loop(
                                         }
 
                                         let Some((conn, send, recv, punched_addr, direct_rtt)) = chosen else {
+                                            let fallback_relay = if allow_relay_fallback {
+                                                try_open_relay_fallback(&core_c, peer_key, &remote_relays).await
+                                            } else {
+                                                None
+                                            };
                                             let _ = done_c.send(AttemptOutcome::Failed {
                                                 key: peer_key,
                                                 reason: last_reason,
                                                 invalidate_stun: last_invalidate,
                                                 no_answer: false,
+                                                fallback_relay,
                                             }).await;
                                             return;
                                         };
@@ -1477,6 +1820,9 @@ async fn jumper_loop(
         }
     }
 
+    for (peer_key, (uri, _)) in relay_links.drain() {
+        remove_fallback_relay(&core, &uri, peer_key, "shutdown").await;
+    }
     core.proto_handler().set_jumper_tx(None).await;
     for fam in fam4.iter().chain(fam6.iter()) {
         fam.endpoint.close(0u32.into(), b"shutdown");
@@ -1797,5 +2143,28 @@ mod tests {
         assert!(st.cooldown_secs_left(now) >= 7199);
         st.record_ok();
         assert_eq!(st.no_answer_step, 0);
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn relay_uri_helpers() {
+        let key = [0xabu8; 32];
+        let hex_key = hex::encode(key);
+
+        assert!(!relay_uri_has_password("tls://1.1.1.1:443?key=abcd"));
+        assert!(relay_uri_has_password("tls://1.1.1.1:443?password=secret"));
+        assert!(relay_uri_has_password("tls://1.1.1.1:443?key=abcd&password=s"));
+
+        let pinned = relay_uri_with_key("tls://1.1.1.1:443", &key);
+        assert_eq!(pinned, format!("tls://1.1.1.1:443?key={}", hex_key));
+        assert_eq!(relay_uri_pinned_key(&pinned), Some(key));
+        assert_eq!(relay_uri_with_key(&pinned, &[0x11u8; 32]), pinned);
+        assert_eq!(relay_uri_host("tls://Example.COM:443"), Some("example.com".to_string()));
+
+        assert!(is_relay_worth_adding(None, 120.0));
+        assert!(is_relay_worth_adding(Some(150.0), 5.0));
+        assert!(is_relay_worth_adding(Some(45.0), 25.0));
+        assert!(!is_relay_worth_adding(Some(5.0), 4.0));
+        assert!(!is_relay_worth_adding(Some(30.0), 20.0));
     }
 }

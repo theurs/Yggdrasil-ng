@@ -1257,6 +1257,27 @@ impl Router {
             return vec![RouterAction::DeliverTraffic { traffic: tr }];
         }
 
+        // Direct-peer forwarding shortcut: if the destination is directly linked
+        // to us, deliver straight over that link (watermark = 0) instead of
+        // bouncing back out through the spanning tree. Safe from loops because
+        // the authenticated peer key matches `tr.dest` and watermark = 0 forbids
+        // further forwarding.
+        if !tr.payload.is_empty() {
+            if let Some(peer_id) = self.best_peer_for_key(&tr.dest) {
+                tracing::debug!(
+                    "Direct peer forwarding shortcut for {}, sending to peer {}",
+                    hex::encode(&tr.dest[..8]),
+                    peer_id
+                );
+                let mut tr = tr;
+                tr.watermark = 0;
+                return vec![RouterAction::SendTraffic {
+                    peer_id,
+                    traffic: tr,
+                }];
+            }
+        }
+
         let mut watermark = tr.watermark;
         let path = tr.path.clone();
 
@@ -2089,5 +2110,32 @@ mod tests {
         assert_eq!(router.best_peer_for_key(&peer_key), Some(2));
         let mut wm = u64::MAX;
         assert_eq!(router.lookup(&[1], &mut wm), Some(2));
+    }
+
+    #[test]
+    fn route_traffic_forwards_directly_to_connected_dest() {
+        let mut router = make_router();
+        router.become_root();
+        let src = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        let dst = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        let other = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+
+        // `dst` is directly peered with us, but NOT closer on the tree (no info).
+        let dst_id = add_test_peer(&mut router, dst, 9);
+        add_test_peer(&mut router, other, 10);
+
+        let mut tr = crate::traffic::TrafficPacket::new(src, dst, b"relay-1hop".to_vec());
+        tr.path = vec![99]; // stale / off-tree coords
+
+        let actions = router.route_traffic(tr);
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            RouterAction::SendTraffic { peer_id, traffic } => {
+                assert_eq!(*peer_id, dst_id);
+                assert_eq!(traffic.watermark, 0);
+                assert_eq!(traffic.payload, b"relay-1hop");
+            }
+            other => panic!("expected direct SendTraffic, got {:?}", other),
+        }
     }
 }

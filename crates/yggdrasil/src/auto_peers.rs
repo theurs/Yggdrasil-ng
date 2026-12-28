@@ -35,7 +35,7 @@ const CONGESTION_RTT_RATIO: f64 = 4.0;
 const CONGESTION_MIN_ABS_MS: f64 = 120.0;
 const CONGESTION_TICKS_THRESHOLD: u32 = 4;
 
-const PROBE_INTERVAL: Duration = Duration::from_secs(150);
+const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_FAIL_THRESHOLD: u32 = 2;
 
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
@@ -1811,7 +1811,7 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn is_public_routable_uri(uri: &str) -> bool {
+pub(crate) fn is_public_routable_uri(uri: &str) -> bool {
     if !is_auto_eligible(uri) {
         return false;
     }
