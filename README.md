@@ -41,7 +41,7 @@ This project aims to provide a lightweight, self-arranging, and secure mesh netw
 ### Clone the Repository
 
 ```bash
-git clone https://github.com/Revertron/Yggdrasil-ng.git
+git clone https://github.com/theurs/Yggdrasil-ng.git
 cd Yggdrasil-ng
 ```
 
@@ -478,7 +478,7 @@ This project is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** as t
 
 - [Yggdrasil Network Official Site](https://yggdrasil-network.github.io/)
 - [Original Yggdrasil (Go implementation)](https://github.com/yggdrasil-network/yggdrasil-go)
-- [Project Wiki](https://github.com/Revertron/Yggdrasil-ng/wiki)
+- [Project Wiki](https://github.com/theurs/Yggdrasil-ng/wiki)
 
 ## Compatibility with Go Version
 

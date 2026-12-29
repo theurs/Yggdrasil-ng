@@ -20,7 +20,8 @@
 
 set -euo pipefail
 
-PKG_URL="https://github.com/Revertron/Yggdrasil-ng/releases/download/v0.1.4/yggdrasil-ng_0.1.4-1_amd64.deb"
+REPO="theurs/Yggdrasil-ng"
+BASE_URL="https://github.com/${REPO}/releases/latest/download"
 OLD_CONF="/etc/yggdrasil/yggdrasil.conf"
 NEW_CONF="/etc/yggdrasil/yggdrasil.toml"
 BACKUP_CONF="/etc/yggdrasil/yggdrasil.conf.bak"
@@ -124,15 +125,51 @@ echo "    private key: ${PRIVATE_KEY:0:16}... (${#PRIVATE_KEY} chars)"
 echo "    peers:       ${#PEERS[@]}"
 echo "    listen:      ${#LISTEN[@]}"
 
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+    amd64|arm64|armhf) ;;
+    *) err "unsupported architecture for .deb: $ARCH" ;;
+esac
+
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+echo "==> Fetching latest release metadata (${BASE_URL}/latest.json)"
+"${DOWNLOAD[@]}" "$TMPDIR/latest.json" "${BASE_URL}/latest.json"
+
+VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMPDIR/latest.json")"
+[[ -n "$VERSION" ]] || err "version not found in latest.json"
+
+DEB_NAME="yggdrasil-ng_${VERSION}-1_${ARCH}.deb"
+DEB_RE="${DEB_NAME//./\\.}"
+ENTRY="$(grep -o "\"${DEB_RE}\"[[:space:]]*:[[:space:]]*{[^}]*}" "$TMPDIR/latest.json" || true)"
+[[ -n "$ENTRY" ]] || err "asset ${DEB_NAME} not found in v${VERSION}"
+
+EXP_SHA="$(printf '%s\n' "$ENTRY" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+EXP_SIZE="$(printf '%s\n' "$ENTRY" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+[[ -n "$EXP_SHA" && -n "$EXP_SIZE" ]] || err "invalid asset metadata for ${DEB_NAME}"
+
+PKG_URL="https://github.com/${REPO}/releases/download/v${VERSION}/${DEB_NAME}"
+TMPDEB="${TMPDIR}/${DEB_NAME}"
+
+echo "==> Downloading $PKG_URL"
+"${DOWNLOAD[@]}" "$TMPDEB" "$PKG_URL"
+
+GOT_SIZE="$(wc -c < "$TMPDEB" | tr -d ' \t\n')"
+[[ "$GOT_SIZE" == "$EXP_SIZE" ]] || err "size mismatch for ${DEB_NAME} (got ${GOT_SIZE}, expected ${EXP_SIZE})"
+
+if command -v sha256sum >/dev/null; then
+    GOT_SHA="$(sha256sum "$TMPDEB" | awk '{print $1}')"
+    [[ "$GOT_SHA" == "$EXP_SHA" ]] || err "sha256 mismatch for ${DEB_NAME} (got ${GOT_SHA}, expected ${EXP_SHA})"
+    echo "    SHA256 OK"
+else
+    echo "    warning: sha256sum not found, skipped hash check" >&2
+fi
+
 echo "==> Stopping and removing the Go yggdrasil package"
 systemctl stop yggdrasil 2>/dev/null || true
 # `remove` (not `purge`) keeps the old config file on disk.
 DEBIAN_FRONTEND=noninteractive apt-get remove -y yggdrasil || true
-
-echo "==> Downloading $PKG_URL"
-TMPDEB="$(mktemp --suffix=.deb)"
-trap 'rm -f "$TMPDEB"' EXIT
-"${DOWNLOAD[@]}" "$TMPDEB" "$PKG_URL"
 
 echo "==> Installing $(basename "$TMPDEB")"
 # dpkg may report missing dependencies; `apt-get install -f` resolves them.
