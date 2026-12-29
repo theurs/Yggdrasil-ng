@@ -122,6 +122,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # TODO: remove nightly pin once asn1-rs (via x509-parser) compiles on latest nightly
+      # (E0308 in asn1-rs-0.7.2/src/asn1_types/oid.rs:258).
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -134,8 +136,10 @@ jobs:
       - name: Refresh bundled public peers
         run: ./contrib/update-peers.sh || true
 
+      # Do not pass +nightly-YYYY-MM-DD: cross 0.2.5 duplicates the date
+      # (nightly-2026-12-15-2026-12-15-...). dtolnay/rust-toolchain sets it as default.
       - name: Build with cross
-        run: cross +nightly-2026-12-15 build --release --target ${{ matrix.target }} -p yggdrasil
+        run: cross build --release --target ${{ matrix.target }} -p yggdrasil
 
       - name: Rename binary
         run: cp target/${{ matrix.target }}/release/yggdrasil yggdrasil-${{ matrix.arch }}
