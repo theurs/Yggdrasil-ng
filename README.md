@@ -199,7 +199,7 @@ yggdrasil getTree
 - `getTUN` - Show TUN adapter status
 - `top [interval=<S>]` - Live-refreshing peer table (default: 1s)
 - `log` / `logs [N|lines=N] [-f]` - Show last N log lines from the daemon (default: 50), optionally follow
-- `restart` - Restart the system service (`yggdrasil` on Linux, `io.github.yggdrasil-ng` on macOS, `yggdrasil-ng` on Windows)
+- `start` / `stop` / `restart` - Control the system service (`yggdrasil` on Linux, `io.github.yggdrasil-ng` on macOS, `yggdrasil-ng` on Windows)
 - `update` - Ask the running daemon to check GitHub Releases for a newer signed version and install it
 - `addPeer uri=<URI>` / `removePeer uri=<URI>` - Manage peer connections
 
@@ -442,6 +442,8 @@ The `.pkg` installer is unsigned, so installing via `sudo installer -pkg ... -ta
 ### Manage the service
 
 ```sh
+sudo yggdrasil start
+sudo yggdrasil stop
 sudo yggdrasil restart
 yggdrasil update
 yggdrasil logs -f

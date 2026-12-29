@@ -1,6 +1,6 @@
 [package]
 name = "yggdrasil"
-version = "0.4.30"
+version = "0.4.31"
 edition = "2024"
 description = "Yggdrasil mesh networking service"
 license = "MPL-2.0"
@@ -130,5 +130,7 @@ assets = [
     ["../../contrib/deb/scripts/logs.sh", "etc/yggdrasil/logs.sh", "755"],
     ["../../contrib/deb/scripts/top.sh", "etc/yggdrasil/top.sh", "755"],
     ["../../contrib/deb/scripts/update.sh", "etc/yggdrasil/update.sh", "755"],
+    ["../../contrib/deb/scripts/start.sh", "etc/yggdrasil/start.sh", "755"],
+    ["../../contrib/deb/scripts/stop.sh", "etc/yggdrasil/stop.sh", "755"],
     ["../../contrib/deb/scripts/restart.sh", "etc/yggdrasil/restart.sh", "755"],
 ]

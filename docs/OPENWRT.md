@@ -52,6 +52,8 @@ By default, the LuCI plugin is installed automatically **only if LuCI is detecte
 | `/etc/yggdrasil/logs.sh` | Follow recent logs (`yggdrasil logs -f`; exit with `Esc`, `q`, or `Ctrl+C`) |
 | `/etc/yggdrasil/top.sh` | Live peer monitor (`yggdrasil top`; exit with `Esc`, `q`, or `Ctrl+C`) |
 | `/etc/yggdrasil/update.sh` | Force signed update from GitHub Releases (`yggdrasil update`) |
+| `/etc/yggdrasil/start.sh` | Start the service (`yggdrasil start`) |
+| `/etc/yggdrasil/stop.sh` | Stop the service (`yggdrasil stop`) |
 | `/etc/yggdrasil/restart.sh` | Restart the service (`yggdrasil restart`) |
 
 If LuCI is installed, the following files are also added:

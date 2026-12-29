@@ -37,6 +37,14 @@ pub async fn run_ctl(
         return run_logs(endpoint, lines, follow).await;
     }
 
+    if command.eq_ignore_ascii_case("start") {
+        return run_start();
+    }
+
+    if command.eq_ignore_ascii_case("stop") {
+        return run_stop();
+    }
+
     if command.eq_ignore_ascii_case("restart") {
         return run_restart();
     }
@@ -895,50 +903,65 @@ async fn run_logs(
 }
 
 #[cfg(target_os = "linux")]
-fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+fn run_linux_service_action(action: &str, past: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
 
     if let Ok(status) = Command::new("systemctl")
-        .args(["restart", "yggdrasil"])
+        .args([action, "yggdrasil"])
         .status()
     {
         if status.success() {
-            println!("Service yggdrasil restarted.");
+            println!("Service yggdrasil {}.", past);
             return Ok(());
         }
-        return Err(format!("systemctl restart yggdrasil failed ({})", status).into());
+        return Err(format!("systemctl {} yggdrasil failed ({})", action, status).into());
     }
 
     let init_script = std::path::Path::new("/etc/init.d/yggdrasil");
     if init_script.exists() {
-        let status = Command::new(init_script).arg("restart").status()?;
+        let status = Command::new(init_script).arg(action).status()?;
         if status.success() {
-            println!("Service yggdrasil restarted.");
+            println!("Service yggdrasil {}.", past);
             return Ok(());
         }
-        return Err(format!("{} restart failed ({})", init_script.display(), status).into());
+        return Err(format!("{} {} failed ({})", init_script.display(), action, status).into());
     }
 
     Err("No supported service manager found (tried systemctl and /etc/init.d/yggdrasil)".into())
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+fn run_start() -> Result<(), Box<dyn std::error::Error>> {
+    run_linux_service_action("start", "started")
+}
+
+#[cfg(target_os = "linux")]
+fn run_stop() -> Result<(), Box<dyn std::error::Error>> {
+    run_linux_service_action("stop", "stopped")
+}
+
+#[cfg(target_os = "linux")]
 fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    run_linux_service_action("restart", "restarted")
+}
+
+#[cfg(windows)]
+fn stop_windows_service(service: &str) -> Result<bool, Box<dyn std::error::Error>> {
     use std::process::Command;
 
-    let service = "yggdrasil-ng";
     let stop_out = Command::new("sc").args(["stop", service]).output()?;
     if !stop_out.status.success() {
         let stdout = String::from_utf8_lossy(&stop_out.stdout);
         let stderr = String::from_utf8_lossy(&stop_out.stderr);
         let combined = format!("{} {}", stdout, stderr);
-        // Ignore "service has not been started" (1062) so restart still starts it.
-        if !combined.contains("1062") {
-            return Err(format!("sc stop {} failed: {}", service, combined.trim()).into());
+        // Ignore "service has not been started" (1062) so stop/restart succeed cleanly.
+        if combined.contains("1062") {
+            return Ok(false);
         }
+        return Err(format!("sc stop {} failed: {}", service, combined.trim()).into());
     }
 
-    // `sc stop` is asynchronous: wait until STOPPED (up to ~10s) before starting.
+    // `sc stop` is asynchronous: wait until STOPPED (up to ~10s).
     for _ in 0..40 {
         let query = Command::new("sc").args(["query", service]).output()?;
         let out = String::from_utf8_lossy(&query.stdout);
@@ -947,6 +970,47 @@ fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn run_start() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let service = "yggdrasil-ng";
+    let start_out = Command::new("sc").args(["start", service]).output()?;
+    if !start_out.status.success() {
+        let stdout = String::from_utf8_lossy(&start_out.stdout);
+        let stderr = String::from_utf8_lossy(&start_out.stderr);
+        let combined = format!("{} {}", stdout, stderr);
+        // Ignore "an instance of the service is already running" (1056).
+        if combined.contains("1056") {
+            println!("Service {} is already running.", service);
+            return Ok(());
+        }
+        return Err(format!("sc start {} failed: {}", service, combined.trim()).into());
+    }
+    println!("Service {} started.", service);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_stop() -> Result<(), Box<dyn std::error::Error>> {
+    let service = "yggdrasil-ng";
+    if stop_windows_service(service)? {
+        println!("Service {} stopped.", service);
+    } else {
+        println!("Service {} is already stopped.", service);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let service = "yggdrasil-ng";
+    stop_windows_service(service)?;
 
     let start_out = Command::new("sc").args(["start", service]).output()?;
     if !start_out.status.success() {
@@ -962,6 +1026,60 @@ fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("Service {} restarted.", service);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_start() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let target = "system/io.github.yggdrasil-ng";
+    let plist = "/Library/LaunchDaemons/io.github.yggdrasil-ng.plist";
+
+    if let Ok(status) = Command::new("launchctl")
+        .args(["kickstart", target])
+        .status()
+    {
+        if status.success() {
+            println!("Service io.github.yggdrasil-ng started.");
+            return Ok(());
+        }
+    }
+
+    let status = Command::new("launchctl")
+        .args(["bootstrap", "system", plist])
+        .status()?;
+    if status.success() {
+        println!("Service io.github.yggdrasil-ng started.");
+        return Ok(());
+    }
+    Err(format!("launchctl failed to start {} ({})", target, status).into())
+}
+
+#[cfg(target_os = "macos")]
+fn run_stop() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+
+    let target = "system/io.github.yggdrasil-ng";
+    let plist = "/Library/LaunchDaemons/io.github.yggdrasil-ng.plist";
+
+    if let Ok(status) = Command::new("launchctl")
+        .args(["bootout", target])
+        .status()
+    {
+        if status.success() {
+            println!("Service io.github.yggdrasil-ng stopped.");
+            return Ok(());
+        }
+    }
+
+    let status = Command::new("launchctl")
+        .args(["unload", plist])
+        .status()?;
+    if status.success() {
+        println!("Service io.github.yggdrasil-ng stopped.");
+        return Ok(());
+    }
+    Err(format!("launchctl failed to stop {} ({})", target, status).into())
 }
 
 #[cfg(target_os = "macos")]
@@ -990,6 +1108,22 @@ fn run_restart() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     Err(format!("launchctl failed to restart {} ({})", target, status).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn run_start() -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "`yggdrasil start` is supported on Linux (systemd/init.d), macOS (launchd), and Windows (SCM service)"
+            .into(),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn run_stop() -> Result<(), Box<dyn std::error::Error>> {
+    Err(
+        "`yggdrasil stop` is supported on Linux (systemd/init.d), macOS (launchd), and Windows (SCM service)"
+            .into(),
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

@@ -14,7 +14,7 @@ Summary of features, default changes, fixes, and packaging added in this fork (`
 - **Control & diagnostic CLI commands**:
   - `log` / `logs [N|lines=N] [-f]` — view/follow the daemon's in-memory log ring buffer.
   - `top [interval=<S>]` — live-refreshing peer table.
-  - `restart` — restart the system service (`systemd`/`init.d`, `launchd`, or Windows SCM).
+  - `start` / `stop` / `restart` — control the system service (`systemd`/`init.d`, `launchd`, or Windows SCM).
   - `update` — trigger an immediate signed update check inside the running daemon.
   - `dump [file=<PATH>] [sample_ms=<MS>]` — non-blocking CPU/state/delta diagnostic JSON dump (including Linux `/proc/self/task` metrics).
   - `dumplogs [file=<PATH>]` — dump current node state plus recent logs (with URI `password=` redacted).
@@ -25,7 +25,7 @@ Summary of features, default changes, fixes, and packaging added in this fork (`
   - `--config-to-json`, `--validate-config`, `--apply-config-json` — JSON helpers used by LuCI.
   - Lenient TOML parsing on startup with automatic migration of legacy `[auto_peers]` tables.
 - **Log rotation & deduplication** — `--logto` file trimming to half when exceeding `log_max_bytes`, plus repeated-line deduplication with periodic summaries.
-- **Platform helper scripts** — `logs`/`top`/`update`/`restart` wrappers for Debian/OpenWrt (`contrib/deb/scripts/`) and Windows MSI (`contrib/msi/scripts/`).
+- **Platform helper scripts** — `logs`/`top`/`update`/`start`/`stop`/`restart` wrappers for Debian/OpenWrt (`contrib/deb/scripts/`) and Windows MSI (`contrib/msi/scripts/`).
 - **Packaging, CI & target support**:
   - Dedicated macOS universal `.pkg` workflow (`.github/workflows/release-macos.yml`, `contrib/macos/`) with Intel runner default, `macos-26` fallback, and Cargo caching.
   - Manual Windows MSI rebuild workflow (`.github/workflows/release-windows-rebuild.yml`).

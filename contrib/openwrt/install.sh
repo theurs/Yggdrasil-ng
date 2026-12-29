@@ -202,7 +202,7 @@ mv -f /etc/init.d/yggdrasil.tmp /etc/init.d/yggdrasil
 echo "==> Installing helper scripts into /etc/yggdrasil/..."
 mkdir -p /etc/yggdrasil
 chmod 0750 /etc/yggdrasil
-for s in logs.sh top.sh update.sh restart.sh; do
+for s in logs.sh top.sh update.sh start.sh stop.sh restart.sh; do
     download "${RAW_BASE}/contrib/deb/scripts/${s}" "/etc/yggdrasil/${s}.tmp"
     chmod 0755 "/etc/yggdrasil/${s}.tmp"
     mv -f "/etc/yggdrasil/${s}.tmp" "/etc/yggdrasil/${s}"

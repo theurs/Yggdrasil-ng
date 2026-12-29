@@ -1476,7 +1476,7 @@ fn print_ctl_commands() {
     println!("    top [interval=<S>]  (live peer table, default 1s)");
     println!("  Logs & service:");
     println!("    log|logs [N|lines=N] [-f]  (show last N log lines, default 50, optionally follow)");
-    println!("    restart  (restart the system service: systemd/init.d on Linux, launchd on macOS, SCM on Windows)");
+    println!("    start, stop, restart  (control the system service: systemd/init.d on Linux, launchd on macOS, SCM on Windows)");
     println!("    update   (check GitHub Releases for a newer signed version and install it)");
     println!("  Debug:");
     println!("    getDebug  (routing stats: tree size, broken paths, queue depth, etc.)");
