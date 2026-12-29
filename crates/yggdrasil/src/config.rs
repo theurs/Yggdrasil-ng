@@ -164,6 +164,52 @@ pub struct Config {
     /// When empty, publicly routable entries with non-zero ports are derived from `listen`.
     #[serde(default)]
     pub public_peer_uris: Vec<String>,
+
+    /// Userspace SOCKS5 proxy and TCP/UDP port forwarding configuration.
+    /// Requires building with `--features socks`; active when `if_name = "none"`
+    /// (or when built without the `tun` feature).
+    #[serde(default)]
+    pub socks: SocksConfig,
+}
+
+/// Userspace SOCKS5 proxy (no-auth) and TCP/UDP port forwarding over `smoltcp`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocksConfig {
+    /// Local address for the SOCKS5 listener (e.g. `"127.0.0.1:1080"`).
+    /// Empty = disabled.
+    #[serde(default)]
+    pub listen: String,
+
+    /// Forward local TCP listeners into the mesh (`"local_addr=remote_addr"`).
+    /// Example: `["127.0.0.1:8080=[200::1]:80"]`.
+    #[serde(default)]
+    pub local_tcp: Vec<String>,
+
+    /// Forward inbound mesh TCP ports to local addresses (`"mesh_port=local_addr"`).
+    /// Example: `["80=127.0.0.1:8080"]`.
+    #[serde(default)]
+    pub remote_tcp: Vec<String>,
+
+    /// Forward local UDP sockets into the mesh (`"local_addr=remote_addr"`).
+    /// Example: `["127.0.0.1:5353=[200::1]:53"]`.
+    #[serde(default)]
+    pub local_udp: Vec<String>,
+
+    /// Forward inbound mesh UDP ports to local addresses (`"mesh_port=local_addr"`).
+    /// Example: `["53=127.0.0.1:5353"]`.
+    #[serde(default)]
+    pub remote_udp: Vec<String>,
+}
+
+impl SocksConfig {
+    /// Returns true if a SOCKS5 listener or any port forward is configured.
+    pub fn is_active(&self) -> bool {
+        !self.listen.trim().is_empty()
+            || !self.local_tcp.is_empty()
+            || !self.remote_tcp.is_empty()
+            || !self.local_udp.is_empty()
+            || !self.remote_udp.is_empty()
+    }
 }
 
 /// Built-in stateful firewall configuration. Enabled by default with only
@@ -345,6 +391,7 @@ impl Default for Config {
             jumper_stun_servers: default_jumper_stun_servers(),
             advertise_public_peer: false,
             public_peer_uris: Vec::new(),
+            socks: SocksConfig::default(),
         }
     }
 }
@@ -1088,6 +1135,9 @@ impl Config {
         crate::firewall::Firewall::new(&self.firewall)?;
 
         crate::auto_update::parse_update_interval(&self.auto_update)?;
+
+        #[cfg(feature = "socks")]
+        crate::socks::validate_config(&self.socks)?;
 
         #[cfg(feature = "ckr")]
         if self.tunnel_routing.enable {

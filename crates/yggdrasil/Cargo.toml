@@ -1,6 +1,6 @@
 [package]
 name = "yggdrasil"
-version = "0.4.31"
+version = "0.4.32"
 edition = "2024"
 description = "Yggdrasil mesh networking service"
 license = "MPL-2.0"
@@ -62,6 +62,18 @@ quinn = { version = "0.11", optional = true, default-features = false, features 
 # Mozilla CA roots for fetching public peer lists over HTTPS without curl/OS CA store.
 webpki-roots = { version = "0.26", optional = true }
 
+# Userspace TCP/IP stack for optional SOCKS5 + port forwarding mode (no TUN/root needed).
+smoltcp = { version = "0.14", optional = true, default-features = false, features = [
+    "std",
+    "alloc",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+    "auto-icmp-echo-reply",
+] }
+
 [features]
 default = ["ctl", "tun", "systemd", "ckr", "ws", "quic", "auto-peers"]
 ctl = ["dep:terminal_size"]
@@ -75,6 +87,9 @@ quic = ["dep:quinn"]
 # Enables HTTPS fetching of public peer lists; without it auto-peers still works
 # using the bundled fallback list and local cache.
 auto-peers = ["dep:webpki-roots"]
+# Userspace SOCKS5 proxy (no-auth, TCP + UDP ASSOCIATE) and port forwarding.
+# Off by default; runs when `if_name = "none"` (or built without `tun`).
+socks = ["dep:smoltcp"]
 
 [dependencies.ipnet]
 version = "2"

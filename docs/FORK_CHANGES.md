@@ -10,6 +10,7 @@ Summary of features, default changes, fixes, and packaging added in this fork (`
   - Helper scripts `contrib/update-peers.sh` and `contrib/update-peers.ps1` to refresh `default_peers.txt`.
 - **Built-in NAT traversal (`jumper`)** — establishes direct QUIC P2P links between Yggdrasil-ng nodes via encrypted in-band signaling (`proto.rs`) and shared UDP/STUN sockets (no extra inbound port required). Monitors link quality and backs off on failures/unanswered offers.
 - **Signed automatic updates (`auto_update`)** — periodically checks GitHub Releases (`latest.json` + Ed25519 `latest.json.sig`), verifies size and SHA-256, and installs updates silently (`.msi`, `.deb`, `.pkg`, or bare binary). Skipped inside containers.
+- **Userspace SOCKS5 mode (`socks`, off by default)** (`crates/yggdrasil/src/socks.rs`, `docs/SOCKS.md`) — `smoltcp`-based no-auth SOCKS5 proxy (`CONNECT` TCP + `UDP ASSOCIATE`) and bidirectional TCP/UDP port forwarding (`local_tcp`, `remote_tcp`, `local_udp`, `remote_udp`) running over `ReadWriteCloser` when `if_name = "none"` (no TUN/root required).
 - **OpenWrt support & LuCI web UI** (`contrib/openwrt/`, `docs/OPENWRT.md`) — one-line installer (`install.sh`), `procd` init script with RAM/flash `peers.json` sync on stop, and a LuCI app (`Status` & `Settings`, `rpcd` ucode backend, ACLs).
 - **Control & diagnostic CLI commands**:
   - `log` / `logs [N|lines=N] [-f]` — view/follow the daemon's in-memory log ring buffer.

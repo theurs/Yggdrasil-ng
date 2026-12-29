@@ -117,6 +117,8 @@ See [docs/CONTAINER.md](docs/CONTAINER.md) for tags, supported platforms, and Do
 
 For OpenWrt routers (one-line installer and optional LuCI web interface), see [docs/OPENWRT.md](docs/OPENWRT.md).
 
+For userspace SOCKS5 proxy and port forwarding without TUN (e.g. Android alongside another VPN), see [docs/SOCKS.md](docs/SOCKS.md).
+
 ## Usage
 
 ### Command Line Options

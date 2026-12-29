@@ -15,6 +15,8 @@ pub mod jumper;
 pub mod links;
 pub mod multicast;
 pub mod proto;
+#[cfg(feature = "socks")]
+pub mod socks;
 pub mod transport;
 #[cfg(feature = "tun")]
 pub mod tun;

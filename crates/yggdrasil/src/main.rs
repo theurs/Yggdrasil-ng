@@ -612,6 +612,51 @@ fn redact_arg_password(arg: &str) -> String {
     out
 }
 
+#[cfg(feature = "socks")]
+fn collect_socks_extra_addrs(config: &Config) -> Vec<(std::net::IpAddr, u8)> {
+    #[cfg(feature = "ckr")]
+    {
+        if !config.tunnel_routing.enable {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let has_ip_addrs = config
+            .tunnel_routing
+            .ip_addresses
+            .iter()
+            .any(|s| !s.is_empty());
+        let sources: Vec<&str> = if has_ip_addrs {
+            config
+                .tunnel_routing
+                .ip_addresses
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if !config.tunnel_routing.ipv4_address.is_empty() {
+            vec![config.tunnel_routing.ipv4_address.as_str()]
+        } else {
+            Vec::new()
+        };
+        for raw in sources {
+            let (ip_str, prefix_opt) = match raw.split_once('/') {
+                Some((a, p)) => (a, p.parse::<u8>().ok()),
+                None => (raw, None),
+            };
+            if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                let default_prefix = if ip.is_ipv6() { 128 } else { 32 };
+                out.push((ip, prefix_opt.unwrap_or(default_prefix)));
+            }
+        }
+        out
+    }
+    #[cfg(not(feature = "ckr"))]
+    {
+        let _ = config;
+        Vec::new()
+    }
+}
+
 struct RunningNode {
     core: std::sync::Arc<Core>,
     rwc: std::sync::Arc<ReadWriteCloser>,
@@ -621,6 +666,8 @@ struct RunningNode {
     jumper: yggdrasil::jumper::Jumper,
     #[cfg(feature = "tun")]
     tun: Option<TunAdapter>,
+    #[cfg(feature = "socks")]
+    socks: Option<yggdrasil::socks::SocksProxy>,
     admin: Option<AdminSocket>,
     config: Config,
     config_path: Option<String>,
@@ -757,6 +804,44 @@ impl RunningNode {
             None
         };
 
+        let tun_active = cfg!(feature = "tun") && config.if_name != "none";
+        #[cfg(feature = "socks")]
+        let socks = if config.socks.is_active() {
+            if tun_active {
+                tracing::warn!("[socks] is configured, but TUN is active (set if_name = \"none\" to use SOCKS mode); skipping");
+                None
+            } else {
+                let ygg_addr = std::net::Ipv6Addr::from(core.address().0);
+                let extra_addrs = collect_socks_extra_addrs(&config);
+                match yggdrasil::socks::SocksProxy::start(
+                    rwc.clone(),
+                    &config.socks,
+                    ygg_addr,
+                    extra_addrs,
+                )
+                .await
+                {
+                    Ok(proxy) => Some(proxy),
+                    Err(e) => {
+                        tracing::error!("Failed to start SOCKS proxy: {}", e);
+                        seed_task.abort();
+                        #[cfg(feature = "tun")]
+                        if let Some(t) = tun {
+                            t.close().await;
+                        }
+                        core.close().await.ok();
+                        return Err(e.into());
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "socks"))]
+        if config.socks.is_active() && !tun_active {
+            tracing::warn!("[socks] is configured, but this binary was built without the `socks` feature");
+        }
+
         let admin = match AdminSocket::new(&config.admin_listen, core.clone()).await {
             Ok(admin) => Some(admin),
             Err(e) => {
@@ -794,6 +879,8 @@ impl RunningNode {
             jumper,
             #[cfg(feature = "tun")]
             tun,
+            #[cfg(feature = "socks")]
+            socks,
             admin,
             config,
             config_path,
@@ -1055,6 +1142,43 @@ impl RunningNode {
             }
         }
 
+        #[cfg(feature = "socks")]
+        {
+            let socks_changed = old_cfg.socks != new_cfg.socks
+                || old_cfg.if_name != new_cfg.if_name
+                || ckr_tun_addrs_changed;
+            if socks_changed {
+                if let Some(old_socks) = self.socks.take() {
+                    old_socks.shutdown().await;
+                }
+                let tun_active = cfg!(feature = "tun") && new_cfg.if_name != "none";
+                if new_cfg.socks.is_active() {
+                    if tun_active {
+                        tracing::warn!("Config reload: [socks] ignored because TUN is active (if_name != \"none\")");
+                    } else {
+                        let ygg_addr = std::net::Ipv6Addr::from(self.core.address().0);
+                        let extra_addrs = collect_socks_extra_addrs(&new_cfg);
+                        match yggdrasil::socks::SocksProxy::start(
+                            self.rwc.clone(),
+                            &new_cfg.socks,
+                            ygg_addr,
+                            extra_addrs,
+                        )
+                        .await
+                        {
+                            Ok(proxy) => {
+                                self.socks = Some(proxy);
+                                tracing::info!("Config reload: SOCKS proxy started");
+                            }
+                            Err(e) => {
+                                tracing::error!("Config reload: failed to start SOCKS proxy: {}", e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if old_cfg.log_max_bytes != new_cfg.log_max_bytes {
             set_log_max_bytes(new_cfg.log_max_bytes);
             tracing::info!("Config reload: updated log_max_bytes to {}", new_cfg.log_max_bytes);
@@ -1082,6 +1206,11 @@ impl RunningNode {
                     self.core.public_key(),
                 );
             }
+        }
+
+        #[cfg(feature = "socks")]
+        if let Some(s) = self.socks {
+            s.shutdown().await;
         }
 
         #[cfg(feature = "tun")]

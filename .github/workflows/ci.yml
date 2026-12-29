@@ -21,3 +21,7 @@ jobs:
       # Keep the slim build (no ws/quic — e.g. OpenWrt) compiling.
       - name: Check slim build
         run: cargo check -p yggdrasil --no-default-features --features ctl,tun,systemd,ckr
+
+      # Keep the optional userspace SOCKS5 build compiling and tested.
+      - name: Check and test socks build
+        run: cargo test -p yggdrasil --features socks --lib socks::tests

@@ -183,3 +183,13 @@ open_tcp = []
 open_udp = []
 # open_all_for = ["200:abcd:1234::/48"]   # trusted friend subnets
 allow_icmp_echo = true
+
+# Userspace SOCKS5 proxy (no-auth, TCP + UDP ASSOCIATE) and port forwarding.
+# Requires building with `--features socks` and runs when `if_name = "none"`
+# (or when built without `tun`), e.g. on Android alongside another VPN.
+# [socks]
+# listen = "127.0.0.1:1080"
+# local_tcp = ["127.0.0.1:8080=[200::1]:80"]
+# remote_tcp = ["80=127.0.0.1:8080"]
+# local_udp = ["127.0.0.1:5353=[200::1]:53"]
+# remote_udp = ["53=127.0.0.1:5353"]
