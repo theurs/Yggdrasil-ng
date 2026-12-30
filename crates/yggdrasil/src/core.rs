@@ -59,6 +59,8 @@ pub struct Core {
     pub(crate) proto_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
     /// Queue of inbound file transfer data/ACK frames (non-blocking drop on full).
     pub(crate) transfer_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    /// Number of inbound file transfer frames dropped because `transfer_in_tx` was full.
+    pub(crate) transfer_in_dropped: AtomicU64,
     /// Routes file transfer signals and data frames to attached local CLI sessions.
     pub(crate) transfer_hub: Arc<crate::transfer::TransferHub>,
     pub(crate) core_read_empty: AtomicU64,
@@ -181,6 +183,7 @@ impl Core {
             proto_tx,
             proto_in_tx,
             transfer_in_tx,
+            transfer_in_dropped: AtomicU64::new(0),
             transfer_hub,
             core_read_empty: AtomicU64::new(0),
             core_read_traffic: AtomicU64::new(0),
@@ -293,7 +296,14 @@ impl Core {
                         .try_send((addr.0, buf[1..n].to_vec()))
                         .is_err()
                     {
-                        tracing::trace!("transfer queue full, dropping frame from {}", &addr);
+                        let d = self.transfer_in_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                        if d == 1 || d % 50 == 0 {
+                            tracing::warn!(
+                                "transfer_in_tx queue full, dropped {} frame(s) so far (last from {})",
+                                d,
+                                &addr
+                            );
+                        }
                     }
                     continue;
                 }

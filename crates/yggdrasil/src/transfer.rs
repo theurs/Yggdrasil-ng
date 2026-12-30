@@ -128,6 +128,7 @@ pub(crate) enum TransferSignal {
 pub struct TransferHub {
     senders: Mutex<HashMap<u64, mpsc::Sender<RelayItem>>>,
     receiver: Mutex<Option<mpsc::Sender<RelayItem>>>,
+    data_dropped: ironwood::diag::AtomicU64,
 }
 
 pub struct SenderGuard {
@@ -245,7 +246,18 @@ impl TransferHub {
             }
         } else if let Ok(slot) = self.receiver.lock() {
             if let Some(tx) = slot.as_ref() {
-                let _ = tx.try_send(item);
+                if tx.try_send(item).is_err() {
+                    let d = self
+                        .data_dropped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if d == 1 || d % 50 == 0 {
+                        tracing::warn!(
+                            "transfer hub receiver queue full, dropped {} frame(s) so far",
+                            d
+                        );
+                    }
+                }
             }
         }
     }
@@ -359,6 +371,58 @@ struct TransferStats {
     wire_bytes: u64,
     compressed_chunks: u64,
     raw_chunks: u64,
+}
+
+#[cfg(any(feature = "ctl", test))]
+#[derive(Default)]
+struct SenderDiag {
+    retx: ironwood::diag::AtomicU64,
+    fretx: ironwood::diag::AtomicU64,
+    sack: ironwood::diag::AtomicU64,
+    lz4: ironwood::diag::AtomicU64,
+    raw: ironwood::diag::AtomicU64,
+}
+
+#[cfg(feature = "ctl")]
+impl SenderDiag {
+    fn format(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        let lz4 = self.lz4.load(Relaxed);
+        let total = lz4 + self.raw.load(Relaxed);
+        format!(
+            "[retx={} fretx={} sack={} lz4={}/{}]",
+            self.retx.load(Relaxed),
+            self.fretx.load(Relaxed),
+            self.sack.load(Relaxed),
+            lz4,
+            total
+        )
+    }
+}
+
+#[cfg(any(feature = "ctl", test))]
+#[derive(Default)]
+struct ReceiverDiag {
+    drop: ironwood::diag::AtomicU64,
+    dup: ironwood::diag::AtomicU64,
+    ooo: ironwood::diag::AtomicU64,
+    oow: ironwood::diag::AtomicU64,
+    bad: ironwood::diag::AtomicU64,
+}
+
+#[cfg(feature = "ctl")]
+impl ReceiverDiag {
+    fn format(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        format!(
+            "[drop={} dup={} ooo={} oow={} bad={}]",
+            self.drop.load(Relaxed),
+            self.dup.load(Relaxed),
+            self.ooo.load(Relaxed),
+            self.oow.load(Relaxed),
+            self.bad.load(Relaxed)
+        )
+    }
 }
 
 #[cfg(any(feature = "ctl", test))]
@@ -537,6 +601,7 @@ async fn send_stream_reliable<S, F, Fut, FL, FlFut, P>(
     mut flush_frames: FL,
     ack_rx: &mut mpsc::Receiver<AckFrame>,
     sig_rx: &mut mpsc::Receiver<TransferSignal>,
+    diag: &SenderDiag,
     on_progress: P,
 ) -> Result<TransferStats, String>
 where
@@ -571,6 +636,9 @@ where
      -> bool {
         if ack.id != transfer_id {
             return false;
+        }
+        if ack.bitmap != 0 {
+            diag.sack.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let mut progressed = false;
         let mut newly_sacked = false;
@@ -652,8 +720,10 @@ where
                     let (frame, compressed) = (encode_data_frame(transfer_id, next_seq, &chunk), false);
                     if compressed {
                         stats.compressed_chunks += 1;
+                        diag.lz4.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         stats.raw_chunks += 1;
+                        diag.raw.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     stats.wire_bytes = stats.wire_bytes.saturating_add(frame.len() as u64);
                     send_frame(Arc::clone(&frame)).await?;
@@ -678,6 +748,7 @@ where
         for (frame, sent_at, gap_hits, _) in in_flight.values_mut() {
             let due = *sent_at + TRANSFER_RETRANSMIT_AFTER;
             if now >= due {
+                diag.retx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 send_frame(Arc::clone(frame)).await?;
                 need_flush = true;
                 *sent_at = now;
@@ -717,6 +788,8 @@ where
                     );
                 }
                 if !fast_retx.is_empty() {
+                    diag.fretx
+                        .fetch_add(fast_retx.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     for frame in fast_retx {
                         send_frame(frame).await?;
                     }
@@ -758,6 +831,7 @@ async fn recv_stream_reliable<F, Fut>(
     transfer_id: u64,
     data_rx: &mut mpsc::Receiver<DataFrame>,
     ordered_tx: mpsc::Sender<Vec<u8>>,
+    diag: &ReceiverDiag,
     mut send_ack: F,
 ) -> Result<(), String>
 where
@@ -792,6 +866,7 @@ where
                     continue;
                 }
                 if df.seq < base {
+                    diag.dup.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Duplicate already delivered: re-ACK so sender recovers lost ACK.
                     let ack = encode_ack_frame(transfer_id, base, build_ack_bitmap(base, &reorder));
                     let _ = send_ack(ack).await;
@@ -799,6 +874,7 @@ where
                 }
                 let offset = df.seq.wrapping_sub(base) as usize;
                 if offset >= TRANSFER_WINDOW {
+                    diag.oow.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ack = encode_ack_frame(transfer_id, base, build_ack_bitmap(base, &reorder));
                     let _ = send_ack(ack).await;
                     continue;
@@ -806,6 +882,9 @@ where
 
                 last_progress = Instant::now();
                 let was_in_order = df.seq == base;
+                if !was_in_order {
+                    diag.ooo.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 reorder.entry(df.seq).or_insert(df.payload);
 
                 let mut closed = false;
@@ -1527,6 +1606,7 @@ fn make_progress_printer(
     label: &'static str,
     name: String,
     total: u64,
+    extra: impl Fn() -> String + Send + Sync + 'static,
 ) -> impl Fn(u64) + Send + Sync + 'static {
     use ironwood::diag::AtomicU64;
     use std::io::Write;
@@ -1553,16 +1633,18 @@ fn make_progress_printer(
         } else {
             100.0
         };
+        let suffix = extra();
         let mut stderr = std::io::stderr().lock();
         let _ = write!(
             stderr,
-            "\r{} {}: {:5.1}% ({} / {}, {}/s)   ",
+            "\r{} {}: {:5.1}% ({} / {}, {}/s) {}   ",
             label,
             name,
             pct,
             fmt_bytes(done_clamped),
             fmt_bytes(total),
-            fmt_bytes(speed)
+            fmt_bytes(speed),
+            suffix
         );
         let _ = stderr.flush();
     }
@@ -1772,8 +1854,15 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
     }
 
     let started = std::time::Instant::now();
+    let diag = Arc::new(SenderDiag::default());
+    let diag_p = diag.clone();
     let mut streamer = ManifestStreamer::new(manifest.items);
-    let progress = make_progress_printer("Sending", manifest.name.clone(), manifest.total_size);
+    let progress = make_progress_printer(
+        "Sending",
+        manifest.name.clone(),
+        manifest.total_size,
+        move || diag_p.format(),
+    );
     let writer_c = writer.clone();
     let writer_f = writer.clone();
     let res = tokio::select! {
@@ -1802,6 +1891,7 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
             },
             &mut ack_rx,
             &mut sig_rx,
+            &diag,
             progress,
         ) => r,
     };
@@ -1814,21 +1904,23 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
             if stats.compressed_chunks > 0 && stats.wire_bytes < manifest.total_size {
                 let ratio = manifest.total_size as f64 / stats.wire_bytes.max(1) as f64;
                 eprintln!(
-                    "Sent '{}' ({}) in {:.1}s ({}/s, wire {} via lz4, {:.2}x).",
+                    "Sent '{}' ({}) in {:.1}s ({}/s, wire {} via lz4, {:.2}x) {}.",
                     manifest.name,
                     fmt_bytes(manifest.total_size),
                     elapsed,
                     fmt_bytes((manifest.total_size as f64 / elapsed) as u64),
                     fmt_bytes(stats.wire_bytes),
-                    ratio
+                    ratio,
+                    diag.format()
                 );
             } else {
                 eprintln!(
-                    "Sent '{}' ({}) in {:.1}s ({}/s).",
+                    "Sent '{}' ({}) in {:.1}s ({}/s) {}.",
                     manifest.name,
                     fmt_bytes(manifest.total_size),
                     elapsed,
-                    fmt_bytes((manifest.total_size as f64 / elapsed) as u64)
+                    fmt_bytes((manifest.total_size as f64 / elapsed) as u64),
+                    diag.format()
                 );
             }
             Ok(())
@@ -1864,6 +1956,8 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     let (sig_tx, mut sig_rx) = mpsc::channel::<([u8; 32], TransferSignal)>(32);
     let allow_lz4 = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_lz4_c = allow_lz4.clone();
+    let diag = Arc::new(ReceiverDiag::default());
+    let diag_r = diag.clone();
 
     let relay_task = tokio::spawn(async move {
         loop {
@@ -1884,8 +1978,15 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
                 }
                 IPC_FRAME_DATA => {
                     let lz4_ok = allow_lz4_c.load(std::sync::atomic::Ordering::Relaxed);
-                    if let Some(df) = decode_data_frame_with(body, lz4_ok) {
-                        let _ = data_tx.try_send(df);
+                    match decode_data_frame_with(body, lz4_ok) {
+                        Some(df) => {
+                            if data_tx.try_send(df).is_err() {
+                                diag_r.drop.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        None => {
+                            diag_r.bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
                 _ => {}
@@ -1993,8 +2094,9 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     let started = std::time::Instant::now();
     let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW);
     let writer_ack = writer.clone();
+    let diag_net = diag.clone();
     let recv_net_task = tokio::spawn(async move {
-        recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, move |ack| {
+        recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, &diag_net, move |ack| {
             let writer_ack = writer_ack.clone();
             async move {
                 let mut w = writer_ack.lock().await;
@@ -2006,7 +2108,13 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     });
 
     let cancel_io = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let progress = make_progress_printer("Receiving", offer_name.clone(), total_size);
+    let diag_p = diag.clone();
+    let progress = make_progress_printer(
+        "Receiving",
+        offer_name.clone(),
+        total_size,
+        move || diag_p.format(),
+    );
     let parse_res = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             cancel_io.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2077,11 +2185,12 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         Ok(saved_path) => {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             eprintln!(
-                "Received '{}' ({}) in {:.1}s ({}/s).",
+                "Received '{}' ({}) in {:.1}s ({}/s) {}.",
                 saved_path.display(),
                 fmt_bytes(total_size),
                 elapsed,
-                fmt_bytes((total_size as f64 / elapsed) as u64)
+                fmt_bytes((total_size as f64 / elapsed) as u64),
+                diag.format()
             );
             Ok(())
         }
@@ -2367,6 +2476,7 @@ mod tests {
         let data_tx_c = data_tx.clone();
         let mut streamer = ManifestStreamer::new(manifest.items);
 
+        let s_diag = SenderDiag::default();
         let sender = tokio::spawn(async move {
             send_stream_reliable(
                 transfer_id,
@@ -2393,13 +2503,15 @@ mod tests {
                 || async { Ok(()) },
                 &mut ack_rx,
                 &mut sig_rx,
+                &s_diag,
                 |_| {},
             )
             .await
         });
 
+        let r_diag = ReceiverDiag::default();
         let recv_net = tokio::spawn(async move {
-            recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, move |raw| {
+            recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, &r_diag, move |raw| {
                 let ack = decode_ack_frame(&raw).unwrap();
                 let ack_tx = ack_tx.clone();
                 async move {
