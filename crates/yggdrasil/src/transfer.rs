@@ -1515,8 +1515,9 @@ fn make_progress_printer(
     name: String,
     total: u64,
 ) -> impl Fn(u64) + Send + Sync + 'static {
+    use ironwood::diag::AtomicU64;
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     let started = Instant::now();
