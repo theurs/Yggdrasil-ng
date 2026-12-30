@@ -69,7 +69,9 @@ const LZ4_MIN_CHUNK_SIZE: usize = 256;
 #[cfg(feature = "ctl")]
 const LZ4_INCOMP_STREAK_LIMIT: u32 = 4;
 #[cfg(feature = "ctl")]
-const LZ4_SKIP_PROBE_INTERVAL: u32 = 16;
+const LZ4_SKIP_PROBE_INIT: u32 = 16;
+#[cfg(feature = "ctl")]
+const LZ4_SKIP_PROBE_MAX: u32 = 256;
 
 #[cfg(any(feature = "ctl", test))]
 const STREAM_TAG_EOF: u8 = 0x00;
@@ -360,13 +362,13 @@ struct TransferStats {
 }
 
 #[cfg(any(feature = "ctl", test))]
-fn encode_data_frame(id: u64, seq: u32, payload: &[u8]) -> Arc<[u8]> {
+fn encode_data_frame(id: u64, seq: u32, payload: &[u8]) -> Arc<Vec<u8>> {
     let mut out = Vec::with_capacity(DATA_HDR_LEN + payload.len());
     out.push(DATA_KIND_DATA);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(payload);
-    Arc::from(out)
+    Arc::new(out)
 }
 
 #[cfg(feature = "ctl")]
@@ -374,6 +376,7 @@ struct Lz4Compressor {
     enabled: bool,
     scratch: Vec<u8>,
     incomp_streak: u32,
+    skip_interval: u32,
     skip_left: u32,
 }
 
@@ -389,14 +392,17 @@ impl Lz4Compressor {
             enabled,
             scratch: vec![0u8; cap],
             incomp_streak: 0,
+            skip_interval: 0,
             skip_left: 0,
         }
     }
 
     /// Encode `chunk` as LZ4 (`DATA_KIND_DATA_LZ4`) if it shrinks by >= 6.25%
     /// (including the 4-byte `orig_len` header); otherwise fall back to raw.
+    /// After `LZ4_INCOMP_STREAK_LIMIT` misses, backs off exponentially
+    /// (`16 -> 32 -> ... -> 256` chunks) probing a single chunk per interval.
     /// Returns `(frame, was_compressed)`.
-    fn encode_frame(&mut self, id: u64, seq: u32, chunk: &[u8]) -> (Arc<[u8]>, bool) {
+    fn encode_frame(&mut self, id: u64, seq: u32, chunk: &[u8]) -> (Arc<Vec<u8>>, bool) {
         if !self.enabled || chunk.len() < LZ4_MIN_CHUNK_SIZE || chunk.len() > MAX_DECOMPRESSED_CHUNK
         {
             return (encode_data_frame(id, seq, chunk), false);
@@ -413,19 +419,26 @@ impl Lz4Compressor {
             let min_save = chunk.len() / 16; // >= 6.25% savings
             if comp_len + 4 < chunk.len().saturating_sub(min_save) {
                 self.incomp_streak = 0;
+                self.skip_interval = 0;
+                self.skip_left = 0;
                 let mut out = Vec::with_capacity(DATA_LZ4_HDR_LEN + comp_len);
                 out.push(DATA_KIND_DATA_LZ4);
                 out.extend_from_slice(&id.to_be_bytes());
                 out.extend_from_slice(&seq.to_be_bytes());
                 out.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
                 out.extend_from_slice(&self.scratch[..comp_len]);
-                return (Arc::from(out), true);
+                return (Arc::new(out), true);
             }
         }
-        self.incomp_streak = self.incomp_streak.saturating_add(1);
-        if self.incomp_streak >= LZ4_INCOMP_STREAK_LIMIT {
-            self.skip_left = LZ4_SKIP_PROBE_INTERVAL;
-            self.incomp_streak = 0;
+        if self.skip_interval > 0 {
+            self.skip_interval = (self.skip_interval * 2).min(LZ4_SKIP_PROBE_MAX);
+            self.skip_left = self.skip_interval;
+        } else {
+            self.incomp_streak = self.incomp_streak.saturating_add(1);
+            if self.incomp_streak >= LZ4_INCOMP_STREAK_LIMIT {
+                self.skip_interval = LZ4_SKIP_PROBE_INIT;
+                self.skip_left = self.skip_interval;
+            }
         }
         (encode_data_frame(id, seq, chunk), false)
     }
@@ -528,7 +541,7 @@ async fn send_stream_reliable<S, F, Fut, FL, FlFut, P>(
 ) -> Result<TransferStats, String>
 where
     S: ChunkSource,
-    F: FnMut(Arc<[u8]>) -> Fut,
+    F: FnMut(Arc<Vec<u8>>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
     FL: FnMut() -> FlFut,
     FlFut: std::future::Future<Output = Result<(), String>>,
@@ -541,7 +554,7 @@ where
     let mut next_seq: u32 = 0;
     let mut eof = false;
     // seq -> (wire_frame, sent_at, gap_hits, uncompressed_len)
-    let mut in_flight: BTreeMap<u32, (Arc<[u8]>, Instant, u32, u64)> = BTreeMap::new();
+    let mut in_flight: BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64)> = BTreeMap::new();
     let mut bytes_acked: u64 = 0;
     let mut last_progress = Instant::now();
     let mut stats = TransferStats::default();
@@ -551,10 +564,10 @@ where
     let _ = compress_lz4;
 
     let apply_ack = |ack: AckFrame,
-                     in_flight: &mut BTreeMap<u32, (Arc<[u8]>, Instant, u32, u64)>,
+                     in_flight: &mut BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64)>,
                      base: &mut u32,
                      bytes_acked: &mut u64,
-                     fast_retx: &mut Vec<Arc<[u8]>>|
+                     fast_retx: &mut Vec<Arc<Vec<u8>>>|
      -> bool {
         if ack.id != transfer_id {
             return false;
@@ -2210,16 +2223,33 @@ mod tests {
             assert!(!c);
             assert_eq!(f[0], DATA_KIND_DATA);
         }
-        assert_eq!(comp.skip_left, LZ4_SKIP_PROBE_INTERVAL);
+        assert_eq!(comp.skip_interval, LZ4_SKIP_PROBE_INIT);
+        assert_eq!(comp.skip_left, LZ4_SKIP_PROBE_INIT);
 
         // During skip window, even compressible chunks pass through raw.
         let (_, c_skip) = comp.encode_frame(1, 10, &compressible);
         assert!(!c_skip);
 
-        // After skip expires, probe re-enables compression automatically.
+        // Single failed probe doubles backoff (16 -> 32) without retrying 4x in a row.
+        comp.skip_left = 0;
+        let (_, c_probe) = comp.encode_frame(1, 11, &random_chunk);
+        assert!(!c_probe);
+        assert_eq!(comp.skip_interval, LZ4_SKIP_PROBE_INIT * 2);
+        assert_eq!(comp.skip_left, LZ4_SKIP_PROBE_INIT * 2);
+
+        // Backoff is capped at LZ4_SKIP_PROBE_MAX.
+        comp.skip_interval = LZ4_SKIP_PROBE_MAX;
+        comp.skip_left = 0;
+        let (_, _) = comp.encode_frame(1, 12, &random_chunk);
+        assert_eq!(comp.skip_interval, LZ4_SKIP_PROBE_MAX);
+
+        // After skip expires, a compressible chunk resets backoff immediately.
         comp.skip_left = 0;
         let (_, c_rec) = comp.encode_frame(1, 20, &compressible);
         assert!(c_rec);
+        assert_eq!(comp.skip_interval, 0);
+        assert_eq!(comp.skip_left, 0);
+        assert_eq!(comp.incomp_streak, 0);
     }
 
     #[test]
@@ -2290,7 +2320,7 @@ mod tests {
         let (k, fk, _) = s_rx.recv().await.unwrap();
         assert_eq!((k, fk), (IPC_FRAME_SIGNAL, recv_key));
 
-        hub.dispatch_data(sender_key, encode_data_frame(id, 0, b"hi").to_vec());
+        hub.dispatch_data(sender_key, encode_data_frame(id, 0, b"hi").as_ref().clone());
         assert_eq!(r_rx.recv().await.unwrap().0, IPC_FRAME_DATA);
 
         hub.dispatch_data(recv_key, encode_ack_frame(id, 1, 0));
