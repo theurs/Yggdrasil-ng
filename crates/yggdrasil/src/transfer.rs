@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 pub(crate) const IPC_FRAME_SIGNAL: u8 = 1;
 pub(crate) const IPC_FRAME_DATA: u8 = 2;
 const MAX_IPC_FRAME: usize = 128 * 1024;
-const RELAY_CHAN_CAP: usize = 256;
+const RELAY_CHAN_CAP: usize = 64;
 
 #[cfg(any(feature = "ctl", test))]
 const DATA_KIND_DATA: u8 = 1;
@@ -30,11 +30,13 @@ const DATA_HDR_LEN: usize = 1 + 8 + 4; // kind(1) + id(8) + seq(4)
 const ACK_FRAME_LEN: usize = 1 + 8 + 4 + 4; // kind(1) + id(8) + base(4) + bitmap(4)
 
 #[cfg(any(feature = "ctl", test))]
-const TRANSFER_CHUNK_SIZE: usize = 16 * 1024;
+const TRANSFER_CHUNK_SIZE: usize = 48 * 1024;
 #[cfg(any(feature = "ctl", test))]
-const TRANSFER_WINDOW: usize = 32; // <= 32 to fit in u32 selective-ACK bitmap (512 KiB in flight)
+const TRANSFER_WINDOW: usize = 32; // <= 32 to fit in u32 selective-ACK bitmap (1.5 MiB in flight, below ironwood 2 MiB per-flow cap)
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_RETRANSMIT_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
+#[cfg(any(feature = "ctl", test))]
+const FAST_RETRANSMIT_THRESHOLD: u32 = 3;
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(feature = "ctl")]
@@ -44,7 +46,7 @@ const TRANSFER_OFFER_RETRY: std::time::Duration = std::time::Duration::from_secs
 #[cfg(any(feature = "ctl", test))]
 const ACK_COALESCE_COUNT: u32 = 4;
 #[cfg(any(feature = "ctl", test))]
-const ACK_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+const ACK_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[cfg(any(feature = "ctl", test))]
 const STREAM_TAG_EOF: u8 = 0x00;
@@ -220,7 +222,8 @@ impl TransferHub {
     }
 }
 
-/// Write one length-prefixed IPC frame (`[kind: u8][len: u32 BE][payload]`).
+/// Write one length-prefixed IPC frame (`[kind: u8][len: u32 BE][payload]`)
+/// in a single write call to avoid splitting header and payload across TCP segments.
 pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: u8,
@@ -229,19 +232,14 @@ pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(
     if payload.len() > MAX_IPC_FRAME {
         return Err(format!("ipc frame too large: {} bytes", payload.len()));
     }
-    let mut hdr = [0u8; 5];
-    hdr[0] = kind;
-    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    let mut buf = Vec::with_capacity(5 + payload.len());
+    buf.push(kind);
+    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(payload);
     writer
-        .write_all(&hdr)
+        .write_all(&buf)
         .await
-        .map_err(|e| format!("ipc write header: {}", e))?;
-    if !payload.is_empty() {
-        writer
-            .write_all(payload)
-            .await
-            .map_err(|e| format!("ipc write payload: {}", e))?;
-    }
+        .map_err(|e| format!("ipc write: {}", e))?;
     writer
         .flush()
         .await
@@ -377,22 +375,25 @@ where
     let mut base: u32 = 0;
     let mut next_seq: u32 = 0;
     let mut eof = false;
-    let mut in_flight: BTreeMap<u32, (Vec<u8>, Instant)> = BTreeMap::new();
+    let mut in_flight: BTreeMap<u32, (Vec<u8>, Instant, u32)> = BTreeMap::new();
     let mut bytes_acked: u64 = 0;
     let mut last_progress = Instant::now();
 
     let apply_ack = |ack: AckFrame,
-                     in_flight: &mut BTreeMap<u32, (Vec<u8>, Instant)>,
+                     in_flight: &mut BTreeMap<u32, (Vec<u8>, Instant, u32)>,
                      base: &mut u32,
-                     bytes_acked: &mut u64|
+                     bytes_acked: &mut u64,
+                     fast_retx: &mut Vec<Vec<u8>>|
      -> bool {
         if ack.id != transfer_id {
             return false;
         }
         let mut progressed = false;
+        let mut newly_sacked = false;
+        let mut max_acked = ack.base.checked_sub(1);
         while let Some((&seq, _)) = in_flight.first_key_value() {
             if seq < ack.base {
-                let (_, (frame, _)) = in_flight.pop_first().unwrap();
+                let (_, (frame, _, _)) = in_flight.pop_first().unwrap();
                 *bytes_acked = bytes_acked.saturating_add(frame.len().saturating_sub(DATA_HDR_LEN) as u64);
                 progressed = true;
             } else {
@@ -406,10 +407,27 @@ where
         for offset in 1..32u32 {
             if (ack.bitmap & (1u32 << offset)) != 0 {
                 let seq = ack.base.wrapping_add(offset);
-                if let Some((frame, _)) = in_flight.remove(&seq) {
+                max_acked = Some(max_acked.map_or(seq, |m| m.max(seq)));
+                if let Some((frame, _, _)) = in_flight.remove(&seq) {
                     *bytes_acked =
                         bytes_acked.saturating_add(frame.len().saturating_sub(DATA_HDR_LEN) as u64);
                     progressed = true;
+                    newly_sacked = true;
+                }
+            }
+        }
+        if newly_sacked {
+            if let Some(hi) = max_acked {
+                let now = Instant::now();
+                for (&seq, (frame, sent_at, gap_hits)) in in_flight.iter_mut() {
+                    if seq < hi {
+                        *gap_hits = gap_hits.saturating_add(1);
+                        if *gap_hits >= FAST_RETRANSMIT_THRESHOLD {
+                            fast_retx.push(frame.clone());
+                            *sent_at = now;
+                            *gap_hits = 0;
+                        }
+                    }
                 }
             }
         }
@@ -445,7 +463,7 @@ where
                 Some(chunk) if !chunk.is_empty() => {
                     let frame = encode_data_frame(transfer_id, next_seq, &chunk);
                     send_frame(frame.clone()).await?;
-                    in_flight.insert(next_seq, (frame, Instant::now()));
+                    in_flight.insert(next_seq, (frame, Instant::now(), 0));
                     next_seq = next_seq.wrapping_add(1);
                 }
                 _ => {
@@ -462,11 +480,12 @@ where
 
         // Retransmit expired unacked chunks.
         let mut next_deadline = now + std::time::Duration::from_millis(250);
-        for (frame, sent_at) in in_flight.values_mut() {
+        for (frame, sent_at, gap_hits) in in_flight.values_mut() {
             let due = *sent_at + TRANSFER_RETRANSMIT_AFTER;
             if now >= due {
                 send_frame(frame.clone()).await?;
                 *sent_at = now;
+                *gap_hits = 0;
                 let new_due = now + TRANSFER_RETRANSMIT_AFTER;
                 if new_due < next_deadline {
                     next_deadline = new_due;
@@ -481,9 +500,25 @@ where
                 let Some(ack) = maybe_ack else {
                     return Err("connection to daemon closed".to_string());
                 };
-                let mut progressed = apply_ack(ack, &mut in_flight, &mut base, &mut bytes_acked);
+                let mut fast_retx = Vec::new();
+                let mut progressed = apply_ack(
+                    ack,
+                    &mut in_flight,
+                    &mut base,
+                    &mut bytes_acked,
+                    &mut fast_retx,
+                );
                 while let Ok(more) = ack_rx.try_recv() {
-                    progressed |= apply_ack(more, &mut in_flight, &mut base, &mut bytes_acked);
+                    progressed |= apply_ack(
+                        more,
+                        &mut in_flight,
+                        &mut base,
+                        &mut bytes_acked,
+                        &mut fast_retx,
+                    );
+                }
+                for frame in fast_retx {
+                    send_frame(frame).await?;
                 }
                 if progressed {
                     last_progress = Instant::now();
@@ -1280,6 +1315,7 @@ async fn connect_admin_transfer(
     let stream = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|e| format!("Failed to connect to admin socket at {}: {}", endpoint, e))?;
+    let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(read_half);
 

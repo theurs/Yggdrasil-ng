@@ -159,7 +159,7 @@ impl Core {
         let (proto_in_tx, mut proto_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
 
         // Create file transfer relay hub and inbound data/signal channels
-        let (transfer_in_tx, mut transfer_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(256);
+        let (transfer_in_tx, mut transfer_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
         let (transfer_sig_tx, mut transfer_sig_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
         let transfer_hub = Arc::new(crate::transfer::TransferHub::new());
 

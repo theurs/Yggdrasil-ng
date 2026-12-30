@@ -179,6 +179,7 @@ impl AdminSocket {
                     result = listener.accept() => {
                         match result {
                             Ok((stream, _)) => {
+                                let _ = stream.set_nodelay(true);
                                 let core = core.clone();
                                 tokio::spawn(async move {
                                     handle_admin_conn(stream, core).await;
