@@ -44,7 +44,7 @@ const TRANSFER_CHUNK_SIZE: usize = 48 * 1024;
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_WINDOW: usize = 32; // <= 32 to fit in u32 selective-ACK bitmap (1.5 MiB in flight, below ironwood 2 MiB per-flow cap)
 #[cfg(any(feature = "ctl", test))]
-const TRANSFER_RETRANSMIT_AFTER: std::time::Duration = std::time::Duration::from_millis(600);
+const TRANSFER_RETRANSMIT_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(any(feature = "ctl", test))]
 const FAST_RETRANSMIT_THRESHOLD: u32 = 3;
 #[cfg(any(feature = "ctl", test))]
@@ -743,9 +743,10 @@ where
             return Err("transfer timed out waiting for receiver".to_string());
         }
 
-        // Retransmit expired unacked chunks.
+        // On timeout, retransmit only the oldest unacked chunk (avoiding a
+        // full-window retransmit storm that overflows receiver queues).
         let mut next_deadline = now + std::time::Duration::from_millis(250);
-        for (frame, sent_at, gap_hits, _) in in_flight.values_mut() {
+        if let Some((frame, sent_at, gap_hits, _)) = in_flight.values_mut().next() {
             let due = *sent_at + TRANSFER_RETRANSMIT_AFTER;
             if now >= due {
                 diag.retx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1952,7 +1953,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     );
 
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    let (data_tx, mut data_rx) = mpsc::channel::<DataFrame>(RELAY_CHAN_CAP);
+    let (data_tx, mut data_rx) = mpsc::channel::<DataFrame>(RELAY_CHAN_CAP * 2);
     let (sig_tx, mut sig_rx) = mpsc::channel::<([u8; 32], TransferSignal)>(32);
     let allow_lz4 = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let allow_lz4_c = allow_lz4.clone();
@@ -1980,8 +1981,8 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
                     let lz4_ok = allow_lz4_c.load(std::sync::atomic::Ordering::Relaxed);
                     match decode_data_frame_with(body, lz4_ok) {
                         Some(df) => {
-                            if data_tx.try_send(df).is_err() {
-                                diag_r.drop.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if data_tx.send(df).await.is_err() {
+                                break;
                             }
                         }
                         None => {
@@ -2092,7 +2093,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     }
 
     let started = std::time::Instant::now();
-    let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW);
+    let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW * 2);
     let writer_ack = writer.clone();
     let diag_net = diag.clone();
     let recv_net_task = tokio::spawn(async move {
