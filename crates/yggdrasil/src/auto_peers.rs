@@ -1781,7 +1781,7 @@ fn pex_sign_bytes(pubkey: &[u8; 32], ts: u64, busy: bool, uri: &str) -> Vec<u8> 
     out
 }
 
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();

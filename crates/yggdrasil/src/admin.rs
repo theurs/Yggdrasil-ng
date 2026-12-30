@@ -477,18 +477,10 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
 
         "getsessions" => {
             let sessions = core.get_sessions().await;
+            let relays = core.get_relay_overrides();
             let sessions_json: Vec<serde_json::Value> = sessions
                 .iter()
-                .map(|s| {
-                    let address = addr_for_key(&s.key);
-                    serde_json::json!({
-                        "key": hex::encode(s.key),
-                        "address": address.to_string(),
-                        "bytes_sent": s.bytes_sent,
-                        "bytes_recvd": s.bytes_recvd,
-                        "uptime": s.uptime_seconds,
-                    })
-                })
+                .map(|s| session_to_json(s, relays.get(&s.key)))
                 .collect();
             Ok(serde_json::json!({ "sessions": sessions_json }))
         }
@@ -543,18 +535,10 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
                 }))
                 .collect();
 
+            let relays = core.get_relay_overrides();
             let sessions_json: Vec<serde_json::Value> = sessions
                 .iter()
-                .map(|s| {
-                    let address = addr_for_key(&s.key);
-                    serde_json::json!({
-                        "key": hex::encode(s.key),
-                        "address": address.to_string(),
-                        "uptime": s.uptime_seconds,
-                        "bytes_sent": s.bytes_sent,
-                        "bytes_recvd": s.bytes_recvd,
-                    })
-                })
+                .map(|s| session_to_json(s, relays.get(&s.key)))
                 .collect();
 
             let pending_lookups: Vec<serde_json::Value> = snap.pending_lookups
@@ -665,17 +649,10 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
                 })
                 .collect();
 
+            let relays = core.get_relay_overrides();
             let sessions_json: Vec<serde_json::Value> = sessions
                 .iter()
-                .map(|s| {
-                    serde_json::json!({
-                        "key": hex::encode(s.key),
-                        "address": addr_for_key(&s.key).to_string(),
-                        "bytes_sent": s.bytes_sent,
-                        "bytes_recvd": s.bytes_recvd,
-                        "uptime": s.uptime_seconds,
-                    })
-                })
+                .map(|s| session_to_json(s, relays.get(&s.key)))
                 .collect();
 
             let pending_lookups: Vec<serde_json::Value> = snap
@@ -905,6 +882,33 @@ async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_js
     }
 }
 
+fn session_to_json(
+    s: &ironwood::SessionEntry,
+    relay: Option<&crate::core::RelayRouteInfo>,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "key": hex::encode(s.key),
+        "address": addr_for_key(&s.key).to_string(),
+        "bytes_sent": s.bytes_sent,
+        "bytes_recvd": s.bytes_recvd,
+        "uptime": s.uptime_seconds,
+    });
+    if let (Some(r), Some(map)) = (relay, obj.as_object_mut()) {
+        map.insert("relay".to_string(), serde_json::json!(hex::encode(r.relay_key)));
+        map.insert("relay_role".to_string(), serde_json::json!(r.role));
+        if let Some(ms) = r.rtt_ms {
+            map.insert("relay_rtt_ms".to_string(), serde_json::json!(ms));
+        }
+        if let (Some(recv), Some(sent)) = (r.received, r.sent) {
+            map.insert(
+                "relay_probes".to_string(),
+                serde_json::json!(format!("{}/{}", recv, sent)),
+            );
+        }
+    }
+    obj
+}
+
 async fn write_response(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: &AdminResponse) -> Result<(), std::io::Error> {
     let json = serde_json::to_string(resp).unwrap_or_default();
     writer.write_all(json.as_bytes()).await?;
@@ -931,5 +935,30 @@ mod tests {
             redact_uri_password("tls://host:443?key=abcd"),
             "tls://host:443?key=abcd"
         );
+    }
+
+    #[test]
+    fn session_to_json_includes_optional_relay_metadata() {
+        let s = ironwood::SessionEntry {
+            key: [0x11u8; 32],
+            uptime_seconds: 12.5,
+            bytes_sent: 100,
+            bytes_recvd: 200,
+        };
+        let plain = session_to_json(&s, None);
+        assert!(plain.get("relay").is_none());
+
+        let info = crate::core::RelayRouteInfo {
+            relay_key: [0xabu8; 32],
+            rtt_ms: Some(134.2),
+            received: Some(3),
+            sent: Some(3),
+            role: "initiator",
+        };
+        let with_relay = session_to_json(&s, Some(&info));
+        assert_eq!(with_relay["relay"], hex::encode([0xabu8; 32]));
+        assert_eq!(with_relay["relay_role"], "initiator");
+        assert_eq!(with_relay["relay_probes"], "3/3");
+        assert!((with_relay["relay_rtt_ms"].as_f64().unwrap() - 134.2).abs() < 0.01);
     }
 }

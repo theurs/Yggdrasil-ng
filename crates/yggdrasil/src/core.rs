@@ -25,6 +25,16 @@ const TYPE_SESSION_PROTO: u8 = 0x02;
 /// Filled in after Core and RWC are both created.
 pub type PathNotifySlot = Arc<std::sync::Mutex<Option<Arc<ReadWriteCloser>>>>;
 
+/// Snapshot of the active e2e-selected 1-hop relay pin for a session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelayRouteInfo {
+    pub relay_key: [u8; 32],
+    pub rtt_ms: Option<f64>,
+    pub received: Option<usize>,
+    pub sent: Option<usize>,
+    pub role: &'static str,
+}
+
 /// Core wraps an ironwood EncryptedPacketConn with session type handling
 /// and TCP link management.
 pub struct Core {
@@ -59,6 +69,8 @@ pub struct Core {
     tun_info: std::sync::Mutex<Option<(String, u64)>>,
     /// Active configuration file path (`None` under `--autoconf`).
     config_path: std::sync::Mutex<Option<String>>,
+    /// Active e2e-selected 1-hop relay pins (`dest_key -> info`), for diagnostics/admin.
+    relay_overrides: std::sync::Mutex<std::collections::HashMap<[u8; 32], RelayRouteInfo>>,
     external_ifaces_tx: watch::Sender<Vec<NetworkInterface>>,
     external_ifaces_rx: watch::Receiver<Vec<NetworkInterface>>,
 }
@@ -168,6 +180,7 @@ impl Core {
             multicast: Mutex::new(None),
             tun_info: std::sync::Mutex::new(None),
             config_path: std::sync::Mutex::new(None),
+            relay_overrides: std::sync::Mutex::new(std::collections::HashMap::new()),
             external_ifaces_tx,
             external_ifaces_rx,
         });
@@ -496,6 +509,41 @@ impl Core {
     /// Pin or clear a preferred 1-hop relay peer for outbound traffic to `dest`.
     pub fn set_relay_override(&self, dest: [u8; 32], relay_key: Option<[u8; 32]>) {
         self.inner.set_relay_override(dest, relay_key);
+        if let Ok(mut map) = self.relay_overrides.lock() {
+            match relay_key {
+                Some(rk) => {
+                    map.insert(
+                        dest,
+                        RelayRouteInfo {
+                            relay_key: rk,
+                            rtt_ms: None,
+                            received: None,
+                            sent: None,
+                            role: "peer",
+                        },
+                    );
+                }
+                None => {
+                    map.remove(&dest);
+                }
+            }
+        }
+    }
+
+    /// Pin a preferred 1-hop relay peer for `dest` along with its probe metadata.
+    pub fn set_relay_override_info(&self, dest: [u8; 32], info: RelayRouteInfo) {
+        self.inner.set_relay_override(dest, Some(info.relay_key));
+        if let Ok(mut map) = self.relay_overrides.lock() {
+            map.insert(dest, info);
+        }
+    }
+
+    /// Snapshot all active shared-relay pins (for admin API / diagnostics).
+    pub fn get_relay_overrides(&self) -> std::collections::HashMap<[u8; 32], RelayRouteInfo> {
+        self.relay_overrides
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     /// External nudge to force an immediate router refresh / re-announce.

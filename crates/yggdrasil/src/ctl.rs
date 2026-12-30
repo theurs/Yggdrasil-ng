@@ -258,7 +258,7 @@ pub async fn run_ctl(
                 if sessions.is_empty() {
                     println!("No active sessions.");
                 } else {
-                    let header = vec!["Public Key", "IP Address", "Uptime", "RX", "TX"];
+                    let header = vec!["Public Key", "IP Address", "Via", "Uptime", "RX", "TX"];
                     print_table(&header, &session_rows(sessions));
                 }
             }
@@ -330,7 +330,7 @@ pub async fn run_ctl(
             if let Some(sessions) = response.get("sessions").and_then(|v| v.as_array()) {
                 if !sessions.is_empty() {
                     println!("\n  Active sessions:");
-                    let header = vec!["Key", "IP Address", "Uptime", "RX", "TX"];
+                    let header = vec!["Key", "IP Address", "Via", "Uptime", "RX", "TX"];
                     print_table(&header, &session_rows(sessions));
                 } else {
                     println!("\n  No active sessions.");
@@ -346,15 +346,31 @@ pub async fn run_ctl(
     Ok(())
 }
 
+fn format_session_via(s: &serde_json::Value) -> String {
+    let Some(relay) = s.get("relay").and_then(|v| v.as_str()).filter(|r| !r.is_empty()) else {
+        return "-".to_string();
+    };
+    let short = if relay.len() > 8 { &relay[..8] } else { relay };
+    let probes = s.get("relay_probes").and_then(|v| v.as_str());
+    let rtt = s.get("relay_rtt_ms").and_then(|v| v.as_f64());
+    match (probes, rtt) {
+        (Some(p), Some(ms)) => format!("{} ({}, {:.0}ms)", short, p, ms),
+        (None, Some(ms)) => format!("{} ({:.0}ms)", short, ms),
+        (Some(p), None) => format!("{} ({})", short, p),
+        (None, None) => short.to_string(),
+    }
+}
+
 fn session_rows(sessions: &[serde_json::Value]) -> Vec<Vec<String>> {
     sessions.iter().map(|s| {
+        let via = format_session_via(s);
         let uptime = s.get("uptime").and_then(|v| v.as_f64())
             .map(format_uptime).unwrap_or_else(|| "-".into());
         let rx = s.get("bytes_recvd").and_then(|v| v.as_u64())
             .map(format_bytes).unwrap_or_else(|| "-".into());
         let tx = s.get("bytes_sent").and_then(|v| v.as_u64())
             .map(format_bytes).unwrap_or_else(|| "-".into());
-        vec![json_str(s, "key"), json_str(s, "address"), uptime, rx, tx]
+        vec![json_str(s, "key"), json_str(s, "address"), via, uptime, rx, tx]
     }).collect()
 }
 
@@ -1292,7 +1308,7 @@ fn format_dumplogs(r: &serde_json::Value) -> String {
     if sessions.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
-        let header = ["Key", "IP Address", "Uptime", "RX", "TX"];
+        let header = ["Key", "IP Address", "Via", "Uptime", "RX", "TX"];
         for line in format_table(&header, &session_rows(sessions), None, None) {
             let _ = writeln!(out, "{}", line);
         }
@@ -1442,6 +1458,25 @@ mod tests {
     fn fit_line_clamps_narrow_terminal() {
         assert_eq!(fit_line("abcdef", 4), "abc…");
         assert_eq!(fit_line("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn format_session_via_renders_relay_details() {
+        assert_eq!(format_session_via(&serde_json::json!({})), "-");
+        assert_eq!(
+            format_session_via(&serde_json::json!({
+                "relay": "5794dc7d48f9f3b7",
+            })),
+            "5794dc7d"
+        );
+        assert_eq!(
+            format_session_via(&serde_json::json!({
+                "relay": "5794dc7d48f9f3b7",
+                "relay_probes": "3/3",
+                "relay_rtt_ms": 134.4,
+            })),
+            "5794dc7d (3/3, 134ms)"
+        );
     }
 
     #[test]

@@ -109,7 +109,9 @@ const RELAY_SESSION_GRACE: Duration = Duration::from_secs(60);
 #[cfg(feature = "quic")]
 const RELAY_SELECT_INTERVAL: Duration = Duration::from_secs(45);
 #[cfg(feature = "quic")]
-const RELAY_NO_SUPPORT_COOLDOWN: Duration = Duration::from_secs(600);
+const RELAY_NO_SUPPORT_COOLDOWNS_SECS: &[u64] = &[60, 300, 600];
+#[cfg(feature = "quic")]
+const RELAY_MIN_RECHECK_GAP: Duration = Duration::from_secs(10);
 #[cfg(feature = "quic")]
 const RELAY_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 #[cfg(feature = "quic")]
@@ -129,7 +131,19 @@ const RELAY_SWITCH_MIN_DIFF: Duration = Duration::from_millis(20);
 #[cfg(feature = "quic")]
 const RELAY_SWITCH_WINS_NEEDED: u32 = 2;
 #[cfg(feature = "quic")]
+const RELAY_SWITCH_WINS_LOADED: u32 = 3;
+#[cfg(feature = "quic")]
+const RELAY_LOADED_RATE_BPS: usize = 64 * 1024;
+#[cfg(feature = "quic")]
 const RELAY_PIN_TTL: Duration = Duration::from_secs(180);
+#[cfg(feature = "quic")]
+const RELAY_LIST_REQ_COOLDOWN: Duration = Duration::from_secs(15);
+#[cfg(feature = "quic")]
+const RELAY_PROBE_WINDOW: Duration = Duration::from_secs(10);
+#[cfg(feature = "quic")]
+const RELAY_PROBE_MAX_PER_WINDOW: u32 = 32;
+#[cfg(feature = "quic")]
+const RELAY_SELECT_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JumperSettings {
@@ -195,12 +209,62 @@ fn parse_key_hex(s: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
+/// Check whether a connected peer URI may be shared in `RelayListRes`
+/// (excludes password-protected links, LAN/private/VPN IPs, and overlays).
+/// Allows `quic://` relays unlike `auto_peers::is_public_routable_uri`.
+#[cfg(any(feature = "quic", test))]
+fn is_shareable_relay_peer(uri: &str) -> bool {
+    let Ok(url) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "tcp" | "tls" | "ws" | "wss" | "quic") {
+        return false;
+    }
+    if url.query_pairs().any(|(k, _)| k == "password") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".onion")
+        || lower.ends_with(".b32.i2p")
+        || lower.contains('%')
+    {
+        return false;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return crate::auto_peers::is_public_ip(ip);
+    }
+    true
+}
+
+#[cfg(feature = "quic")]
+fn median_duration(samples: &mut [Duration]) -> Duration {
+    if samples.is_empty() {
+        return Duration::MAX;
+    }
+    samples.sort_unstable();
+    let mid = samples.len() / 2;
+    if samples.len() % 2 == 1 {
+        samples[mid]
+    } else {
+        (samples[mid - 1] + samples[mid]) / 2
+    }
+}
+
 #[cfg(feature = "quic")]
 #[derive(Clone, Debug)]
 struct RelayProbeStat {
     key: [u8; 32],
     received: usize,
-    avg_rtt: Duration,
+    rtt: Duration,
 }
 
 #[cfg(feature = "quic")]
@@ -218,6 +282,8 @@ struct RelaySelectState {
     selected: Option<[u8; 32]>,
     pending_candidate: Option<[u8; 32]>,
     pending_wins: u32,
+    no_support_step: usize,
+    last_check: Option<Instant>,
     next_check: Option<Instant>,
 }
 
@@ -226,7 +292,106 @@ impl RelaySelectState {
     fn reset_on_wake(&mut self) {
         self.pending_candidate = None;
         self.pending_wins = 0;
+        self.no_support_step = 0;
+        self.last_check = None;
         self.next_check = None;
+    }
+
+    fn record_no_support(&mut self, now: Instant) {
+        let idx = self
+            .no_support_step
+            .min(RELAY_NO_SUPPORT_COOLDOWNS_SECS.len() - 1);
+        self.next_check = Some(now + Duration::from_secs(RELAY_NO_SUPPORT_COOLDOWNS_SECS[idx]));
+        self.no_support_step =
+            (self.no_support_step + 1).min(RELAY_NO_SUPPORT_COOLDOWNS_SECS.len());
+    }
+
+    fn nudge_recheck(&mut self, now: Instant) {
+        if self.in_flight || self.no_support_step > 0 {
+            return;
+        }
+        let earliest = self
+            .last_check
+            .map_or(now, |t| t + RELAY_MIN_RECHECK_GAP)
+            .max(now);
+        if self.next_check.map_or(true, |cur| earliest < cur) {
+            self.next_check = Some(earliest);
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Default)]
+struct RelayRateLimiter {
+    list_req: HashMap<[u8; 32], Instant>,
+    probe_win: HashMap<[u8; 32], (Instant, u32)>,
+    select_req: HashMap<[u8; 32], Instant>,
+}
+
+#[cfg(feature = "quic")]
+impl RelayRateLimiter {
+    fn allow_list_req(&mut self, from: [u8; 32], now: Instant, cooldown: Duration) -> bool {
+        if self
+            .list_req
+            .get(&from)
+            .map_or(false, |t| now.duration_since(*t) < cooldown)
+        {
+            return false;
+        }
+        if self.list_req.len() > 256 {
+            self.list_req
+                .retain(|_, t| now.duration_since(*t) < cooldown);
+        }
+        self.list_req.insert(from, now);
+        true
+    }
+
+    fn allow_probe(
+        &mut self,
+        from: [u8; 32],
+        now: Instant,
+        window: Duration,
+        max_per_window: u32,
+    ) -> bool {
+        if self.probe_win.len() > 256 {
+            self.probe_win
+                .retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        let entry = self.probe_win.entry(from).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            return true;
+        }
+        if entry.1 >= max_per_window {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn allow_select(
+        &mut self,
+        from: [u8; 32],
+        now: Instant,
+        cooldown: Duration,
+        is_clear: bool,
+    ) -> bool {
+        if is_clear {
+            return true;
+        }
+        if self
+            .select_req
+            .get(&from)
+            .map_or(false, |t| now.duration_since(*t) < cooldown)
+        {
+            return false;
+        }
+        if self.select_req.len() > 256 {
+            self.select_req
+                .retain(|_, t| now.duration_since(*t) < cooldown);
+        }
+        self.select_req.insert(from, now);
+        true
     }
 }
 
@@ -238,11 +403,15 @@ struct PendingRelayWaits {
 }
 
 #[cfg(feature = "quic")]
-fn evaluate_relay_switch(state: &mut RelaySelectState, stats: &[RelayProbeStat]) -> RelayDecision {
+fn evaluate_relay_switch(
+    state: &mut RelaySelectState,
+    stats: &[RelayProbeStat],
+    cur_loaded: bool,
+) -> RelayDecision {
     let best = stats
         .iter()
         .filter(|s| s.received > 0)
-        .max_by(|a, b| a.received.cmp(&b.received).then_with(|| b.avg_rtt.cmp(&a.avg_rtt)));
+        .max_by(|a, b| a.received.cmp(&b.received).then_with(|| b.rtt.cmp(&a.rtt)));
 
     let Some(best) = best else {
         state.pending_candidate = None;
@@ -283,9 +452,9 @@ fn evaluate_relay_switch(state: &mut RelaySelectState, stats: &[RelayProbeStat])
         }
         true
     } else if best.received == cur.received {
-        cur.avg_rtt.saturating_sub(best.avg_rtt) >= RELAY_SWITCH_MIN_DIFF
-            && best.avg_rtt.saturating_mul(RELAY_SWITCH_RATIO_DEN)
-                <= cur.avg_rtt.saturating_mul(RELAY_SWITCH_RATIO_NUM)
+        cur.rtt.saturating_sub(best.rtt) >= RELAY_SWITCH_MIN_DIFF
+            && best.rtt.saturating_mul(RELAY_SWITCH_RATIO_DEN)
+                <= cur.rtt.saturating_mul(RELAY_SWITCH_RATIO_NUM)
     } else {
         false
     };
@@ -297,7 +466,12 @@ fn evaluate_relay_switch(state: &mut RelaySelectState, stats: &[RelayProbeStat])
             state.pending_candidate = Some(best.key);
             state.pending_wins = 1;
         }
-        if state.pending_wins >= RELAY_SWITCH_WINS_NEEDED {
+        let wins_needed = if cur_loaded {
+            RELAY_SWITCH_WINS_LOADED
+        } else {
+            RELAY_SWITCH_WINS_NEEDED
+        };
+        if state.pending_wins >= wins_needed {
             state.pending_candidate = None;
             state.pending_wins = 0;
             return RelayDecision::Switch(best.key);
@@ -327,6 +501,15 @@ async fn send_relay_select(core: &Core, peer_key: [u8; 32], relay: Option<[u8; 3
         relay: relay.map(hex::encode),
     };
     if let Ok(bytes) = serde_json::to_vec(&msg) {
+        if let Some(rk) = relay {
+            if core
+                .send_jumper_message_via(peer_key, rk, bytes.clone())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
         let _ = core.proto_handler().send_jumper_message(peer_key, bytes).await;
     }
 }
@@ -420,8 +603,7 @@ async fn probe_shared_relays(
         let waits_c = waits.clone();
         let relay_hex = hex::encode(relay_key);
         set.spawn(async move {
-            let mut received = 0usize;
-            let mut rtt_sum = Duration::ZERO;
+            let mut rtts = Vec::with_capacity(RELAY_PROBE_COUNT);
             for _ in 0..RELAY_PROBE_COUNT {
                 let probe_id: u64 = rand::random();
                 let (ptx, prx) = tokio::sync::oneshot::channel();
@@ -451,8 +633,7 @@ async fn probe_shared_relays(
                 }
                 match tokio::time::timeout(RELAY_PROBE_REPLY_TIMEOUT, prx).await {
                     Ok(Ok(())) => {
-                        received += 1;
-                        rtt_sum += t0.elapsed();
+                        rtts.push(t0.elapsed());
                     }
                     _ => {
                         if let Ok(mut w) = waits_c.lock() {
@@ -461,15 +642,12 @@ async fn probe_shared_relays(
                     }
                 }
             }
-            let avg_rtt = if received > 0 {
-                rtt_sum / (received as u32)
-            } else {
-                Duration::MAX
-            };
+            let received = rtts.len();
+            let rtt = median_duration(&mut rtts);
             RelayProbeStat {
                 key: relay_key,
                 received,
-                avg_rtt,
+                rtt,
             }
         });
     }
@@ -1238,6 +1416,7 @@ struct StunResolver {
     v4_no_route_until: Option<Instant>,
     v6_no_route_until: Option<Instant>,
     last_warn: Option<Instant>,
+    last_logged: Option<(Vec<SocketAddr>, bool)>,
 }
 
 #[cfg(feature = "quic")]
@@ -1249,6 +1428,7 @@ impl StunResolver {
         self.v4_no_route_until = None;
         self.v6_no_route_until = None;
         self.last_warn = None;
+        self.last_logged = None;
     }
 
     fn invalidate_if_stale(&mut self) {
@@ -1342,11 +1522,26 @@ impl StunResolver {
             symmetric,
             updated: Instant::now(),
         };
-        tracing::info!(
-            "jumper: STUN cands={:?} symmetric={}",
-            new_cache.cands,
-            new_cache.symmetric
-        );
+        let changed = self
+            .last_logged
+            .as_ref()
+            .map_or(true, |(prev_c, prev_s)| {
+                prev_c != &new_cache.cands || *prev_s != new_cache.symmetric
+            });
+        if changed {
+            self.last_logged = Some((new_cache.cands.clone(), new_cache.symmetric));
+            tracing::info!(
+                "jumper: STUN cands={:?} symmetric={}",
+                new_cache.cands,
+                new_cache.symmetric
+            );
+        } else {
+            tracing::debug!(
+                "jumper: STUN cands={:?} symmetric={}",
+                new_cache.cands,
+                new_cache.symmetric
+            );
+        }
         self.cache = Some(new_cache.clone());
         Some(new_cache)
     }
@@ -1499,6 +1694,8 @@ struct PeerJumpState {
     penalty_step: usize,
     disconnects: VecDeque<Instant>,
     last_attempt_id: u64,
+    last_fail_reason: Option<String>,
+    last_responder_fail: Option<String>,
 }
 
 #[cfg(feature = "quic")]
@@ -1536,6 +1733,8 @@ impl PeerJumpState {
         self.fail_step = 0;
         self.no_answer_step = 0;
         self.cooldown_until = None;
+        self.last_fail_reason = None;
+        self.last_responder_fail = None;
     }
 
     fn record_stable(&mut self) {
@@ -1544,6 +1743,8 @@ impl PeerJumpState {
         self.penalty_step = 0;
         self.cooldown_until = None;
         self.disconnects.clear();
+        self.last_fail_reason = None;
+        self.last_responder_fail = None;
     }
 
     fn reset_on_wake(&mut self) {
@@ -1552,6 +1753,24 @@ impl PeerJumpState {
         self.no_answer_step = 0;
         self.penalty_step = 0;
         self.disconnects.clear();
+        self.last_fail_reason = None;
+        self.last_responder_fail = None;
+    }
+
+    fn should_log_fail(&mut self, reason: &str) -> bool {
+        if self.last_fail_reason.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_fail_reason = Some(reason.to_string());
+        true
+    }
+
+    fn should_log_responder_fail(&mut self, reason: &str) -> bool {
+        if self.last_responder_fail.as_deref() == Some(reason) {
+            return false;
+        }
+        self.last_responder_fail = Some(reason.to_string());
+        true
     }
 
     /// Returns true if the disconnect triggered a flap penalty.
@@ -1590,6 +1809,10 @@ enum AttemptOutcome {
     },
     Skipped {
         key: [u8; 32],
+    },
+    ResponderDone {
+        key: [u8; 32],
+        fail_reason: Option<String>,
     },
 }
 
@@ -1660,6 +1883,9 @@ async fn jumper_loop(
     let mut relay_links: HashMap<[u8; 32], (String, Option<Instant>)> = HashMap::new();
     let mut relay_select_states: HashMap<[u8; 32], RelaySelectState> = HashMap::new();
     let mut relay_pins: HashMap<[u8; 32], ([u8; 32], Instant)> = HashMap::new();
+    let mut relay_rl = RelayRateLimiter::default();
+    let mut peer_events = core.subscribe_peer_events();
+    let mut events_open = true;
     let mut pending_answers: HashMap<
         u64,
         tokio::sync::oneshot::Sender<(Vec<SocketAddr>, bool, Option<u64>, Vec<String>)>,
@@ -1748,16 +1974,70 @@ async fn jumper_loop(
                         } else {
                             st.record_fail(now);
                         }
-                        tracing::info!(
-                            "jumper: attempt to {} failed: {} (cooldown={}s)",
-                            short_key(&key),
-                            reason,
-                            st.cooldown_secs_left(now)
-                        );
+                        if st.should_log_fail(&reason) {
+                            tracing::info!(
+                                "jumper: attempt to {} failed: {} (cooldown={}s)",
+                                short_key(&key),
+                                reason,
+                                st.cooldown_secs_left(now)
+                            );
+                        } else {
+                            tracing::debug!(
+                                "jumper: attempt to {} failed: {} (cooldown={}s)",
+                                short_key(&key),
+                                reason,
+                                st.cooldown_secs_left(now)
+                            );
+                        }
                     }
                     AttemptOutcome::Skipped { key } => {
                         let st = peer_states.entry(key).or_default();
                         st.in_flight = false;
+                    }
+                    AttemptOutcome::ResponderDone { key, fail_reason } => {
+                        let st = peer_states.entry(key).or_default();
+                        st.in_flight = false;
+                        match fail_reason {
+                            None => {
+                                st.last_responder_fail = None;
+                            }
+                            Some(reason) => {
+                                if st.should_log_responder_fail(&reason) {
+                                    tracing::info!(
+                                        "jumper: responder punch to {} ({}) failed",
+                                        short_key(&key),
+                                        reason
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        "jumper: responder punch to {} ({}) failed",
+                                        short_key(&key),
+                                        reason
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ev = peer_events.recv(), if events_open => {
+                match ev {
+                    Ok(crate::links::PeerEvent::Connected { key, uri, inbound: _ }) => {
+                        let shareable =
+                            !can_use_relay_fallback(&core) || is_shareable_relay_peer(&uri);
+                        if shareable {
+                            let now = Instant::now();
+                            for (&peer_key, rs) in relay_select_states.iter_mut() {
+                                if peer_key != key && rs.selected != Some(key) {
+                                    rs.nudge_recheck(now);
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        events_open = false;
                     }
                 }
             }
@@ -1767,13 +2047,38 @@ async fn jumper_loop(
                     RelayCheckOutcome::NoSupport { key } => {
                         let st = relay_select_states.entry(key).or_default();
                         st.in_flight = false;
-                        st.next_check = Some(now + RELAY_NO_SUPPORT_COOLDOWN);
+                        st.last_check = Some(now);
+                        st.record_no_support(now);
+                        tracing::debug!(
+                            "jumper: relay list request to {} timed out/unsupported (backoff={}s)",
+                            short_key(&key),
+                            st.next_check
+                                .and_then(|t| t.checked_duration_since(now))
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0)
+                        );
                     }
                     RelayCheckOutcome::Done { key, stats } => {
+                        let is_direct = core.active_links.has_key(&key).await;
+                        let cur_selected =
+                            relay_select_states.get(&key).and_then(|s| s.selected);
+                        let cur_loaded = if !is_direct {
+                            match cur_selected {
+                                Some(cur_key) => core.get_peers().await.iter().any(|p| {
+                                    p.up && p.key == cur_key
+                                        && p.rx_rate.max(p.tx_rate) >= RELAY_LOADED_RATE_BPS
+                                }),
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
                         let st = relay_select_states.entry(key).or_default();
                         st.in_flight = false;
+                        st.last_check = Some(now);
+                        st.no_support_step = 0;
                         st.next_check = Some(now + RELAY_SELECT_INTERVAL);
-                        if core.active_links.has_key(&key).await {
+                        if is_direct {
                             if st.selected.take().is_some() {
                                 core.set_relay_override(key, None);
                                 send_relay_select(&core, key, None).await;
@@ -1781,11 +2086,20 @@ async fn jumper_loop(
                             continue;
                         }
                         let prev = st.selected;
-                        match evaluate_relay_switch(st, &stats) {
+                        match evaluate_relay_switch(st, &stats, cur_loaded) {
                             RelayDecision::Switch(new_relay) => {
                                 let new_stat = stats.iter().find(|s| s.key == new_relay);
                                 st.selected = Some(new_relay);
-                                core.set_relay_override(key, Some(new_relay));
+                                core.set_relay_override_info(
+                                    key,
+                                    crate::core::RelayRouteInfo {
+                                        relay_key: new_relay,
+                                        rtt_ms: new_stat.map(|s| s.rtt.as_secs_f64() * 1000.0),
+                                        received: new_stat.map(|s| s.received),
+                                        sent: Some(RELAY_PROBE_COUNT),
+                                        role: "initiator",
+                                    },
+                                );
                                 send_relay_select(&core, key, Some(new_relay)).await;
                                 if let Some(prev_key) = prev {
                                     let prev_stat = stats.iter().find(|s| s.key == prev_key);
@@ -1794,11 +2108,11 @@ async fn jumper_loop(
                                         short_key(&key),
                                         short_key(&prev_key),
                                         prev_stat
-                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.avg_rtt.as_secs_f64() * 1000.0))
+                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.rtt.as_secs_f64() * 1000.0))
                                             .unwrap_or_else(|| "gone".to_string()),
                                         short_key(&new_relay),
                                         new_stat
-                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.avg_rtt.as_secs_f64() * 1000.0))
+                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.rtt.as_secs_f64() * 1000.0))
                                             .unwrap_or_else(|| "n/a".to_string()),
                                     );
                                 } else {
@@ -1807,22 +2121,32 @@ async fn jumper_loop(
                                         short_key(&new_relay),
                                         short_key(&key),
                                         new_stat
-                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.avg_rtt.as_secs_f64() * 1000.0))
+                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.rtt.as_secs_f64() * 1000.0))
                                             .unwrap_or_else(|| "n/a".to_string()),
                                     );
                                 }
                             }
                             RelayDecision::Keep(cur_relay) => {
+                                let cur_stat = stats.iter().find(|s| s.key == cur_relay);
+                                core.set_relay_override_info(
+                                    key,
+                                    crate::core::RelayRouteInfo {
+                                        relay_key: cur_relay,
+                                        rtt_ms: cur_stat.map(|s| s.rtt.as_secs_f64() * 1000.0),
+                                        received: cur_stat.map(|s| s.received),
+                                        sent: Some(RELAY_PROBE_COUNT),
+                                        role: "initiator",
+                                    },
+                                );
                                 // Refresh responder TTL.
                                 send_relay_select(&core, key, Some(cur_relay)).await;
                                 if tracing::enabled!(tracing::Level::DEBUG) {
-                                    let cur_stat = stats.iter().find(|s| s.key == cur_relay);
                                     tracing::debug!(
                                         "jumper: keeping shared relay {} for {} ({})",
                                         short_key(&cur_relay),
                                         short_key(&key),
                                         cur_stat
-                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.avg_rtt.as_secs_f64() * 1000.0))
+                                            .map(|s| format!("{}/{}, {:.0}ms", s.received, RELAY_PROBE_COUNT, s.rtt.as_secs_f64() * 1000.0))
                                             .unwrap_or_else(|| "n/a".to_string()),
                                     );
                                 }
@@ -1851,10 +2175,17 @@ async fn jumper_loop(
                 };
                 match sig {
                     JumperSignal::RelayListReq { id } => {
+                        if !relay_rl.allow_list_req(from_key, Instant::now(), RELAY_LIST_REQ_COOLDOWN) {
+                            continue;
+                        }
+                        let open_mesh = can_use_relay_fallback(&core);
                         let my_peers = core.active_links.get_peers().await;
                         let mut keys = Vec::new();
                         for p in my_peers {
                             if p.up && p.key != [0u8; 32] && p.key != core.public_key && p.key != from_key {
+                                if open_mesh && !is_shareable_relay_peer(&p.uri) {
+                                    continue;
+                                }
                                 let h = hex::encode(p.key);
                                 if !keys.contains(&h) {
                                     keys.push(h);
@@ -1877,6 +2208,14 @@ async fn jumper_loop(
                         }
                     }
                     JumperSignal::RelayProbe { id, relay } => {
+                        if !relay_rl.allow_probe(
+                            from_key,
+                            Instant::now(),
+                            RELAY_PROBE_WINDOW,
+                            RELAY_PROBE_MAX_PER_WINDOW,
+                        ) {
+                            continue;
+                        }
                         let Some(relay_key) = parse_key_hex(&relay) else {
                             continue;
                         };
@@ -1905,7 +2244,16 @@ async fn jumper_loop(
                         if from_key <= core.public_key {
                             continue;
                         }
-                        match relay.as_deref().and_then(parse_key_hex) {
+                        let parsed_relay = relay.as_deref().and_then(parse_key_hex);
+                        if !relay_rl.allow_select(
+                            from_key,
+                            Instant::now(),
+                            RELAY_SELECT_COOLDOWN,
+                            parsed_relay.is_none(),
+                        ) {
+                            continue;
+                        }
+                        match parsed_relay {
                             Some(relay_key) if core.active_links.has_key(&relay_key).await => {
                                 let changed = relay_pins
                                     .get(&from_key)
@@ -2022,13 +2370,19 @@ async fn jumper_loop(
                         let done_c = done_tx.clone();
                         tokio::spawn(async move {
                             let acked = fam.punch(&remote_cands, token).await;
-                            if let Some(addr) = acked.first() {
+                            let fail_reason = if let Some(addr) = acked.first() {
                                 tracing::debug!("jumper: responder punch ok to {} ({})", short_key(&from_key), addr);
+                                None
                             } else {
-                                tracing::info!("jumper: responder punch to {} ({:?}) failed", short_key(&from_key), remote_cands);
-                            }
+                                Some(format!("{:?}", remote_cands))
+                            };
                             // Server side accepts in accept_loop; release in_flight after punch window.
-                            let _ = done_c.send(AttemptOutcome::Skipped { key: from_key }).await;
+                            let _ = done_c
+                                .send(AttemptOutcome::ResponderDone {
+                                    key: from_key,
+                                    fail_reason,
+                                })
+                                .await;
                         });
                     }
                 }
@@ -2789,6 +3143,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn is_shareable_relay_peer_filters_private_password_and_lan() {
+        assert!(is_shareable_relay_peer("quic://45.150.67.99:51328"));
+        assert!(is_shareable_relay_peer("quic://kashtan23.dns.army:7776"));
+        assert!(is_shareable_relay_peer("tls://194.147.35.30:54734"));
+        assert!(is_shareable_relay_peer("tcp://kunsun-proxy.dns.army:7779"));
+        assert!(!is_shareable_relay_peer("quic://10.8.3.4:56340"));
+        assert!(!is_shareable_relay_peer("tls://192.168.1.10:443"));
+        assert!(!is_shareable_relay_peer("tls://1.1.1.1:443?password=secret"));
+        assert!(!is_shareable_relay_peer("tls://[fe80::b0f6:c26e:ba3d:108f%Ethernet]:49693"));
+        assert!(!is_shareable_relay_peer("tls://localhost:443"));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn median_duration_ignores_outliers() {
+        let mut odd = [
+            Duration::from_millis(500),
+            Duration::from_millis(120),
+            Duration::from_millis(125),
+        ];
+        assert_eq!(median_duration(&mut odd), Duration::from_millis(125));
+
+        let mut even = [Duration::from_millis(100), Duration::from_millis(140)];
+        assert_eq!(median_duration(&mut even), Duration::from_millis(120));
+
+        assert_eq!(median_duration(&mut []), Duration::MAX);
+    }
+
     #[cfg(feature = "quic")]
     #[test]
     fn evaluate_relay_switch_hysteresis_and_loss() {
@@ -2799,44 +3182,119 @@ mod tests {
         let stat = |key, received, ms| RelayProbeStat {
             key,
             received,
-            avg_rtt: Duration::from_millis(ms),
+            rtt: Duration::from_millis(ms),
         };
 
         // Initial selection picks healthy relay immediately.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 200), stat(r_b, 3, 150)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 200), stat(r_b, 3, 150)], false),
             RelayDecision::Switch(r_b)
         );
         st.selected = Some(r_b);
 
         // Small improvement (150ms -> 135ms) is ignored.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 135), stat(r_b, 3, 150)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 135), stat(r_b, 3, 150)], false),
             RelayDecision::Keep(r_b)
         );
 
-        // Meaningful improvement (150ms -> 110ms) requires 2 consecutive wins.
+        // Meaningful improvement (150ms -> 110ms) requires 2 consecutive wins when idle.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)], false),
             RelayDecision::Keep(r_b)
         );
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)], false),
             RelayDecision::Switch(r_a)
         );
         st.selected = Some(r_a);
 
-        // Severe loss (1/3) on current switches immediately.
+        // Loaded relay requires 3 consecutive wins for mild loss (2/3 vs 3/3).
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 1, 100), stat(r_b, 3, 150)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
+            RelayDecision::Keep(r_a)
+        );
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
+            RelayDecision::Keep(r_a)
+        );
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
             RelayDecision::Switch(r_b)
         );
         st.selected = Some(r_b);
 
+        // Severe loss (1/3) on current switches immediately even when loaded.
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 150), stat(r_b, 1, 100)], true),
+            RelayDecision::Switch(r_a)
+        );
+        st.selected = Some(r_a);
+
         // All relays dead -> Clear.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 0, 0), stat(r_b, 0, 0)]),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 0, 0), stat(r_b, 0, 0)], false),
             RelayDecision::Clear
         );
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn relay_select_state_backoff_and_nudge() {
+        let now = Instant::now();
+        let mut st = RelaySelectState::default();
+
+        st.record_no_support(now);
+        assert_eq!(st.next_check, Some(now + Duration::from_secs(60)));
+        st.record_no_support(now);
+        assert_eq!(st.next_check, Some(now + Duration::from_secs(300)));
+        st.record_no_support(now);
+        assert_eq!(st.next_check, Some(now + Duration::from_secs(600)));
+
+        // Do not nudge peers in no-support backoff.
+        st.nudge_recheck(now + Duration::from_secs(5));
+        assert_eq!(st.next_check, Some(now + Duration::from_secs(600)));
+
+        st.reset_on_wake();
+        st.last_check = Some(now);
+        st.next_check = Some(now + Duration::from_secs(45));
+        st.nudge_recheck(now + Duration::from_secs(2));
+        assert_eq!(st.next_check, Some(now + RELAY_MIN_RECHECK_GAP));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn relay_rate_limiter_enforces_cooldowns_and_allows_clear() {
+        let now = Instant::now();
+        let k = [7u8; 32];
+        let mut rl = RelayRateLimiter::default();
+
+        assert!(rl.allow_list_req(k, now, Duration::from_secs(15)));
+        assert!(!rl.allow_list_req(k, now + Duration::from_secs(5), Duration::from_secs(15)));
+        assert!(rl.allow_list_req(k, now + Duration::from_secs(16), Duration::from_secs(15)));
+
+        assert!(rl.allow_probe(k, now, Duration::from_secs(10), 2));
+        assert!(rl.allow_probe(k, now + Duration::from_secs(1), Duration::from_secs(10), 2));
+        assert!(!rl.allow_probe(k, now + Duration::from_secs(2), Duration::from_secs(10), 2));
+        assert!(rl.allow_probe(k, now + Duration::from_secs(11), Duration::from_secs(10), 2));
+
+        assert!(rl.allow_select(k, now, Duration::from_secs(2), false));
+        assert!(!rl.allow_select(k, now + Duration::from_secs(1), Duration::from_secs(2), false));
+        assert!(rl.allow_select(k, now + Duration::from_secs(1), Duration::from_secs(2), true));
+        assert!(rl.allow_select(k, now + Duration::from_secs(3), Duration::from_secs(2), false));
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn peer_jump_state_log_dedup() {
+        let mut st = PeerJumpState::default();
+        assert!(st.should_log_fail("punch failed to [1.2.3.4:5678]"));
+        assert!(!st.should_log_fail("punch failed to [1.2.3.4:5678]"));
+        assert!(st.should_log_fail("answer timeout"));
+        assert!(st.should_log_responder_fail("[1.2.3.4:5678]"));
+        assert!(!st.should_log_responder_fail("[1.2.3.4:5678]"));
+        st.record_ok();
+        assert!(st.should_log_fail("answer timeout"));
+        assert!(st.should_log_responder_fail("[1.2.3.4:5678]"));
     }
 }

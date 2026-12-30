@@ -1035,6 +1035,7 @@ impl Links {
 
         let handle = tokio::spawn(async move {
             let mut backoff: u32 = 0;
+            let mut last_logged_err: Option<String> = None;
             loop {
                 if cancel_clone.is_cancelled() {
                     break;
@@ -1089,6 +1090,7 @@ impl Links {
                         // transient network event, not a broken peer.
                         if result.is_ok() || conn_start.elapsed() >= BACKOFF_RESET_UPTIME {
                             backoff = 0;
+                            last_logged_err = None;
                         }
 
                         match result {
@@ -1101,7 +1103,11 @@ impl Links {
                         }
                     }
                     Err(err_msg) => {
-                        tracing::info!("{} to {}", err_msg, target);
+                        if should_log_dial_error(&mut last_logged_err, &err_msg) {
+                            tracing::info!("{} to {}", err_msg, target);
+                        } else {
+                            tracing::debug!("{} to {}", err_msg, target);
+                        }
                         peer_errors.lock().await.insert(uri_str.clone(), Some(err_msg));
                     }
                 }
@@ -1570,6 +1576,16 @@ fn parse_duration_string(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total_secs))
 }
 
+/// Log outbound dial errors at INFO only on the first occurrence or when the
+/// error text changes; repeated identical failures drop to DEBUG.
+fn should_log_dial_error(last_logged: &mut Option<String>, err_msg: &str) -> bool {
+    if last_logged.as_deref() == Some(err_msg) {
+        return false;
+    }
+    *last_logged = Some(err_msg.to_string());
+    true
+}
+
 /// Validate a peer or listen URI without opening sockets or performing DNS lookups.
 pub(crate) fn validate_link_uri(uri: &str, is_listen: bool) -> Result<(), String> {
     let url = Url::parse(uri).map_err(|e| format!("invalid URI: {}", e))?;
@@ -1742,5 +1758,14 @@ mod tests {
     fn test_parse_link_options_maxbackoff_too_small() {
         let url = Url::parse("tcp://example.com:12345?maxbackoff=3s").unwrap();
         assert!(parse_link_options(&url).is_err());
+    }
+
+    #[test]
+    fn dial_error_logging_suppresses_repeats() {
+        let mut last = None;
+        assert!(should_log_dial_error(&mut last, "QUIC connection timed out"));
+        assert!(!should_log_dial_error(&mut last, "QUIC connection timed out"));
+        assert!(should_log_dial_error(&mut last, "Connection refused"));
+        assert!(!should_log_dial_error(&mut last, "Connection refused"));
     }
 }
