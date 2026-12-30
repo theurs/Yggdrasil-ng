@@ -115,7 +115,9 @@ const RELAY_MIN_RECHECK_GAP: Duration = Duration::from_secs(10);
 #[cfg(feature = "quic")]
 const RELAY_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 #[cfg(feature = "quic")]
-const RELAY_PROBE_COUNT: usize = 3;
+const RELAY_PROBE_COUNT: usize = 5;
+#[cfg(feature = "quic")]
+const RELAY_LOSS_DIFF_MIN: usize = 2;
 #[cfg(feature = "quic")]
 const RELAY_PROBE_REPLY_TIMEOUT: Duration = Duration::from_millis(1200);
 #[cfg(feature = "quic")]
@@ -141,7 +143,7 @@ const RELAY_LIST_REQ_COOLDOWN: Duration = Duration::from_secs(15);
 #[cfg(feature = "quic")]
 const RELAY_PROBE_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(feature = "quic")]
-const RELAY_PROBE_MAX_PER_WINDOW: u32 = 32;
+const RELAY_PROBE_MAX_PER_WINDOW: u32 = 48;
 #[cfg(feature = "quic")]
 const RELAY_SELECT_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -443,15 +445,18 @@ fn evaluate_relay_switch(
         return RelayDecision::Keep(cur_key);
     }
 
-    let better = if best.received > cur.received {
-        if cur.received <= 1 {
-            // Severe loss (>= 2/3 dropped): switch immediately.
-            state.pending_candidate = None;
-            state.pending_wins = 0;
-            return RelayDecision::Switch(best.key);
-        }
+    let loss_diff = best.received.saturating_sub(cur.received);
+    let severe_loss = cur.received * 3 <= RELAY_PROBE_COUNT;
+    let better = if severe_loss && best.received > cur.received {
+        // Severe loss (>= ~67% dropped): switch immediately.
+        state.pending_candidate = None;
+        state.pending_wins = 0;
+        return RelayDecision::Switch(best.key);
+    } else if loss_diff >= RELAY_LOSS_DIFF_MIN {
         true
-    } else if best.received == cur.received {
+    } else if best.received >= cur.received {
+        // Ignore a single-probe difference when RTTs are comparable;
+        // still allow switching on a clear RTT win (>=20% and >=20ms).
         cur.rtt.saturating_sub(best.rtt) >= RELAY_SWITCH_MIN_DIFF
             && best.rtt.saturating_mul(RELAY_SWITCH_RATIO_DEN)
                 <= cur.rtt.saturating_mul(RELAY_SWITCH_RATIO_NUM)
@@ -1758,18 +1763,20 @@ impl PeerJumpState {
     }
 
     fn should_log_fail(&mut self, reason: &str) -> bool {
-        if self.last_fail_reason.as_deref() == Some(reason) {
+        let key = normalize_log_reason(reason);
+        if self.last_fail_reason.as_deref() == Some(key.as_str()) {
             return false;
         }
-        self.last_fail_reason = Some(reason.to_string());
+        self.last_fail_reason = Some(key);
         true
     }
 
     fn should_log_responder_fail(&mut self, reason: &str) -> bool {
-        if self.last_responder_fail.as_deref() == Some(reason) {
+        let key = normalize_log_reason(reason);
+        if self.last_responder_fail.as_deref() == Some(key.as_str()) {
             return false;
         }
-        self.last_responder_fail = Some(reason.to_string());
+        self.last_responder_fail = Some(key);
         true
     }
 
@@ -1790,6 +1797,53 @@ impl PeerJumpState {
             false
         }
     }
+}
+
+/// Strip ephemeral port numbers from bracketed `SocketAddr` lists (IPv4/IPv6)
+/// so changing NAT ports do not bypass repeated-failure log deduplication.
+#[cfg(feature = "quic")]
+fn normalize_log_reason(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    let mut rest = reason;
+    while let Some(start) = rest.find('[') {
+        let (head, tail) = rest.split_at(start);
+        out.push_str(head);
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, b) in tail.bytes().enumerate() {
+            match b {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            let inner = &tail[1..end];
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if !parts.is_empty() && parts.iter().all(|p| p.parse::<SocketAddr>().is_ok()) {
+                out.push('[');
+                for (i, p) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&p.parse::<SocketAddr>().unwrap().ip().to_string());
+                }
+                out.push(']');
+                rest = &tail[end + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(feature = "quic")]
@@ -3187,46 +3241,66 @@ mod tests {
 
         // Initial selection picks healthy relay immediately.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 200), stat(r_b, 3, 150)], false),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 200), stat(r_b, 5, 150)], false),
             RelayDecision::Switch(r_b)
         );
         st.selected = Some(r_b);
 
         // Small improvement (150ms -> 135ms) is ignored.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 135), stat(r_b, 3, 150)], false),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 135), stat(r_b, 5, 150)], false),
+            RelayDecision::Keep(r_b)
+        );
+
+        // Single dropped probe (4/5 vs 5/5) with comparable RTT must not flap.
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 148), stat(r_b, 4, 151)], false),
+            RelayDecision::Keep(r_b)
+        );
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 148), stat(r_b, 4, 151)], false),
+            RelayDecision::Keep(r_b)
+        );
+
+        // Single dropped probe on a faster relay also stays put.
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 148), stat(r_b, 4, 130)], false),
+            RelayDecision::Keep(r_b)
+        );
+        assert_eq!(
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 148), stat(r_b, 4, 130)], false),
             RelayDecision::Keep(r_b)
         );
 
         // Meaningful improvement (150ms -> 110ms) requires 2 consecutive wins when idle.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)], false),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 110), stat(r_b, 5, 150)], false),
             RelayDecision::Keep(r_b)
         );
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 3, 150)], false),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 5, 110), stat(r_b, 5, 150)], false),
             RelayDecision::Switch(r_a)
         );
         st.selected = Some(r_a);
 
-        // Loaded relay requires 3 consecutive wins for mild loss (2/3 vs 3/3).
+        // Loaded relay requires 3 consecutive wins for real loss difference (3/5 vs 5/5).
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 5, 150)], true),
             RelayDecision::Keep(r_a)
         );
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 5, 150)], true),
             RelayDecision::Keep(r_a)
         );
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 2, 110), stat(r_b, 3, 150)], true),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 110), stat(r_b, 5, 150)], true),
             RelayDecision::Switch(r_b)
         );
         st.selected = Some(r_b);
 
-        // Severe loss (1/3) on current switches immediately even when loaded.
+        // Severe loss (1/5) on current switches immediately even when loaded.
         assert_eq!(
-            evaluate_relay_switch(&mut st, &[stat(r_a, 3, 150), stat(r_b, 1, 100)], true),
+            evaluate_relay_switch(&mut st, &[stat(r_a, 4, 150), stat(r_b, 1, 100)], true),
             RelayDecision::Switch(r_a)
         );
         st.selected = Some(r_a);
@@ -3289,10 +3363,13 @@ mod tests {
     fn peer_jump_state_log_dedup() {
         let mut st = PeerJumpState::default();
         assert!(st.should_log_fail("punch failed to [1.2.3.4:5678]"));
-        assert!(!st.should_log_fail("punch failed to [1.2.3.4:5678]"));
+        assert!(!st.should_log_fail("punch failed to [1.2.3.4:9999]"));
+        assert!(st.should_log_fail("punch failed to [[2001:db8::1]:1111]"));
+        assert!(!st.should_log_fail("punch failed to [[2001:db8::1]:2222]"));
+        assert!(st.should_log_fail("punch failed to [5.6.7.8:2222]"));
         assert!(st.should_log_fail("answer timeout"));
         assert!(st.should_log_responder_fail("[1.2.3.4:5678]"));
-        assert!(!st.should_log_responder_fail("[1.2.3.4:5678]"));
+        assert!(!st.should_log_responder_fail("[1.2.3.4:4321]"));
         st.record_ok();
         assert!(st.should_log_fail("answer timeout"));
         assert!(st.should_log_responder_fail("[1.2.3.4:5678]"));
