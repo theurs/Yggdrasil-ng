@@ -84,6 +84,14 @@ pub(crate) enum RouterMsg {
     SendTraffic {
         traffic: TrafficPacket,
     },
+    SendTrafficVia {
+        relay_key: PublicKey,
+        traffic: TrafficPacket,
+    },
+    SetRelayOverride {
+        dest: PublicKey,
+        relay_key: Option<PublicKey>,
+    },
     HandleLookup {
         peer_key: PublicKey,
         lookup: wire::PathLookup,
@@ -304,7 +312,8 @@ fn record_router_msg(diag: &DiagCounters, msg: &RouterMsg) {
         RouterMsg::HandleAnnounce { .. } => inc(&m.handle_announce),
         RouterMsg::HandleBloom { .. } => inc(&m.handle_bloom),
         RouterMsg::HandleTraffic { .. } => inc(&m.handle_traffic),
-        RouterMsg::SendTraffic { .. } => inc(&m.send_traffic),
+        RouterMsg::SendTraffic { .. } | RouterMsg::SendTrafficVia { .. } => inc(&m.send_traffic),
+        RouterMsg::SetRelayOverride { .. } => inc(&m.query),
         RouterMsg::HandleLookup { .. } => inc(&m.handle_lookup),
         RouterMsg::HandleNotify { .. } => inc(&m.handle_notify),
         RouterMsg::HandleBroken { .. } => inc(&m.handle_broken),
@@ -474,6 +483,13 @@ async fn handle_router_msg(
         RouterMsg::SendTraffic { traffic } => {
             let actions = router.send_traffic(traffic);
             dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+        }
+        RouterMsg::SendTrafficVia { relay_key, traffic } => {
+            let actions = router.send_traffic_via(&relay_key, traffic);
+            dispatch_actions(actions, peers, delivery_queue, traffic_tx, path_notify_cb).await;
+        }
+        RouterMsg::SetRelayOverride { dest, relay_key } => {
+            router.set_relay_override(dest, relay_key);
         }
         RouterMsg::HandleLookup { peer_key, lookup } => {
             let actions = router.handle_lookup(&peer_key, &lookup);
@@ -1010,6 +1026,35 @@ impl PacketConnImpl {
             self.diag.clone(),
         )
         .await
+    }
+
+    /// Send a traffic packet explicitly via a directly connected relay peer.
+    pub async fn write_to_via(&self, buf: &[u8], addr: &Addr, via_relay: &Addr) -> Result<usize> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+
+        let mtu = crate::types::PacketConn::mtu(self);
+        if buf.len() as u64 > mtu {
+            return Err(Error::OversizedMessage);
+        }
+
+        let traffic = TrafficPacket::new(self.pub_key, addr.0, buf.to_vec());
+        self.router_handle.send(RouterMsg::SendTrafficVia {
+            relay_key: via_relay.0,
+            traffic,
+        });
+
+        Ok(buf.len())
+    }
+
+    /// Pin or clear a preferred 1-hop relay peer for outbound traffic to `dest`.
+    pub fn set_relay_override(&self, dest: PublicKey, relay_key: Option<PublicKey>) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.router_handle
+            .send(RouterMsg::SetRelayOverride { dest, relay_key });
     }
 
     /// Force a path lookup for the given destination, bypassing the rumor throttle.

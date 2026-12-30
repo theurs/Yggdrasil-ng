@@ -203,6 +203,52 @@ impl EncryptedPacketConn {
         self.inner.force_refresh();
     }
 
+    /// Encrypt and send outbound data explicitly via a directly connected relay peer.
+    pub async fn write_to_via(&self, buf: &[u8], addr: &Addr, via_relay: &Addr) -> Result<usize> {
+        use crate::types::PacketConn;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(Error::Closed);
+        }
+
+        let mtu = self.mtu();
+        if buf.len() as u64 > mtu {
+            return Err(Error::OversizedMessage);
+        }
+
+        inc(&self.enc_counters.write_packets);
+        add(&self.enc_counters.write_bytes, buf.len() as u64);
+
+        let dest = addr.0;
+        let actions = self.sessions.write_to(&dest, buf, &self.signing_key);
+
+        for action in actions {
+            match action {
+                OutAction::SendToInner { dest, data } => {
+                    inc(&self.enc_counters.out_send_to_inner);
+                    self.inner
+                        .write_to_via(&data, &Addr(dest), via_relay)
+                        .await?;
+                }
+                OutAction::Deliver { source, data } => {
+                    inc(&self.enc_counters.out_deliver);
+                    let msg = DecryptedMessage { source, data };
+                    let _ = self.recv_tx.send(msg).await;
+                }
+            }
+        }
+
+        Ok(buf.len())
+    }
+
+    /// Pin or clear a preferred 1-hop relay peer for outbound traffic to `dest`.
+    pub fn set_relay_override(
+        &self,
+        dest: crate::crypto::PublicKey,
+        relay_key: Option<crate::crypto::PublicKey>,
+    ) {
+        self.inner.set_relay_override(dest, relay_key);
+    }
+
     /// Update the closed-network group password for subsequent handshakes.
     /// An empty password disables the gate (open network).
     pub fn set_group_password(&self, password: &[u8]) {

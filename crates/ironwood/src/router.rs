@@ -255,6 +255,8 @@ pub(crate) struct Router {
     pub rtts: HashMap<PeerId, Duration>,
     /// Peer IDs created by automatic public-peer discovery (given a local cost bias).
     pub auto_peers: HashSet<PeerId>,
+    /// Optional e2e-selected 1-hop relay overrides (`dest_key -> relay_key`).
+    pub relay_overrides: HashMap<PublicKey, PublicKey>,
 
     // Signature protocol
     pub requests: HashMap<PublicKey, SigReqState>,
@@ -295,6 +297,7 @@ impl Router {
             lags: HashMap::default(),
             rtts: HashMap::default(),
             auto_peers: HashSet::default(),
+            relay_overrides: HashMap::default(),
             requests: HashMap::default(),
             responses: HashMap::default(),
             responded: HashSet::default(),
@@ -1212,6 +1215,33 @@ impl Router {
             }
         }
 
+        // Optional e2e-selected 1-hop relay override (used when direct P2P isn't up).
+        if !tr.payload.is_empty() {
+            if let Some(relay_key) = self.relay_overrides.get(&tr.dest).copied() {
+                if let Some(peer_id) = self.best_peer_for_key(&relay_key) {
+                    if let Some(path) = self.pathfinder.get_path(&tr.dest) {
+                        tr.path = path.to_vec();
+                        let self_key = self.crypto.public_key;
+                        tr.from = self.cached_coords(&self_key);
+                        tr.watermark = u64::MAX;
+                        if self.pathfinder.needs_traffic_cache(&tr.dest) {
+                            let cached = tr.clone();
+                            self.pathfinder.cache_traffic(&tr.dest, cached);
+                        }
+                        tracing::debug!(
+                            "Relay override for {} via {}",
+                            hex::encode(&tr.dest[..8]),
+                            hex::encode(&relay_key[..8])
+                        );
+                        return vec![RouterAction::SendTraffic {
+                            peer_id,
+                            traffic: tr,
+                        }];
+                    }
+                }
+            }
+        }
+
         // Use pathfinder to find path
         if let Some(path) = self.pathfinder.get_path(&tr.dest) {
             tr.path = path.to_vec();
@@ -1603,6 +1633,42 @@ impl Router {
             tracing::debug!("expire_infos: evicted {} nodes, tree now has {} entries (timeout={}s)",
                 removed, self.infos.len(), self.router_timeout.as_secs());
         }
+    }
+
+    /// Set or clear a preferred 1-hop relay peer for outbound traffic to `dest`.
+    pub fn set_relay_override(&mut self, dest: PublicKey, relay_key: Option<PublicKey>) {
+        match relay_key {
+            Some(rk) if rk != dest && rk != self.crypto.public_key => {
+                self.relay_overrides.insert(dest, rk);
+            }
+            _ => {
+                self.relay_overrides.remove(&dest);
+            }
+        }
+    }
+
+    /// Send a single traffic packet explicitly via a directly connected relay peer.
+    /// Does not fall back to normal routing if the relay is disconnected.
+    pub fn send_traffic_via(
+        &mut self,
+        relay_key: &PublicKey,
+        mut tr: crate::traffic::TrafficPacket,
+    ) -> Vec<RouterAction> {
+        let Some(peer_id) = self.best_peer_for_key(relay_key) else {
+            return Vec::new();
+        };
+        let self_key = self.crypto.public_key;
+        tr.path = self
+            .pathfinder
+            .get_path(&tr.dest)
+            .map(|p| p.to_vec())
+            .unwrap_or_default();
+        tr.from = self.cached_coords(&self_key);
+        tr.watermark = u64::MAX;
+        vec![RouterAction::SendTraffic {
+            peer_id,
+            traffic: tr,
+        }]
     }
 
     /// Handle incoming bloom filter from a peer.
@@ -2134,6 +2200,66 @@ mod tests {
                 assert_eq!(*peer_id, dst_id);
                 assert_eq!(traffic.watermark, 0);
                 assert_eq!(traffic.payload, b"relay-1hop");
+            }
+            other => panic!("expected direct SendTraffic, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn relay_override_routes_via_selected_peer_and_direct_wins() {
+        let mut router = make_router();
+        router.become_root();
+        let self_key = router.crypto.public_key;
+        let dest = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        let relay_a = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+        let relay_b = Crypto::new(SigningKey::generate(&mut OsRng)).public_key;
+
+        let id_a = add_test_peer(&mut router, relay_a, 1);
+        let id_b = add_test_peer(&mut router, relay_b, 2);
+        router.lags.insert(id_a, Duration::from_millis(5));
+        router.lags.insert(id_b, Duration::from_millis(120));
+
+        router.pathfinder.paths.insert(
+            dest,
+            crate::pathfinder::PathInfo {
+                path: vec![1, 9],
+                seq: 1,
+                req_time: Instant::now(),
+                last_refresh: Instant::now(),
+                cached_traffic: None,
+                broken: false,
+            },
+        );
+        router.set_relay_override(dest, Some(relay_b));
+
+        // Override picks relay_b even though relay_a has lower first-hop lag.
+        let tr = crate::traffic::TrafficPacket::new(self_key, dest, b"via-b".to_vec());
+        let actions = router.send_traffic(tr);
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            RouterAction::SendTraffic { peer_id, traffic } => {
+                assert_eq!(*peer_id, id_b);
+                assert_eq!(traffic.watermark, u64::MAX);
+                assert_eq!(traffic.path, vec![1, 9]);
+            }
+            other => panic!("expected SendTraffic via relay_b, got {:?}", other),
+        }
+
+        // send_traffic_via explicitly targets relay_a without changing override.
+        let tr_probe = crate::traffic::TrafficPacket::new(self_key, dest, b"probe-a".to_vec());
+        let via_actions = router.send_traffic_via(&relay_a, tr_probe);
+        assert_eq!(via_actions.len(), 1);
+        assert!(matches!(via_actions[0], RouterAction::SendTraffic { peer_id, .. } if peer_id == id_a));
+
+        // When a direct link to dest exists, direct-peer shortcut beats relay_override.
+        let id_direct = add_test_peer(&mut router, dest, 3);
+        let tr_dir = crate::traffic::TrafficPacket::new(self_key, dest, b"direct".to_vec());
+        let dir_actions = router.send_traffic(tr_dir);
+        assert_eq!(dir_actions.len(), 1);
+        match &dir_actions[0] {
+            RouterAction::SendTraffic { peer_id, traffic } => {
+                assert_eq!(*peer_id, id_direct);
+                assert_eq!(traffic.watermark, 0);
             }
             other => panic!("expected direct SendTraffic, got {:?}", other),
         }

@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 const TYPE_PROTO_DUMMY: u8 = 0;
 const TYPE_PROTO_NODEINFO_REQUEST: u8 = 1;
 const TYPE_PROTO_NODEINFO_RESPONSE: u8 = 2;
-const TYPE_PROTO_JUMPER: u8 = 3;
+pub(crate) const TYPE_PROTO_JUMPER: u8 = 3;
 const TYPE_PROTO_PEER_EXCHANGE: u8 = 4;
 const TYPE_PROTO_DEBUG: u8 = 255;
 

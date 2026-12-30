@@ -476,6 +476,28 @@ impl Core {
         self.links.lock().await.retry_peers_now();
     }
 
+    /// Send a jumper signaling message directly via a specific connected relay peer.
+    pub async fn send_jumper_message_via(
+        &self,
+        target_key: [u8; 32],
+        via_relay: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<(), ironwood::Error> {
+        let mut full_msg = Vec::with_capacity(2 + payload.len());
+        full_msg.push(TYPE_SESSION_PROTO);
+        full_msg.push(crate::proto::TYPE_PROTO_JUMPER);
+        full_msg.extend_from_slice(&payload);
+        self.inner
+            .write_to_via(&full_msg, &Addr(target_key), &Addr(via_relay))
+            .await?;
+        Ok(())
+    }
+
+    /// Pin or clear a preferred 1-hop relay peer for outbound traffic to `dest`.
+    pub fn set_relay_override(&self, dest: [u8; 32], relay_key: Option<[u8; 32]>) {
+        self.inner.set_relay_override(dest, relay_key);
+    }
+
     /// External nudge to force an immediate router refresh / re-announce.
     /// Used by mobile clients to keep the mesh view of us fresh during long
     /// suspend windows (Android Doze) where in-process timers can't fire.
