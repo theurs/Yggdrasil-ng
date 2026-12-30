@@ -988,21 +988,49 @@ async fn run_transfer_relay_loop(
     mut rx: tokio::sync::mpsc::Receiver<(u8, [u8; 32], Vec<u8>)>,
     pinned_peer: Option<[u8; 32]>,
     mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    writer: tokio::net::tcp::OwnedWriteHalf,
 ) {
     let write_task = tokio::spawn(async move {
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, writer);
         while let Some((ipc_kind, peer_key, payload)) = rx.recv().await {
-            if let Some(pin) = pinned_peer {
-                if peer_key != pin {
-                    continue;
+            let mut wrote = false;
+            if pinned_peer.map_or(true, |pin| peer_key == pin) {
+                if let Err(e) = crate::transfer::write_ipc_frame_parts(
+                    &mut writer,
+                    ipc_kind,
+                    &peer_key,
+                    &payload,
+                )
+                .await
+                {
+                    tracing::debug!("transfer relay write ended: {}", e);
+                    break;
+                }
+                wrote = true;
+            }
+            // Batch any additional ready frames into one flush/syscall.
+            for _ in 0..31 {
+                match rx.try_recv() {
+                    Ok((k2, pk2, p2)) => {
+                        if pinned_peer.map_or(true, |pin| pk2 == pin) {
+                            if let Err(e) =
+                                crate::transfer::write_ipc_frame_parts(&mut writer, k2, &pk2, &p2)
+                                    .await
+                            {
+                                tracing::debug!("transfer relay write ended: {}", e);
+                                return;
+                            }
+                            wrote = true;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
-            let mut frame = Vec::with_capacity(32 + payload.len());
-            frame.extend_from_slice(&peer_key);
-            frame.extend_from_slice(&payload);
-            if let Err(e) = crate::transfer::write_ipc_frame(&mut writer, ipc_kind, &frame).await {
-                tracing::debug!("transfer relay write ended: {}", e);
-                break;
+            if wrote {
+                if let Err(e) = writer.flush().await {
+                    tracing::debug!("transfer relay flush ended: {}", e);
+                    break;
+                }
             }
         }
     });
@@ -1026,10 +1054,13 @@ async fn run_transfer_relay_loop(
                     if !core_c.is_key_allowed(&peer_key) {
                         continue;
                     }
-                    let payload = frame[32..].to_vec();
+                    let payload = &frame[32..];
                     match ipc_kind {
                         crate::transfer::IPC_FRAME_SIGNAL => {
-                            let _ = core_c.proto_handler().send_transfer_message(peer_key, payload).await;
+                            let _ = core_c
+                                .proto_handler()
+                                .send_transfer_message(peer_key, payload.to_vec())
+                                .await;
                         }
                         crate::transfer::IPC_FRAME_DATA => {
                             let _ = core_c.send_transfer_frame(peer_key, payload).await;

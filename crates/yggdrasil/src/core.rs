@@ -556,11 +556,11 @@ impl Core {
     pub async fn send_transfer_frame(
         &self,
         target_key: [u8; 32],
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> Result<(), ironwood::Error> {
         let mut full_msg = Vec::with_capacity(1 + payload.len());
         full_msg.push(TYPE_SESSION_TRANSFER);
-        full_msg.extend_from_slice(&payload);
+        full_msg.extend_from_slice(payload);
         self.inner.write_to(&full_msg, &Addr(target_key)).await?;
         Ok(())
     }

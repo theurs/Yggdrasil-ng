@@ -1,6 +1,6 @@
 [package]
 name = "yggdrasil"
-version = "0.4.39"
+version = "0.4.40"
 edition = "2024"
 description = "Yggdrasil mesh networking service"
 license = "MPL-2.0"
@@ -50,6 +50,9 @@ arc-swap = "1.9"
 # the `ctl` feature.
 terminal_size = { version = "0.4", optional = true }
 
+# Pure-Rust LZ4 block compression for in-band file transfer, pulled in by `ctl`.
+lz4_flex = { version = "1.0", default-features = false, features = ["alloc"], optional = true }
+
 # WebSocket (ws:// / wss://) transport, pulled in by the `ws` feature.
 tokio-tungstenite = { version = "0.30.0", optional = true }
 futures-util = { version = "0.3", optional = true }
@@ -76,7 +79,7 @@ smoltcp = { version = "0.14", optional = true, default-features = false, feature
 
 [features]
 default = ["ctl", "tun", "systemd", "ckr", "ws", "quic", "auto-peers"]
-ctl = ["dep:terminal_size"]
+ctl = ["dep:terminal_size", "dep:lz4_flex"]
 tun = ["dep:tun-rs"]
 ckr = ["dep:route_manager"]
 systemd = ["dep:sd-notify"]

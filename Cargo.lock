@@ -1090,6 +1090,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "lz4_flex"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3c60ef283d6bf3869b85affecc9245a1ea7ca0c428df9a4e201c2a8bf06d8c"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2843,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "yggdrasil"
-version = "0.4.39"
+version = "0.4.40"
 dependencies = [
  "arc-swap",
  "blake2",
@@ -2856,6 +2862,7 @@ dependencies = [
  "ipnet",
  "ironwood",
  "libc",
+ "lz4_flex",
  "quinn",
  "rand 0.8.8",
  "rcgen",

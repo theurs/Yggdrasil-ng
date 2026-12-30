@@ -6,8 +6,12 @@
 //! window — no extra TCP ports or OS firewall rules required, works with or
 //! without TUN (`if_name = "none"`).
 //!
-//! File I/O executes strictly in the CLI process (`run_send`/`run_receive`),
-//! while the daemon relays frames over the local `admin_listen` socket.
+//! Supports automatic, backward-compatible per-chunk LZ4 block compression
+//! (negotiated in `Offer`/`Accept`, with auto-bypass for incompressible data).
+//!
+//! File I/O and SHA-256 hashing execute in dedicated blocking threads inside
+//! the CLI process (`run_send`/`run_receive`), while the daemon relays frames
+//! over the local `admin_listen` socket.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,9 +29,15 @@ const RELAY_CHAN_CAP: usize = 64;
 const DATA_KIND_DATA: u8 = 1;
 const DATA_KIND_ACK: u8 = 2;
 #[cfg(any(feature = "ctl", test))]
+const DATA_KIND_DATA_LZ4: u8 = 3;
+#[cfg(any(feature = "ctl", test))]
 const DATA_HDR_LEN: usize = 1 + 8 + 4; // kind(1) + id(8) + seq(4)
 #[cfg(any(feature = "ctl", test))]
+const DATA_LZ4_HDR_LEN: usize = DATA_HDR_LEN + 4; // + orig_len(4)
+#[cfg(any(feature = "ctl", test))]
 const ACK_FRAME_LEN: usize = 1 + 8 + 4 + 4; // kind(1) + id(8) + base(4) + bitmap(4)
+#[cfg(any(feature = "ctl", test))]
+const MAX_DECOMPRESSED_CHUNK: usize = 128 * 1024;
 
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_CHUNK_SIZE: usize = 48 * 1024;
@@ -47,6 +57,19 @@ const TRANSFER_OFFER_RETRY: std::time::Duration = std::time::Duration::from_secs
 const ACK_COALESCE_COUNT: u32 = 4;
 #[cfg(any(feature = "ctl", test))]
 const ACK_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+#[cfg(feature = "ctl")]
+const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
+#[cfg(all(test, not(feature = "ctl")))]
+const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
+
+#[cfg(feature = "ctl")]
+const CODEC_LZ4: &str = "lz4";
+#[cfg(feature = "ctl")]
+const LZ4_MIN_CHUNK_SIZE: usize = 256;
+#[cfg(feature = "ctl")]
+const LZ4_INCOMP_STREAK_LIMIT: u32 = 4;
+#[cfg(feature = "ctl")]
+const LZ4_SKIP_PROBE_INTERVAL: u32 = 16;
 
 #[cfg(any(feature = "ctl", test))]
 const STREAM_TAG_EOF: u8 = 0x00;
@@ -73,9 +96,13 @@ pub(crate) enum TransferSignal {
         is_dir: bool,
         file_count: u64,
         total_size: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codecs: Vec<String>,
     },
     Accept {
         id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
     Reject {
         id: u64,
@@ -224,6 +251,7 @@ impl TransferHub {
 
 /// Write one length-prefixed IPC frame (`[kind: u8][len: u32 BE][payload]`)
 /// in a single write call to avoid splitting header and payload across TCP segments.
+#[cfg(test)]
 pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: u8,
@@ -244,6 +272,37 @@ pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(
         .flush()
         .await
         .map_err(|e| format!("ipc flush: {}", e))?;
+    Ok(())
+}
+
+/// Write one length-prefixed IPC frame with a 32-byte peer key prefix without
+/// allocating a combined buffer or flushing (caller batches flushes via `BufWriter`).
+pub async fn write_ipc_frame_parts<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    kind: u8,
+    peer_key: &[u8; 32],
+    payload: &[u8],
+) -> Result<(), String> {
+    let total = 32usize
+        .checked_add(payload.len())
+        .ok_or_else(|| "ipc frame overflow".to_string())?;
+    if total > MAX_IPC_FRAME {
+        return Err(format!("ipc frame too large: {} bytes", total));
+    }
+    let mut hdr = [0u8; 5 + 32];
+    hdr[0] = kind;
+    hdr[1..5].copy_from_slice(&(total as u32).to_be_bytes());
+    hdr[5..37].copy_from_slice(peer_key);
+    writer
+        .write_all(&hdr)
+        .await
+        .map_err(|e| format!("ipc write header: {}", e))?;
+    if !payload.is_empty() {
+        writer
+            .write_all(payload)
+            .await
+            .map_err(|e| format!("ipc write payload: {}", e))?;
+    }
     Ok(())
 }
 
@@ -273,7 +332,7 @@ pub async fn read_ipc_frame<R: AsyncRead + Unpin>(
 }
 
 // ---------------------------------------------------------------------------
-// Data/ACK wire codec + reliable sliding window
+// Data/ACK wire codec + optional LZ4 auto-bypass + reliable sliding window
 // ---------------------------------------------------------------------------
 
 #[cfg(any(feature = "ctl", test))]
@@ -293,27 +352,129 @@ struct AckFrame {
 }
 
 #[cfg(any(feature = "ctl", test))]
-fn encode_data_frame(id: u64, seq: u32, payload: &[u8]) -> Vec<u8> {
+#[derive(Clone, Copy, Debug, Default)]
+struct TransferStats {
+    wire_bytes: u64,
+    compressed_chunks: u64,
+    raw_chunks: u64,
+}
+
+#[cfg(any(feature = "ctl", test))]
+fn encode_data_frame(id: u64, seq: u32, payload: &[u8]) -> Arc<[u8]> {
     let mut out = Vec::with_capacity(DATA_HDR_LEN + payload.len());
     out.push(DATA_KIND_DATA);
     out.extend_from_slice(&id.to_be_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Arc::from(out)
+}
+
+#[cfg(feature = "ctl")]
+struct Lz4Compressor {
+    enabled: bool,
+    scratch: Vec<u8>,
+    incomp_streak: u32,
+    skip_left: u32,
+}
+
+#[cfg(feature = "ctl")]
+impl Lz4Compressor {
+    fn new(enabled: bool) -> Self {
+        let cap = if enabled {
+            lz4_flex::block::get_maximum_output_size(TRANSFER_CHUNK_SIZE)
+        } else {
+            0
+        };
+        Self {
+            enabled,
+            scratch: vec![0u8; cap],
+            incomp_streak: 0,
+            skip_left: 0,
+        }
+    }
+
+    /// Encode `chunk` as LZ4 (`DATA_KIND_DATA_LZ4`) if it shrinks by >= 6.25%
+    /// (including the 4-byte `orig_len` header); otherwise fall back to raw.
+    /// Returns `(frame, was_compressed)`.
+    fn encode_frame(&mut self, id: u64, seq: u32, chunk: &[u8]) -> (Arc<[u8]>, bool) {
+        if !self.enabled || chunk.len() < LZ4_MIN_CHUNK_SIZE || chunk.len() > MAX_DECOMPRESSED_CHUNK
+        {
+            return (encode_data_frame(id, seq, chunk), false);
+        }
+        if self.skip_left > 0 {
+            self.skip_left -= 1;
+            return (encode_data_frame(id, seq, chunk), false);
+        }
+        let max_out = lz4_flex::block::get_maximum_output_size(chunk.len());
+        if self.scratch.len() < max_out {
+            self.scratch.resize(max_out, 0);
+        }
+        if let Ok(comp_len) = lz4_flex::block::compress_into(chunk, &mut self.scratch[..max_out]) {
+            let min_save = chunk.len() / 16; // >= 6.25% savings
+            if comp_len + 4 < chunk.len().saturating_sub(min_save) {
+                self.incomp_streak = 0;
+                let mut out = Vec::with_capacity(DATA_LZ4_HDR_LEN + comp_len);
+                out.push(DATA_KIND_DATA_LZ4);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+                out.extend_from_slice(&self.scratch[..comp_len]);
+                return (Arc::from(out), true);
+            }
+        }
+        self.incomp_streak = self.incomp_streak.saturating_add(1);
+        if self.incomp_streak >= LZ4_INCOMP_STREAK_LIMIT {
+            self.skip_left = LZ4_SKIP_PROBE_INTERVAL;
+            self.incomp_streak = 0;
+        }
+        (encode_data_frame(id, seq, chunk), false)
+    }
 }
 
 #[cfg(any(feature = "ctl", test))]
-fn decode_data_frame(raw: &[u8]) -> Option<DataFrame> {
-    if raw.len() < DATA_HDR_LEN || raw[0] != DATA_KIND_DATA {
+fn decode_data_frame_with(raw: &[u8], allow_lz4: bool) -> Option<DataFrame> {
+    if raw.len() < DATA_HDR_LEN {
         return None;
     }
+    let kind = raw[0];
     let id = u64::from_be_bytes(raw[1..9].try_into().ok()?);
     let seq = u32::from_be_bytes(raw[9..13].try_into().ok()?);
-    Some(DataFrame {
-        id,
-        seq,
-        payload: raw[DATA_HDR_LEN..].to_vec(),
-    })
+    match kind {
+        DATA_KIND_DATA => Some(DataFrame {
+            id,
+            seq,
+            payload: raw[DATA_HDR_LEN..].to_vec(),
+        }),
+        DATA_KIND_DATA_LZ4 if allow_lz4 => {
+            #[cfg(feature = "ctl")]
+            {
+                if raw.len() < DATA_LZ4_HDR_LEN {
+                    return None;
+                }
+                let orig_len = u32::from_be_bytes(raw[13..17].try_into().ok()?) as usize;
+                if orig_len == 0 || orig_len > MAX_DECOMPRESSED_CHUNK {
+                    return None;
+                }
+                let mut out = vec![0u8; orig_len];
+                let written =
+                    lz4_flex::block::decompress_into(&raw[DATA_LZ4_HDR_LEN..], &mut out).ok()?;
+                if written != orig_len {
+                    return None;
+                }
+                Some(DataFrame {
+                    id,
+                    seq,
+                    payload: out,
+                })
+            }
+            #[cfg(not(feature = "ctl"))]
+            {
+                let _ = (id, seq);
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(feature = "ctl", test))]
@@ -355,18 +516,22 @@ trait ChunkSource {
 }
 
 #[cfg(any(feature = "ctl", test))]
-async fn send_stream_reliable<S, F, Fut, P>(
+async fn send_stream_reliable<S, F, Fut, FL, FlFut, P>(
     transfer_id: u64,
+    compress_lz4: bool,
     source: &mut S,
     mut send_frame: F,
+    mut flush_frames: FL,
     ack_rx: &mut mpsc::Receiver<AckFrame>,
     sig_rx: &mut mpsc::Receiver<TransferSignal>,
     on_progress: P,
-) -> Result<(), String>
+) -> Result<TransferStats, String>
 where
     S: ChunkSource,
-    F: FnMut(Vec<u8>) -> Fut,
+    F: FnMut(Arc<[u8]>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
+    FL: FnMut() -> FlFut,
+    FlFut: std::future::Future<Output = Result<(), String>>,
     P: Fn(u64),
 {
     use std::collections::BTreeMap;
@@ -375,15 +540,21 @@ where
     let mut base: u32 = 0;
     let mut next_seq: u32 = 0;
     let mut eof = false;
-    let mut in_flight: BTreeMap<u32, (Vec<u8>, Instant, u32)> = BTreeMap::new();
+    // seq -> (wire_frame, sent_at, gap_hits, uncompressed_len)
+    let mut in_flight: BTreeMap<u32, (Arc<[u8]>, Instant, u32, u64)> = BTreeMap::new();
     let mut bytes_acked: u64 = 0;
     let mut last_progress = Instant::now();
+    let mut stats = TransferStats::default();
+    #[cfg(feature = "ctl")]
+    let mut compressor = Lz4Compressor::new(compress_lz4);
+    #[cfg(not(feature = "ctl"))]
+    let _ = compress_lz4;
 
     let apply_ack = |ack: AckFrame,
-                     in_flight: &mut BTreeMap<u32, (Vec<u8>, Instant, u32)>,
+                     in_flight: &mut BTreeMap<u32, (Arc<[u8]>, Instant, u32, u64)>,
                      base: &mut u32,
                      bytes_acked: &mut u64,
-                     fast_retx: &mut Vec<Vec<u8>>|
+                     fast_retx: &mut Vec<Arc<[u8]>>|
      -> bool {
         if ack.id != transfer_id {
             return false;
@@ -393,8 +564,8 @@ where
         let mut max_acked = ack.base.checked_sub(1);
         while let Some((&seq, _)) = in_flight.first_key_value() {
             if seq < ack.base {
-                let (_, (frame, _, _)) = in_flight.pop_first().unwrap();
-                *bytes_acked = bytes_acked.saturating_add(frame.len().saturating_sub(DATA_HDR_LEN) as u64);
+                let (_, (_, _, _, orig_len)) = in_flight.pop_first().unwrap();
+                *bytes_acked = bytes_acked.saturating_add(orig_len);
                 progressed = true;
             } else {
                 break;
@@ -408,9 +579,8 @@ where
             if (ack.bitmap & (1u32 << offset)) != 0 {
                 let seq = ack.base.wrapping_add(offset);
                 max_acked = Some(max_acked.map_or(seq, |m| m.max(seq)));
-                if let Some((frame, _, _)) = in_flight.remove(&seq) {
-                    *bytes_acked =
-                        bytes_acked.saturating_add(frame.len().saturating_sub(DATA_HDR_LEN) as u64);
+                if let Some((_, _, _, orig_len)) = in_flight.remove(&seq) {
+                    *bytes_acked = bytes_acked.saturating_add(orig_len);
                     progressed = true;
                     newly_sacked = true;
                 }
@@ -419,11 +589,11 @@ where
         if newly_sacked {
             if let Some(hi) = max_acked {
                 let now = Instant::now();
-                for (&seq, (frame, sent_at, gap_hits)) in in_flight.iter_mut() {
+                for (&seq, (frame, sent_at, gap_hits, _)) in in_flight.iter_mut() {
                     if seq < hi {
                         *gap_hits = gap_hits.saturating_add(1);
                         if *gap_hits >= FAST_RETRANSMIT_THRESHOLD {
-                            fast_retx.push(frame.clone());
+                            fast_retx.push(Arc::clone(frame));
                             *sent_at = now;
                             *gap_hits = 0;
                         }
@@ -439,7 +609,7 @@ where
             match sig {
                 TransferSignal::Done { id, ok: true, .. } if id == transfer_id => {
                     on_progress(bytes_acked);
-                    return Ok(());
+                    return Ok(stats);
                 }
                 TransferSignal::Done { id, ok: false, error } if id == transfer_id => {
                     return Err(error.unwrap_or_else(|| "receiver reported error".to_string()));
@@ -454,16 +624,28 @@ where
             }
         }
 
-        // Fill the sliding window.
+        // Fill the sliding window, flushing once after the burst.
+        let mut need_flush = false;
         while !eof
             && in_flight.len() < TRANSFER_WINDOW
             && next_seq.saturating_sub(base) < TRANSFER_WINDOW as u32
         {
             match source.next_chunk(TRANSFER_CHUNK_SIZE).await? {
                 Some(chunk) if !chunk.is_empty() => {
-                    let frame = encode_data_frame(transfer_id, next_seq, &chunk);
-                    send_frame(frame.clone()).await?;
-                    in_flight.insert(next_seq, (frame, Instant::now(), 0));
+                    let orig_len = chunk.len() as u64;
+                    #[cfg(feature = "ctl")]
+                    let (frame, compressed) = compressor.encode_frame(transfer_id, next_seq, &chunk);
+                    #[cfg(not(feature = "ctl"))]
+                    let (frame, compressed) = (encode_data_frame(transfer_id, next_seq, &chunk), false);
+                    if compressed {
+                        stats.compressed_chunks += 1;
+                    } else {
+                        stats.raw_chunks += 1;
+                    }
+                    stats.wire_bytes = stats.wire_bytes.saturating_add(frame.len() as u64);
+                    send_frame(Arc::clone(&frame)).await?;
+                    need_flush = true;
+                    in_flight.insert(next_seq, (frame, Instant::now(), 0, orig_len));
                     next_seq = next_seq.wrapping_add(1);
                 }
                 _ => {
@@ -480,10 +662,11 @@ where
 
         // Retransmit expired unacked chunks.
         let mut next_deadline = now + std::time::Duration::from_millis(250);
-        for (frame, sent_at, gap_hits) in in_flight.values_mut() {
+        for (frame, sent_at, gap_hits, _) in in_flight.values_mut() {
             let due = *sent_at + TRANSFER_RETRANSMIT_AFTER;
             if now >= due {
-                send_frame(frame.clone()).await?;
+                send_frame(Arc::clone(frame)).await?;
+                need_flush = true;
                 *sent_at = now;
                 *gap_hits = 0;
                 let new_due = now + TRANSFER_RETRANSMIT_AFTER;
@@ -493,6 +676,9 @@ where
             } else if due < next_deadline {
                 next_deadline = due;
             }
+        }
+        if need_flush {
+            flush_frames().await?;
         }
 
         tokio::select! {
@@ -517,8 +703,11 @@ where
                         &mut fast_retx,
                     );
                 }
-                for frame in fast_retx {
-                    send_frame(frame).await?;
+                if !fast_retx.is_empty() {
+                    for frame in fast_retx {
+                        send_frame(frame).await?;
+                    }
+                    flush_frames().await?;
                 }
                 if progressed {
                     last_progress = Instant::now();
@@ -532,7 +721,7 @@ where
                 match sig {
                     TransferSignal::Done { id, ok: true, .. } if id == transfer_id => {
                         on_progress(bytes_acked);
-                        return Ok(());
+                        return Ok(stats);
                     }
                     TransferSignal::Done { id, ok: false, error } if id == transfer_id => {
                         return Err(error.unwrap_or_else(|| "receiver reported error".to_string()));
@@ -836,168 +1025,228 @@ fn unique_dest_path(base: &std::path::Path, is_dir: bool) -> std::path::PathBuf 
     parent.join(format!("{} ({})", file_name, rand::random::<u32>()))
 }
 
+/// Runs manifest reading + buffered disk I/O + SHA-256 on a dedicated blocking
+/// thread so it overlaps cleanly with network send and never zeros chunk buffers.
 #[cfg(any(feature = "ctl", test))]
 struct ManifestStreamer {
-    items: Vec<ManifestItem>,
-    idx: usize,
-    pending: Vec<u8>,
-    pending_off: usize,
-    cur_file: Option<std::fs::File>,
-    cur_remaining: u64,
-    hasher: Option<sha2::Sha256>,
-    eof_emitted: bool,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(feature = "ctl", test))]
+impl Drop for ManifestStreamer {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(any(feature = "ctl", test))]
 impl ManifestStreamer {
     fn new(items: Vec<ManifestItem>) -> Self {
-        Self {
-            items,
-            idx: 0,
-            pending: Vec::new(),
-            pending_off: 0,
-            cur_file: None,
-            cur_remaining: 0,
-            hasher: None,
-            eof_emitted: false,
+        let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(TRANSFER_WINDOW);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_c = cancel.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = stream_manifest_blocking(items, &tx, &cancel_c) {
+                let _ = tx.blocking_send(Err(e));
+            }
+        });
+        Self { rx, cancel }
+    }
+}
+
+#[cfg(any(feature = "ctl", test))]
+fn stream_manifest_blocking(
+    items: Vec<ManifestItem>,
+    tx: &mpsc::Sender<Result<Vec<u8>, String>>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    use sha2::Digest;
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    let mut read_buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+    let mut pending = Vec::<u8>::with_capacity(TRANSFER_CHUNK_SIZE);
+    let mut pending_off = 0usize;
+
+    let flush_pending = |pending: &mut Vec<u8>,
+                         pending_off: &mut usize,
+                         tx: &mpsc::Sender<Result<Vec<u8>, String>>|
+     -> Result<(), String> {
+        while *pending_off < pending.len() {
+            let take = (pending.len() - *pending_off).min(TRANSFER_CHUNK_SIZE);
+            let chunk = pending[*pending_off..*pending_off + take].to_vec();
+            *pending_off += take;
+            if tx.blocking_send(Ok(chunk)).is_err() {
+                return Ok(());
+            }
+        }
+        pending.clear();
+        *pending_off = 0;
+        Ok(())
+    };
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) || tx.is_closed() {
+            return Ok(());
+        }
+        match item {
+            ManifestItem::Dir { rel_path } => {
+                let bytes = rel_path.as_bytes();
+                if bytes.len() > u16::MAX as usize {
+                    return Err(format!("path too long: '{}'", rel_path));
+                }
+                pending.push(STREAM_TAG_DIR);
+                pending.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                pending.extend_from_slice(bytes);
+                if pending.len() - pending_off >= TRANSFER_CHUNK_SIZE {
+                    flush_pending(&mut pending, &mut pending_off, tx)?;
+                }
+            }
+            ManifestItem::File {
+                rel_path,
+                disk_path,
+                size,
+            } => {
+                let bytes = rel_path.as_bytes();
+                if bytes.len() > u16::MAX as usize {
+                    return Err(format!("path too long: '{}'", rel_path));
+                }
+                let file = std::fs::File::open(&disk_path)
+                    .map_err(|e| format!("open '{}': {}", disk_path.display(), e))?;
+                let actual_size = file
+                    .metadata()
+                    .map_err(|e| format!("stat '{}': {}", disk_path.display(), e))?
+                    .len();
+                if actual_size != size {
+                    return Err(format!(
+                        "file '{}' changed size while sending",
+                        disk_path.display()
+                    ));
+                }
+                pending.push(STREAM_TAG_FILE);
+                pending.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                pending.extend_from_slice(bytes);
+                pending.extend_from_slice(&size.to_be_bytes());
+
+                let mut reader = std::io::BufReader::with_capacity(FILE_IO_BUF_SIZE, file);
+                let mut hasher = sha2::Sha256::new();
+                let mut remaining = size;
+                let mut out_chunk = Vec::with_capacity(TRANSFER_CHUNK_SIZE);
+
+                while remaining > 0 {
+                    if cancel.load(Ordering::Relaxed) || tx.is_closed() {
+                        return Ok(());
+                    }
+                    let want = remaining.min(TRANSFER_CHUNK_SIZE as u64) as usize;
+                    let n = reader
+                        .read(&mut read_buf[..want])
+                        .map_err(|e| format!("read file: {}", e))?;
+                    if n == 0 {
+                        return Err("file truncated while sending".to_string());
+                    }
+                    hasher.update(&read_buf[..n]);
+                    remaining -= n as u64;
+
+                    let mut src_off = 0usize;
+                    while src_off < n {
+                        out_chunk.clear();
+                        if pending_off < pending.len() {
+                            let take = (pending.len() - pending_off).min(TRANSFER_CHUNK_SIZE);
+                            out_chunk.extend_from_slice(&pending[pending_off..pending_off + take]);
+                            pending_off += take;
+                            if pending_off >= pending.len() {
+                                pending.clear();
+                                pending_off = 0;
+                            }
+                        }
+                        let room = TRANSFER_CHUNK_SIZE - out_chunk.len();
+                        let take = (n - src_off).min(room);
+                        out_chunk.extend_from_slice(&read_buf[src_off..src_off + take]);
+                        src_off += take;
+                        if out_chunk.len() == TRANSFER_CHUNK_SIZE {
+                            let send = std::mem::replace(
+                                &mut out_chunk,
+                                Vec::with_capacity(TRANSFER_CHUNK_SIZE),
+                            );
+                            if tx.blocking_send(Ok(send)).is_err() {
+                                return Ok(());
+                            }
+                        } else {
+                            // Keep partial tail in `pending` so headers/next file pack tightly.
+                            pending.extend_from_slice(&out_chunk);
+                        }
+                    }
+                }
+                let digest = hasher.finalize();
+                pending.extend_from_slice(&digest);
+                if pending.len() - pending_off >= TRANSFER_CHUNK_SIZE {
+                    let full = pending[pending_off..pending_off + TRANSFER_CHUNK_SIZE].to_vec();
+                    pending_off += TRANSFER_CHUNK_SIZE;
+                    if pending_off >= pending.len() {
+                        pending.clear();
+                        pending_off = 0;
+                    }
+                    if tx.blocking_send(Ok(full)).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
+
+    pending.push(STREAM_TAG_EOF);
+    flush_pending(&mut pending, &mut pending_off, tx)?;
+    Ok(())
 }
 
 #[cfg(any(feature = "ctl", test))]
 impl ChunkSource for ManifestStreamer {
-    async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
-        use sha2::Digest;
-        use std::io::Read;
-
-        let mut out = Vec::with_capacity(max_len);
-        while out.len() < max_len {
-            if self.pending_off < self.pending.len() {
-                let take = (self.pending.len() - self.pending_off).min(max_len - out.len());
-                out.extend_from_slice(&self.pending[self.pending_off..self.pending_off + take]);
-                self.pending_off += take;
-                if self.pending_off >= self.pending.len() {
-                    self.pending.clear();
-                    self.pending_off = 0;
-                }
-                continue;
-            }
-
-            if let Some(file) = self.cur_file.as_mut() {
-                let want = (max_len - out.len()).min(self.cur_remaining as usize);
-                if want == 0 {
-                    let digest = self.hasher.take().unwrap().finalize();
-                    self.pending.extend_from_slice(&digest);
-                    self.cur_file = None;
-                    self.idx += 1;
-                    continue;
-                }
-                let start = out.len();
-                out.resize(start + want, 0);
-                let n = file
-                    .read(&mut out[start..])
-                    .map_err(|e| format!("read file: {}", e))?;
-                out.truncate(start + n);
-                if n == 0 {
-                    return Err("file truncated while sending".to_string());
-                }
-                if let Some(h) = self.hasher.as_mut() {
-                    h.update(&out[start..]);
-                }
-                self.cur_remaining -= n as u64;
-                if self.cur_remaining == 0 {
-                    let digest = self.hasher.take().unwrap().finalize();
-                    self.pending.extend_from_slice(&digest);
-                    self.cur_file = None;
-                    self.idx += 1;
-                }
-                continue;
-            }
-
-            if self.idx >= self.items.len() {
-                if !self.eof_emitted {
-                    self.pending.push(STREAM_TAG_EOF);
-                    self.eof_emitted = true;
-                    continue;
-                }
-                break;
-            }
-
-            match &self.items[self.idx] {
-                ManifestItem::Dir { rel_path } => {
-                    let bytes = rel_path.as_bytes();
-                    if bytes.len() > u16::MAX as usize {
-                        return Err(format!("path too long: '{}'", rel_path));
-                    }
-                    self.pending.push(STREAM_TAG_DIR);
-                    self.pending.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                    self.pending.extend_from_slice(bytes);
-                    self.idx += 1;
-                }
-                ManifestItem::File {
-                    rel_path,
-                    disk_path,
-                    size,
-                } => {
-                    let bytes = rel_path.as_bytes();
-                    if bytes.len() > u16::MAX as usize {
-                        return Err(format!("path too long: '{}'", rel_path));
-                    }
-                    let file = std::fs::File::open(disk_path)
-                        .map_err(|e| format!("open '{}': {}", disk_path.display(), e))?;
-                    let actual_size = file
-                        .metadata()
-                        .map_err(|e| format!("stat '{}': {}", disk_path.display(), e))?
-                        .len();
-                    if actual_size != *size {
-                        return Err(format!("file '{}' changed size while sending", disk_path.display()));
-                    }
-                    self.pending.push(STREAM_TAG_FILE);
-                    self.pending.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                    self.pending.extend_from_slice(bytes);
-                    self.pending.extend_from_slice(&size.to_be_bytes());
-                    self.cur_file = Some(file);
-                    self.cur_remaining = *size;
-                    self.hasher = Some(sha2::Sha256::new());
-                }
-            }
-        }
-
-        if out.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(out))
+    async fn next_chunk(&mut self, _max_len: usize) -> Result<Option<Vec<u8>>, String> {
+        match self.rx.recv().await {
+            Some(Ok(chunk)) => Ok(Some(chunk)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
         }
     }
 }
 
 #[cfg(any(feature = "ctl", test))]
-struct OrderedReader {
+struct SyncOrderedReader<'a> {
     rx: mpsc::Receiver<Vec<u8>>,
+    cancel: &'a std::sync::atomic::AtomicBool,
     buf: Vec<u8>,
     off: usize,
 }
 
 #[cfg(any(feature = "ctl", test))]
-impl OrderedReader {
-    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+impl<'a> SyncOrderedReader<'a> {
+    fn new(rx: mpsc::Receiver<Vec<u8>>, cancel: &'a std::sync::atomic::AtomicBool) -> Self {
         Self {
             rx,
+            cancel,
             buf: Vec::new(),
             off: 0,
         }
     }
 
-    async fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), String> {
+    fn refill(&mut self) -> Result<(), String> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        self.buf = self
+            .rx
+            .blocking_recv()
+            .ok_or_else(|| "unexpected end of transfer stream".to_string())?;
+        self.off = 0;
+        Ok(())
+    }
+
+    fn read_exact(&mut self, dst: &mut [u8]) -> Result<(), String> {
         let mut filled = 0usize;
         while filled < dst.len() {
             if self.off >= self.buf.len() {
-                self.buf = self
-                    .rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| "unexpected end of transfer stream".to_string())?;
-                self.off = 0;
+                self.refill()?;
             }
             let take = (self.buf.len() - self.off).min(dst.len() - filled);
             dst[filled..filled + take].copy_from_slice(&self.buf[self.off..self.off + take]);
@@ -1007,48 +1256,43 @@ impl OrderedReader {
         Ok(())
     }
 
-    async fn read_u8(&mut self) -> Result<u8, String> {
+    fn read_u8(&mut self) -> Result<u8, String> {
         let mut b = [0u8; 1];
-        self.read_exact(&mut b).await?;
+        self.read_exact(&mut b)?;
         Ok(b[0])
     }
 
-    async fn read_u16(&mut self) -> Result<u16, String> {
+    fn read_u16(&mut self) -> Result<u16, String> {
         let mut b = [0u8; 2];
-        self.read_exact(&mut b).await?;
+        self.read_exact(&mut b)?;
         Ok(u16::from_be_bytes(b))
     }
 
-    async fn read_u64(&mut self) -> Result<u64, String> {
+    fn read_u64(&mut self) -> Result<u64, String> {
         let mut b = [0u8; 8];
-        self.read_exact(&mut b).await?;
+        self.read_exact(&mut b)?;
         Ok(u64::from_be_bytes(b))
     }
 
-    async fn read_to_file_and_hash(
+    fn read_to_writer_and_hash<W: std::io::Write>(
         &mut self,
-        file: &mut std::fs::File,
+        writer: &mut W,
         mut remaining: u64,
         hasher: &mut sha2::Sha256,
         total_received: &mut u64,
-        on_progress: &impl Fn(u64),
+        on_progress: &(impl Fn(u64) + Send),
     ) -> Result<(), String> {
         use sha2::Digest;
-        use std::io::Write;
 
         while remaining > 0 {
             if self.off >= self.buf.len() {
-                self.buf = self
-                    .rx
-                    .recv()
-                    .await
-                    .ok_or_else(|| "unexpected end of transfer stream".to_string())?;
-                self.off = 0;
+                self.refill()?;
             }
             let avail = self.buf.len() - self.off;
             let take = (avail as u64).min(remaining) as usize;
             let slice = &self.buf[self.off..self.off + take];
-            file.write_all(slice)
+            writer
+                .write_all(slice)
                 .map_err(|e| format!("write file: {}", e))?;
             hasher.update(slice);
             self.off += take;
@@ -1081,7 +1325,35 @@ async fn receive_manifest_stream(
     offer_name: &str,
     is_dir: bool,
     ordered_rx: mpsc::Receiver<Vec<u8>>,
-    on_progress: impl Fn(u64),
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    on_progress: impl Fn(u64) + Send + 'static,
+) -> Result<std::path::PathBuf, String> {
+    let dest_dir = dest_dir.to_path_buf();
+    let offer_name = offer_name.to_string();
+    tokio::task::spawn_blocking(move || {
+        receive_manifest_stream_blocking(
+            transfer_id,
+            &dest_dir,
+            &offer_name,
+            is_dir,
+            ordered_rx,
+            &cancel,
+            on_progress,
+        )
+    })
+    .await
+    .map_err(|e| format!("receiver disk task failed: {}", e))?
+}
+
+#[cfg(any(feature = "ctl", test))]
+fn receive_manifest_stream_blocking(
+    transfer_id: u64,
+    dest_dir: &std::path::Path,
+    offer_name: &str,
+    is_dir: bool,
+    ordered_rx: mpsc::Receiver<Vec<u8>>,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: impl Fn(u64) + Send,
 ) -> Result<std::path::PathBuf, String> {
     use sha2::Digest;
     use std::io::Write;
@@ -1126,20 +1398,20 @@ async fn receive_manifest_stream(
         Ok(mapped)
     };
 
-    let mut reader = OrderedReader::new(ordered_rx);
+    let mut reader = SyncOrderedReader::new(ordered_rx, cancel);
     let mut total_received = 0u64;
     let mut file_seq = 0u64;
 
     loop {
-        let tag = reader.read_u8().await?;
+        let tag = reader.read_u8()?;
         match tag {
             STREAM_TAG_EOF => {
                 return Ok(final_root);
             }
             STREAM_TAG_DIR => {
-                let len = reader.read_u16().await? as usize;
+                let len = reader.read_u16()? as usize;
                 let mut name_bytes = vec![0u8; len];
-                reader.read_exact(&mut name_bytes).await?;
+                reader.read_exact(&mut name_bytes)?;
                 let raw = std::str::from_utf8(&name_bytes)
                     .map_err(|_| "invalid UTF-8 directory path".to_string())?;
                 let mapped = remap_path(raw)?;
@@ -1149,12 +1421,12 @@ async fn receive_manifest_stream(
                     .map_err(|e| format!("create dir '{}': {}", target.display(), e))?;
             }
             STREAM_TAG_FILE => {
-                let len = reader.read_u16().await? as usize;
+                let len = reader.read_u16()? as usize;
                 let mut name_bytes = vec![0u8; len];
-                reader.read_exact(&mut name_bytes).await?;
+                reader.read_exact(&mut name_bytes)?;
                 let raw = std::str::from_utf8(&name_bytes)
                     .map_err(|_| "invalid UTF-8 file path".to_string())?;
-                let size = reader.read_u64().await?;
+                let size = reader.read_u64()?;
                 let mapped = remap_path(raw)?;
                 ensure_no_symlink_ancestors(dest_dir, &mapped)?;
 
@@ -1170,32 +1442,31 @@ async fn receive_manifest_stream(
                 let tmp_path = parent.join(format!(".ygg-transfer-{}-{}.part", transfer_id, file_seq));
                 file_seq += 1;
 
-                let mut file = std::fs::File::create(&tmp_path)
+                let file = std::fs::File::create(&tmp_path)
                     .map_err(|e| format!("create temp file '{}': {}", tmp_path.display(), e))?;
+                let mut writer = std::io::BufWriter::with_capacity(FILE_IO_BUF_SIZE, file);
                 let mut hasher = sha2::Sha256::new();
-                let res = reader
-                    .read_to_file_and_hash(
-                        &mut file,
-                        size,
-                        &mut hasher,
-                        &mut total_received,
-                        &on_progress,
-                    )
-                    .await;
+                let res = reader.read_to_writer_and_hash(
+                    &mut writer,
+                    size,
+                    &mut hasher,
+                    &mut total_received,
+                    &on_progress,
+                );
                 if let Err(e) = res {
-                    drop(file);
+                    drop(writer);
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(e);
                 }
-                if let Err(e) = file.flush() {
-                    drop(file);
+                if let Err(e) = writer.flush() {
+                    drop(writer);
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(format!("flush '{}': {}", tmp_path.display(), e));
                 }
-                drop(file);
+                drop(writer);
 
                 let mut expected_sha = [0u8; 32];
-                if let Err(e) = reader.read_exact(&mut expected_sha).await {
+                if let Err(e) = reader.read_exact(&mut expected_sha) {
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(e);
                 }
@@ -1243,26 +1514,25 @@ fn make_progress_printer(
     label: &'static str,
     name: String,
     total: u64,
-) -> impl Fn(u64) + 'static {
-    use std::cell::Cell;
+) -> impl Fn(u64) + Send + Sync + 'static {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
     let started = Instant::now();
-    let last_print = Cell::new(Option::<Instant>::None);
+    let last_print_ms = AtomicU64::new(0); // 0 = never printed; stores elapsed_ms + 1
     move |done: u64| {
-        let now = Instant::now();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         let done_clamped = if total > 0 { done.min(total) } else { done };
         let is_final = total > 0 && done_clamped >= total;
         if !is_final {
-            if let Some(prev) = last_print.get() {
-                if now.duration_since(prev) < std::time::Duration::from_millis(200) {
-                    return;
-                }
+            let prev = last_print_ms.load(Ordering::Relaxed);
+            if prev != 0 && elapsed_ms.saturating_sub(prev - 1) < 200 {
+                return;
             }
         }
-        last_print.set(Some(now));
-        let elapsed = now.duration_since(started).as_secs_f64().max(0.001);
+        last_print_ms.store(elapsed_ms.saturating_add(1), Ordering::Relaxed);
+        let elapsed = (elapsed_ms as f64 / 1000.0).max(0.001);
         let speed = (done_clamped as f64 / elapsed) as u64;
         let pct = if total > 0 {
             (done_clamped as f64 / total as f64 * 100.0).min(100.0)
@@ -1291,10 +1561,11 @@ async fn send_ipc_signal<W: AsyncWrite + Unpin>(
     sig: &TransferSignal,
 ) -> Result<(), String> {
     let json = serde_json::to_vec(sig).map_err(|e| format!("serialize signal: {}", e))?;
-    let mut payload = Vec::with_capacity(32 + json.len());
-    payload.extend_from_slice(peer_key);
-    payload.extend_from_slice(&json);
-    write_ipc_frame(writer, IPC_FRAME_SIGNAL, &payload).await
+    write_ipc_frame_parts(writer, IPC_FRAME_SIGNAL, peer_key, &json).await?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("ipc flush: {}", e))
 }
 
 #[cfg(feature = "ctl")]
@@ -1305,7 +1576,7 @@ async fn connect_admin_transfer(
     (
         serde_json::Value,
         tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
-        tokio::net::tcp::OwnedWriteHalf,
+        tokio::io::BufWriter<tokio::net::tcp::OwnedWriteHalf>,
     ),
     String,
 > {
@@ -1317,7 +1588,7 @@ async fn connect_admin_transfer(
         .map_err(|e| format!("Failed to connect to admin socket at {}: {}", endpoint, e))?;
     let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, read_half);
 
     let line = format!("{}\n", serde_json::to_string(&request_json).unwrap());
     write_half
@@ -1347,7 +1618,8 @@ async fn connect_admin_transfer(
             .unwrap_or("unknown error");
         return Err(err.to_string());
     }
-    Ok((resp["response"].clone(), reader, write_half))
+    let writer = tokio::io::BufWriter::with_capacity(256 * 1024, write_half);
+    Ok((resp["response"].clone(), reader, writer))
 }
 
 #[cfg(feature = "ctl")]
@@ -1432,10 +1704,12 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
         is_dir: manifest.is_dir,
         file_count: manifest.file_count,
         total_size: manifest.total_size,
+        codecs: vec![CODEC_LZ4.to_string()],
     };
 
     eprintln!("Waiting for {} to accept (run `yggdrasil receive` on target)...", peer_addr);
     let offer_deadline = std::time::Instant::now() + TRANSFER_OFFER_TIMEOUT;
+    let mut use_lz4 = false;
     let mut accepted = false;
     while std::time::Instant::now() < offer_deadline {
         {
@@ -1453,7 +1727,8 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
             }
             sig = sig_rx.recv() => {
                 match sig {
-                    Some(TransferSignal::Accept { id }) if id == transfer_id => {
+                    Some(TransferSignal::Accept { id, codec }) if id == transfer_id => {
+                        use_lz4 = codec.as_deref() == Some(CODEC_LZ4);
                         accepted = true;
                         break;
                     }
@@ -1486,6 +1761,7 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
     let mut streamer = ManifestStreamer::new(manifest.items);
     let progress = make_progress_printer("Sending", manifest.name.clone(), manifest.total_size);
     let writer_c = writer.clone();
+    let writer_f = writer.clone();
     let res = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             let mut w = writer.lock().await;
@@ -1494,15 +1770,20 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
         }
         r = send_stream_reliable(
             transfer_id,
+            use_lz4,
             &mut streamer,
             move |frame| {
                 let writer_c = writer_c.clone();
                 async move {
-                    let mut payload = Vec::with_capacity(32 + frame.len());
-                    payload.extend_from_slice(&peer_key);
-                    payload.extend_from_slice(&frame);
                     let mut w = writer_c.lock().await;
-                    write_ipc_frame(&mut *w, IPC_FRAME_DATA, &payload).await
+                    write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &peer_key, &frame).await
+                }
+            },
+            move || {
+                let writer_f = writer_f.clone();
+                async move {
+                    let mut w = writer_f.lock().await;
+                    w.flush().await.map_err(|e| format!("ipc flush: {}", e))
                 }
             },
             &mut ack_rx,
@@ -1514,15 +1795,28 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
     relay_task.abort();
     eprintln!();
     match res {
-        Ok(()) => {
+        Ok(stats) => {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            eprintln!(
-                "Sent '{}' ({}) in {:.1}s ({}/s).",
-                manifest.name,
-                fmt_bytes(manifest.total_size),
-                elapsed,
-                fmt_bytes((manifest.total_size as f64 / elapsed) as u64)
-            );
+            if stats.compressed_chunks > 0 && stats.wire_bytes < manifest.total_size {
+                let ratio = manifest.total_size as f64 / stats.wire_bytes.max(1) as f64;
+                eprintln!(
+                    "Sent '{}' ({}) in {:.1}s ({}/s, wire {} via lz4, {:.2}x).",
+                    manifest.name,
+                    fmt_bytes(manifest.total_size),
+                    elapsed,
+                    fmt_bytes((manifest.total_size as f64 / elapsed) as u64),
+                    fmt_bytes(stats.wire_bytes),
+                    ratio
+                );
+            } else {
+                eprintln!(
+                    "Sent '{}' ({}) in {:.1}s ({}/s).",
+                    manifest.name,
+                    fmt_bytes(manifest.total_size),
+                    elapsed,
+                    fmt_bytes((manifest.total_size as f64 / elapsed) as u64)
+                );
+            }
             Ok(())
         }
         Err(e) => Err(e),
@@ -1554,6 +1848,8 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let (data_tx, mut data_rx) = mpsc::channel::<DataFrame>(RELAY_CHAN_CAP);
     let (sig_tx, mut sig_rx) = mpsc::channel::<([u8; 32], TransferSignal)>(32);
+    let allow_lz4 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let allow_lz4_c = allow_lz4.clone();
 
     let relay_task = tokio::spawn(async move {
         loop {
@@ -1573,7 +1869,8 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
                     }
                 }
                 IPC_FRAME_DATA => {
-                    if let Some(df) = decode_data_frame(body) {
+                    let lz4_ok = allow_lz4_c.load(std::sync::atomic::Ordering::Relaxed);
+                    if let Some(df) = decode_data_frame_with(body, lz4_ok) {
                         let _ = data_tx.try_send(df);
                     }
                 }
@@ -1583,7 +1880,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     });
 
     let mut seen_rejected: Option<([u8; 32], u64)> = None;
-    let (sender_key, transfer_id, offer_name, is_dir, total_size) = loop {
+    let (sender_key, transfer_id, offer_name, is_dir, total_size, use_lz4) = loop {
         let (from_key, sig) = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 relay_task.abort();
@@ -1603,6 +1900,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
             is_dir,
             file_count,
             total_size,
+            codecs,
         } = sig
         else {
             continue;
@@ -1610,6 +1908,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         if seen_rejected == Some((from_key, id)) {
             continue;
         }
+        let use_lz4 = codecs.iter().any(|c| c == CODEC_LZ4);
         let sender_ip = crate::address::addr_for_key(&from_key);
         let kind_label = if is_dir { "folder" } else { "file" };
         if auto_yes {
@@ -1621,7 +1920,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
                 fmt_bytes(total_size),
                 sender_ip
             );
-            break (from_key, id, name, is_dir, total_size);
+            break (from_key, id, name, is_dir, total_size, use_lz4);
         }
 
         let prompt = format!(
@@ -1647,7 +1946,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         .unwrap_or(false);
 
         if accepted {
-            break (from_key, id, name, is_dir, total_size);
+            break (from_key, id, name, is_dir, total_size, use_lz4);
         }
         seen_rejected = Some((from_key, id));
         let mut w = writer.lock().await;
@@ -1663,9 +1962,18 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         eprintln!("Rejected. Continuing to wait...");
     };
 
+    allow_lz4.store(use_lz4, std::sync::atomic::Ordering::Relaxed);
     {
         let mut w = writer.lock().await;
-        send_ipc_signal(&mut *w, &sender_key, &TransferSignal::Accept { id: transfer_id }).await?;
+        send_ipc_signal(
+            &mut *w,
+            &sender_key,
+            &TransferSignal::Accept {
+                id: transfer_id,
+                codec: use_lz4.then(|| CODEC_LZ4.to_string()),
+            },
+        )
+        .await?;
     }
 
     let started = std::time::Instant::now();
@@ -1675,19 +1983,19 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, move |ack| {
             let writer_ack = writer_ack.clone();
             async move {
-                let mut payload = Vec::with_capacity(32 + ack.len());
-                payload.extend_from_slice(&sender_key);
-                payload.extend_from_slice(&ack);
                 let mut w = writer_ack.lock().await;
-                write_ipc_frame(&mut *w, IPC_FRAME_DATA, &payload).await
+                write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &sender_key, &ack).await?;
+                w.flush().await.map_err(|e| format!("ipc flush: {}", e))
             }
         })
         .await
     });
 
+    let cancel_io = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let progress = make_progress_printer("Receiving", offer_name.clone(), total_size);
     let parse_res = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
+            cancel_io.store(true, std::sync::atomic::Ordering::Relaxed);
             let mut w = writer.lock().await;
             let _ = send_ipc_signal(&mut *w, &sender_key, &TransferSignal::Cancel { id: transfer_id }).await;
             Err("cancelled".to_string())
@@ -1696,9 +2004,13 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
             loop {
                 match sig_rx.recv().await {
                     Some((k, TransferSignal::Cancel { id })) if k == sender_key && id == transfer_id => {
+                        cancel_io.store(true, std::sync::atomic::Ordering::Relaxed);
                         return Err("transfer cancelled by sender".to_string());
                     }
-                    None => return Err("connection to daemon closed".to_string()),
+                    None => {
+                        cancel_io.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Err("connection to daemon closed".to_string());
+                    }
                     _ => {}
                 }
             }
@@ -1709,6 +2021,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
             &offer_name,
             is_dir,
             ordered_rx,
+            cancel_io.clone(),
             progress,
         ) => r,
     };
@@ -1780,10 +2093,74 @@ mod tests {
         assert!(write_ipc_frame(&mut c, IPC_FRAME_DATA, &too_big).await.is_err());
     }
 
+    #[tokio::test]
+    async fn ipc_frame_parts_roundtrip() {
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut w = tokio::io::BufWriter::new(a);
+        let key = [0x5au8; 32];
+        write_ipc_frame_parts(&mut w, IPC_FRAME_DATA, &key, b"payload-1")
+            .await
+            .unwrap();
+        write_ipc_frame_parts(&mut w, IPC_FRAME_SIGNAL, &key, b"sig-2")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+
+        let (k1, f1) = read_ipc_frame(&mut b).await.unwrap().unwrap();
+        assert_eq!(k1, IPC_FRAME_DATA);
+        assert_eq!(&f1[..32], &key);
+        assert_eq!(&f1[32..], b"payload-1");
+
+        let (k2, f2) = read_ipc_frame(&mut b).await.unwrap().unwrap();
+        assert_eq!(k2, IPC_FRAME_SIGNAL);
+        assert_eq!(&f2[..32], &key);
+        assert_eq!(&f2[32..], b"sig-2");
+    }
+
+    #[test]
+    fn signal_offer_accept_backward_compat() {
+        // Legacy JSON without codecs/codec fields must deserialize cleanly.
+        let old_offer: TransferSignal = serde_json::from_str(
+            r#"{"t":"offer","id":7,"name":"a.bin","is_dir":false,"file_count":1,"total_size":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old_offer,
+            TransferSignal::Offer {
+                id: 7,
+                name: "a.bin".into(),
+                is_dir: false,
+                file_count: 1,
+                total_size: 5,
+                codecs: vec![],
+            }
+        );
+
+        let old_accept: TransferSignal =
+            serde_json::from_str(r#"{"t":"accept","id":7}"#).unwrap();
+        assert_eq!(
+            old_accept,
+            TransferSignal::Accept {
+                id: 7,
+                codec: None,
+            }
+        );
+
+        let new_accept = TransferSignal::Accept {
+            id: 7,
+            codec: Some("lz4".into()),
+        };
+        let encoded = serde_json::to_string(&new_accept).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TransferSignal>(&encoded).unwrap(),
+            new_accept
+        );
+    }
+
     #[test]
     fn data_and_ack_frame_codec_roundtrip() {
         let df = encode_data_frame(42, 7, b"chunk-bytes");
-        let parsed = decode_data_frame(&df).unwrap();
+        let parsed = decode_data_frame_with(&df, false).unwrap();
         assert_eq!(parsed.id, 42);
         assert_eq!(parsed.seq, 7);
         assert_eq!(parsed.payload, b"chunk-bytes");
@@ -1794,7 +2171,54 @@ mod tests {
         assert_eq!(parsed_ack.id, 42);
         assert_eq!(parsed_ack.base, 5);
         assert_eq!(parsed_ack.bitmap, 0b10110);
-        assert!(decode_data_frame(&af).is_none());
+        assert!(decode_data_frame_with(&af, true).is_none());
+    }
+
+    #[cfg(feature = "ctl")]
+    #[test]
+    fn lz4_compressor_auto_bypass_and_recovery() {
+        let mut comp = Lz4Compressor::new(true);
+
+        // Highly compressible chunk -> compressed frame smaller than raw.
+        let compressible = vec![b'A'; TRANSFER_CHUNK_SIZE];
+        let (frame, was_comp) = comp.encode_frame(1, 0, &compressible);
+        assert!(was_comp);
+        assert_eq!(frame[0], DATA_KIND_DATA_LZ4);
+        assert!(frame.len() < compressible.len());
+
+        // Rejected when LZ4 was not negotiated.
+        assert!(decode_data_frame_with(&frame, false).is_none());
+        let decoded = decode_data_frame_with(&frame, true).unwrap();
+        assert_eq!(decoded.payload, compressible);
+
+        // Reject oversized orig_len header.
+        let mut bad = frame.to_vec();
+        bad[13..17].copy_from_slice(&((MAX_DECOMPRESSED_CHUNK as u32) + 1).to_be_bytes());
+        assert!(decode_data_frame_with(&bad, true).is_none());
+
+        // Incompressible pseudo-random chunk -> sent raw, triggers skip streak.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let random_chunk: Vec<u8> = (0..TRANSFER_CHUNK_SIZE)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (state >> 33) as u8
+            })
+            .collect();
+        for seq in 1..=LZ4_INCOMP_STREAK_LIMIT {
+            let (f, c) = comp.encode_frame(1, seq, &random_chunk);
+            assert!(!c);
+            assert_eq!(f[0], DATA_KIND_DATA);
+        }
+        assert_eq!(comp.skip_left, LZ4_SKIP_PROBE_INTERVAL);
+
+        // During skip window, even compressible chunks pass through raw.
+        let (_, c_skip) = comp.encode_frame(1, 10, &compressible);
+        assert!(!c_skip);
+
+        // After skip expires, probe re-enables compression automatically.
+        comp.skip_left = 0;
+        let (_, c_rec) = comp.encode_frame(1, 20, &compressible);
+        assert!(c_rec);
     }
 
     #[test]
@@ -1849,18 +2273,23 @@ mod tests {
             is_dir: false,
             file_count: 1,
             total_size: 10,
+            codecs: vec!["lz4".into()],
         })
         .unwrap();
         hub.dispatch_signal(sender_key, offer);
         let (k, fk, _) = r_rx.recv().await.unwrap();
         assert_eq!((k, fk), (IPC_FRAME_SIGNAL, sender_key));
 
-        let accept = serde_json::to_vec(&TransferSignal::Accept { id }).unwrap();
+        let accept = serde_json::to_vec(&TransferSignal::Accept {
+            id,
+            codec: Some("lz4".into()),
+        })
+        .unwrap();
         hub.dispatch_signal(recv_key, accept);
         let (k, fk, _) = s_rx.recv().await.unwrap();
         assert_eq!((k, fk), (IPC_FRAME_SIGNAL, recv_key));
 
-        hub.dispatch_data(sender_key, encode_data_frame(id, 0, b"hi"));
+        hub.dispatch_data(sender_key, encode_data_frame(id, 0, b"hi").to_vec());
         assert_eq!(r_rx.recv().await.unwrap().0, IPC_FRAME_DATA);
 
         hub.dispatch_data(recv_key, encode_ack_frame(id, 1, 0));
@@ -1881,7 +2310,7 @@ mod tests {
         std::fs::create_dir_all(folder.join("nested")).unwrap();
         std::fs::create_dir_all(folder.join("empty_sub")).unwrap();
         let big_payload: Vec<u8> = (0..(TRANSFER_CHUNK_SIZE * 5 + 321))
-            .map(|i| (i % 251) as u8)
+            .map(|i| ((i / 32) % 13) as u8) // compressible pattern exercises LZ4
             .collect();
         std::fs::write(folder.join("nested/data.bin"), &big_payload).unwrap();
         std::fs::write(folder.join("empty.txt"), b"").unwrap();
@@ -1898,9 +2327,10 @@ mod tests {
         let (ack_tx, mut ack_rx) = mpsc::channel::<AckFrame>(64);
         let (sig_tx, mut sig_rx) = mpsc::channel::<TransferSignal>(8);
         let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW);
+        let use_lz4 = cfg!(feature = "ctl");
 
         // Simulate deterministic loss (drop first transmission of seq 1 and 3)
-        // plus one duplicate of seq 0 to test selective ACK and retransmit.
+        // plus one duplicate of seq 0 to test selective ACK, fast retransmit, and LZ4.
         let dropped = Arc::new(Mutex::new(std::collections::HashSet::<u32>::new()));
         let dropped_c = dropped.clone();
         let data_tx_c = data_tx.clone();
@@ -1909,9 +2339,10 @@ mod tests {
         let sender = tokio::spawn(async move {
             send_stream_reliable(
                 transfer_id,
+                use_lz4,
                 &mut streamer,
                 move |raw| {
-                    let df = decode_data_frame(&raw).unwrap();
+                    let df = decode_data_frame_with(&raw, use_lz4).unwrap();
                     let dropped_c = dropped_c.clone();
                     let data_tx_c = data_tx_c.clone();
                     async move {
@@ -1928,6 +2359,7 @@ mod tests {
                         Ok(())
                     }
                 },
+                || async { Ok(()) },
                 &mut ack_rx,
                 &mut sig_rx,
                 |_| {},
@@ -1947,12 +2379,14 @@ mod tests {
             .await
         });
 
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saved_root = receive_manifest_stream(
             transfer_id,
             &dst_dir,
             &manifest.name,
             manifest.is_dir,
             ordered_rx,
+            cancel,
             |_| {},
         )
         .await
@@ -1967,9 +2401,13 @@ mod tests {
             .await
             .unwrap();
 
-        sender.await.unwrap().unwrap();
+        let stats = sender.await.unwrap().unwrap();
         let _ = recv_net.await.unwrap();
 
+        if use_lz4 {
+            assert!(stats.compressed_chunks > 0, "expected LZ4 to compress payload");
+            assert!(stats.wire_bytes < manifest.total_size);
+        }
         assert_eq!(saved_root, dst_dir.join("bundle (1)"));
         assert!(saved_root.join("empty_sub").is_dir());
         assert_eq!(std::fs::read(saved_root.join("empty.txt")).unwrap(), b"");
