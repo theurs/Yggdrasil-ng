@@ -329,12 +329,12 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
         }
 
         if req.request.eq_ignore_ascii_case("transfersend") {
-            handle_transfer_send_conn(req, &core, &mut reader, &mut writer).await;
+            handle_transfer_send_conn(req, &core, reader, writer).await;
             break;
         }
 
         if req.request.eq_ignore_ascii_case("transferreceive") {
-            handle_transfer_receive_conn(req, &core, &mut reader, &mut writer).await;
+            handle_transfer_receive_conn(req, &core, reader, writer).await;
             break;
         }
 
@@ -986,51 +986,73 @@ async fn run_transfer_relay_loop(
     core: &Arc<Core>,
     mut rx: tokio::sync::mpsc::Receiver<(u8, [u8; 32], Vec<u8>)>,
     pinned_peer: Option<[u8; 32]>,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    mut reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
 ) {
-    loop {
-        tokio::select! {
-            item = rx.recv() => {
-                let Some((ipc_kind, peer_key, payload)) = item else { break };
-                if let Some(pin) = pinned_peer {
-                    if peer_key != pin {
-                        continue;
-                    }
-                }
-                let mut frame = Vec::with_capacity(32 + payload.len());
-                frame.extend_from_slice(&peer_key);
-                frame.extend_from_slice(&payload);
-                if crate::transfer::write_ipc_frame(writer, ipc_kind, &frame).await.is_err() {
-                    break;
-                }
-            }
-            res = crate::transfer::read_ipc_frame(reader) => {
-                let Ok(Some((ipc_kind, frame))) = res else { break };
-                if frame.len() < 32 {
-                    break;
-                }
-                let mut peer_key = [0u8; 32];
-                peer_key.copy_from_slice(&frame[..32]);
-                if let Some(pin) = pinned_peer {
-                    if peer_key != pin {
-                        continue;
-                    }
-                }
-                if !core.is_key_allowed(&peer_key) {
+    let write_task = tokio::spawn(async move {
+        while let Some((ipc_kind, peer_key, payload)) = rx.recv().await {
+            if let Some(pin) = pinned_peer {
+                if peer_key != pin {
                     continue;
                 }
-                let payload = frame[32..].to_vec();
-                match ipc_kind {
-                    crate::transfer::IPC_FRAME_SIGNAL => {
-                        let _ = core.proto_handler().send_transfer_message(peer_key, payload).await;
+            }
+            let mut frame = Vec::with_capacity(32 + payload.len());
+            frame.extend_from_slice(&peer_key);
+            frame.extend_from_slice(&payload);
+            if let Err(e) = crate::transfer::write_ipc_frame(&mut writer, ipc_kind, &frame).await {
+                tracing::debug!("transfer relay write ended: {}", e);
+                break;
+            }
+        }
+    });
+
+    let core_c = core.clone();
+    let read_task = tokio::spawn(async move {
+        loop {
+            match crate::transfer::read_ipc_frame(&mut reader).await {
+                Ok(Some((ipc_kind, frame))) => {
+                    if frame.len() < 32 {
+                        tracing::debug!("transfer relay short frame ({} bytes)", frame.len());
+                        break;
                     }
-                    crate::transfer::IPC_FRAME_DATA => {
-                        let _ = core.send_transfer_frame(peer_key, payload).await;
+                    let mut peer_key = [0u8; 32];
+                    peer_key.copy_from_slice(&frame[..32]);
+                    if let Some(pin) = pinned_peer {
+                        if peer_key != pin {
+                            continue;
+                        }
                     }
-                    _ => {}
+                    if !core_c.is_key_allowed(&peer_key) {
+                        continue;
+                    }
+                    let payload = frame[32..].to_vec();
+                    match ipc_kind {
+                        crate::transfer::IPC_FRAME_SIGNAL => {
+                            let _ = core_c.proto_handler().send_transfer_message(peer_key, payload).await;
+                        }
+                        crate::transfer::IPC_FRAME_DATA => {
+                            let _ = core_c.send_transfer_frame(peer_key, payload).await;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!("transfer relay read ended: {}", e);
+                    break;
                 }
             }
+        }
+    });
+
+    let mut write_task = write_task;
+    let mut read_task = read_task;
+    tokio::select! {
+        _ = &mut write_task => {
+            read_task.abort();
+        }
+        _ = &mut read_task => {
+            write_task.abort();
         }
     }
 }
@@ -1038,8 +1060,8 @@ async fn run_transfer_relay_loop(
 async fn handle_transfer_send_conn(
     req: AdminRequest,
     core: &Arc<Core>,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
 ) {
     let target = req
         .arguments
@@ -1058,7 +1080,7 @@ async fn handle_transfer_send_conn(
             request: req,
             response: serde_json::Value::Null,
         };
-        let _ = write_response(writer, &resp).await;
+        let _ = write_response(&mut writer, &resp).await;
         return;
     };
 
@@ -1071,7 +1093,7 @@ async fn handle_transfer_send_conn(
                 request: req,
                 response: serde_json::Value::Null,
             };
-            let _ = write_response(writer, &resp).await;
+            let _ = write_response(&mut writer, &resp).await;
             return;
         }
     };
@@ -1085,7 +1107,7 @@ async fn handle_transfer_send_conn(
                 request: req,
                 response: serde_json::Value::Null,
             };
-            let _ = write_response(writer, &resp).await;
+            let _ = write_response(&mut writer, &resp).await;
             return;
         }
     };
@@ -1100,7 +1122,7 @@ async fn handle_transfer_send_conn(
             "self_address": core.address().to_string(),
         }),
     };
-    if write_response(writer, &resp).await.is_err() {
+    if write_response(&mut writer, &resp).await.is_err() {
         return;
     }
 
@@ -1110,8 +1132,8 @@ async fn handle_transfer_send_conn(
 async fn handle_transfer_receive_conn(
     req: AdminRequest,
     core: &Arc<Core>,
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut writer: tokio::net::tcp::OwnedWriteHalf,
 ) {
     let (rx, _guard) = match core.transfer_hub().register_receiver() {
         Ok(r) => r,
@@ -1122,7 +1144,7 @@ async fn handle_transfer_receive_conn(
                 request: req,
                 response: serde_json::Value::Null,
             };
-            let _ = write_response(writer, &resp).await;
+            let _ = write_response(&mut writer, &resp).await;
             return;
         }
     };
@@ -1135,7 +1157,7 @@ async fn handle_transfer_receive_conn(
             "self_address": core.address().to_string(),
         }),
     };
-    if write_response(writer, &resp).await.is_err() {
+    if write_response(&mut writer, &resp).await.is_err() {
         return;
     }
 
