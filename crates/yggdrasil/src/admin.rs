@@ -328,6 +328,16 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
             break;
         }
 
+        if req.request.eq_ignore_ascii_case("transfersend") {
+            handle_transfer_send_conn(req, &core, &mut reader, &mut writer).await;
+            break;
+        }
+
+        if req.request.eq_ignore_ascii_case("transferreceive") {
+            handle_transfer_receive_conn(req, &core, &mut reader, &mut writer).await;
+            break;
+        }
+
         let keepalive = req.keepalive;
         let result = handle_request(&req, &core).await;
 
@@ -357,7 +367,7 @@ async fn handle_admin_conn(stream: tokio::net::TcpStream, core: Arc<Core>) {
 async fn handle_request(req: &AdminRequest, core: &Arc<Core>) -> Result<serde_json::Value, String> {
     match req.request.to_lowercase().as_str() {
         "list" => Ok(serde_json::json!({
-            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "update", "getdebug", "dump", "dumplogs", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree"],
+            "list": ["list", "getself", "getpeers", "gettree", "getpaths", "getsessions", "gettun", "getmulticastinterfaces", "getlogs", "addpeer", "removepeer", "update", "getdebug", "dump", "dumplogs", "getlookup", "forcelookup", "getnodeinfo", "debug_remotegetself", "debug_remotegetpeers", "debug_remotegettree", "transferSend", "transferReceive"],
         })),
 
         "getlogs" => {
@@ -907,6 +917,229 @@ fn session_to_json(
         }
     }
     obj
+}
+
+async fn resolve_transfer_target(
+    target: &str,
+    core: &Core,
+) -> Result<([u8; 32], std::net::Ipv6Addr), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("missing 'target' argument".to_string());
+    }
+
+    if trimmed.len() == 64 {
+        if let Ok(bytes) = hex::decode(trimmed) {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                if !ironwood::is_public_key_valid(&key) {
+                    return Err("invalid destination public key".to_string());
+                }
+                if key == *core.public_key() {
+                    return Err("cannot send to self".to_string());
+                }
+                let ip = std::net::Ipv6Addr::from(addr_for_key(&key).0);
+                return Ok((key, ip));
+            }
+        }
+    }
+
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip: std::net::Ipv6Addr = if let Ok(v6) = unbracketed.parse() {
+        v6
+    } else {
+        let resolved = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((unbracketed, 0u16)),
+        )
+        .await
+        .map_err(|_| format!("DNS lookup timed out for '{}'", trimmed))?
+        .map_err(|e| format!("failed to resolve '{}': {}", trimmed, e))?;
+        resolved
+            .filter_map(|sa| match sa.ip() {
+                std::net::IpAddr::V6(v6) if crate::address::is_valid_address(&v6.octets()) => {
+                    Some(v6)
+                }
+                _ => None,
+            })
+            .next()
+            .ok_or_else(|| format!("'{}' did not resolve to a Yggdrasil IPv6 address", trimmed))?
+    };
+
+    if !crate::address::is_valid_address(&ip.octets()) {
+        return Err(format!("{} is not a Yggdrasil IPv6 address (expected 200::/8)", ip));
+    }
+    if ip.octets() == core.address().0 {
+        return Err("cannot send to self".to_string());
+    }
+
+    let key = core
+        .resolve_key_for_ipv6(ip, Duration::from_secs(6))
+        .await
+        .ok_or_else(|| format!("could not resolve public key for {} (lookup timed out)", ip))?;
+    Ok((key, ip))
+}
+
+async fn run_transfer_relay_loop(
+    core: &Arc<Core>,
+    mut rx: tokio::sync::mpsc::Receiver<(u8, [u8; 32], Vec<u8>)>,
+    pinned_peer: Option<[u8; 32]>,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+) {
+    loop {
+        tokio::select! {
+            item = rx.recv() => {
+                let Some((ipc_kind, peer_key, payload)) = item else { break };
+                if let Some(pin) = pinned_peer {
+                    if peer_key != pin {
+                        continue;
+                    }
+                }
+                let mut frame = Vec::with_capacity(32 + payload.len());
+                frame.extend_from_slice(&peer_key);
+                frame.extend_from_slice(&payload);
+                if crate::transfer::write_ipc_frame(writer, ipc_kind, &frame).await.is_err() {
+                    break;
+                }
+            }
+            res = crate::transfer::read_ipc_frame(reader) => {
+                let Ok(Some((ipc_kind, frame))) = res else { break };
+                if frame.len() < 32 {
+                    break;
+                }
+                let mut peer_key = [0u8; 32];
+                peer_key.copy_from_slice(&frame[..32]);
+                if let Some(pin) = pinned_peer {
+                    if peer_key != pin {
+                        continue;
+                    }
+                }
+                if !core.is_key_allowed(&peer_key) {
+                    continue;
+                }
+                let payload = frame[32..].to_vec();
+                match ipc_kind {
+                    crate::transfer::IPC_FRAME_SIGNAL => {
+                        let _ = core.proto_handler().send_transfer_message(peer_key, payload).await;
+                    }
+                    crate::transfer::IPC_FRAME_DATA => {
+                        let _ = core.send_transfer_frame(peer_key, payload).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn handle_transfer_send_conn(
+    req: AdminRequest,
+    core: &Arc<Core>,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+) {
+    let target = req
+        .arguments
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let id = match req.arguments.get("id") {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
+        _ => None,
+    };
+    let Some(id) = id.filter(|&v| v != 0) else {
+        let resp = AdminResponse {
+            status: "error".to_string(),
+            error: Some("missing or invalid transfer 'id'".to_string()),
+            request: req,
+            response: serde_json::Value::Null,
+        };
+        let _ = write_response(writer, &resp).await;
+        return;
+    };
+
+    let (target_key, target_ip) = match resolve_transfer_target(target, core).await {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = AdminResponse {
+                status: "error".to_string(),
+                error: Some(e),
+                request: req,
+                response: serde_json::Value::Null,
+            };
+            let _ = write_response(writer, &resp).await;
+            return;
+        }
+    };
+
+    let (rx, _guard) = match core.transfer_hub().register_sender(id) {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = AdminResponse {
+                status: "error".to_string(),
+                error: Some(e),
+                request: req,
+                response: serde_json::Value::Null,
+            };
+            let _ = write_response(writer, &resp).await;
+            return;
+        }
+    };
+
+    let resp = AdminResponse {
+        status: "success".to_string(),
+        error: None,
+        request: req,
+        response: serde_json::json!({
+            "key": hex::encode(target_key),
+            "address": target_ip.to_string(),
+            "self_address": core.address().to_string(),
+        }),
+    };
+    if write_response(writer, &resp).await.is_err() {
+        return;
+    }
+
+    run_transfer_relay_loop(core, rx, Some(target_key), reader, writer).await;
+}
+
+async fn handle_transfer_receive_conn(
+    req: AdminRequest,
+    core: &Arc<Core>,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+) {
+    let (rx, _guard) = match core.transfer_hub().register_receiver() {
+        Ok(r) => r,
+        Err(e) => {
+            let resp = AdminResponse {
+                status: "error".to_string(),
+                error: Some(e),
+                request: req,
+                response: serde_json::Value::Null,
+            };
+            let _ = write_response(writer, &resp).await;
+            return;
+        }
+    };
+
+    let resp = AdminResponse {
+        status: "success".to_string(),
+        error: None,
+        request: req,
+        response: serde_json::json!({
+            "self_address": core.address().to_string(),
+        }),
+    };
+    if write_response(writer, &resp).await.is_err() {
+        return;
+    }
+
+    run_transfer_relay_loop(core, rx, None, reader, writer).await;
 }
 
 async fn write_response(writer: &mut tokio::net::tcp::OwnedWriteHalf, resp: &AdminResponse) -> Result<(), std::io::Error> {

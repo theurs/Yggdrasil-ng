@@ -20,6 +20,7 @@ use crate::transport::tls;
 /// Session type byte prefixed to ironwood payloads.
 const TYPE_SESSION_TRAFFIC: u8 = 0x01;
 const TYPE_SESSION_PROTO: u8 = 0x02;
+const TYPE_SESSION_TRANSFER: u8 = 0x03;
 
 /// Shared slot for path_notify callback target.
 /// Filled in after Core and RWC are both created.
@@ -56,6 +57,10 @@ pub struct Core {
     /// Queue of inbound protocol messages, drained by a dedicated task so that
     /// handling them never blocks the traffic read path.
     pub(crate) proto_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    /// Queue of inbound file transfer data/ACK frames (non-blocking drop on full).
+    pub(crate) transfer_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    /// Routes file transfer signals and data frames to attached local CLI sessions.
+    pub(crate) transfer_hub: Arc<crate::transfer::TransferHub>,
     pub(crate) core_read_empty: AtomicU64,
     pub(crate) core_read_traffic: AtomicU64,
     pub(crate) core_read_proto: AtomicU64,
@@ -153,6 +158,11 @@ impl Core {
         // Create inbound protocol message channel
         let (proto_in_tx, mut proto_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
 
+        // Create file transfer relay hub and inbound data/signal channels
+        let (transfer_in_tx, mut transfer_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(256);
+        let (transfer_sig_tx, mut transfer_sig_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(64);
+        let transfer_hub = Arc::new(crate::transfer::TransferHub::new());
+
         let core = Arc::new(Self {
             inner,
             links: Mutex::new(Links::new(active_links.clone())),
@@ -170,6 +180,8 @@ impl Core {
             tls_cert_expiry,
             proto_tx,
             proto_in_tx,
+            transfer_in_tx,
+            transfer_hub,
             core_read_empty: AtomicU64::new(0),
             core_read_traffic: AtomicU64::new(0),
             core_read_proto: AtomicU64::new(0),
@@ -190,6 +202,30 @@ impl Core {
         tokio::spawn(async move {
             while let Some((from_key, payload)) = proto_in_rx.recv().await {
                 core_clone.handle_inbound_proto(from_key, &payload).await;
+            }
+        });
+
+        // Spawn inbound file transfer signaling dispatch task
+        let core_clone = core.clone();
+        tokio::spawn(async move {
+            core_clone
+                .proto_handler()
+                .set_transfer_tx(Some(transfer_sig_tx))
+                .await;
+            while let Some((from_key, payload)) = transfer_sig_rx.recv().await {
+                if core_clone.is_key_allowed(&from_key) {
+                    core_clone.transfer_hub.dispatch_signal(from_key, payload);
+                }
+            }
+        });
+
+        // Spawn inbound file transfer data dispatch task
+        let core_clone = core.clone();
+        tokio::spawn(async move {
+            while let Some((from_key, payload)) = transfer_in_rx.recv().await {
+                if core_clone.is_key_allowed(&from_key) {
+                    core_clone.transfer_hub.dispatch_data(from_key, payload);
+                }
             }
         });
 
@@ -249,6 +285,16 @@ impl Core {
                     }
 
                     // Continue reading, don't return proto messages to caller
+                    continue;
+                }
+                TYPE_SESSION_TRANSFER => {
+                    if self
+                        .transfer_in_tx
+                        .try_send((addr.0, buf[1..n].to_vec()))
+                        .is_err()
+                    {
+                        tracing::trace!("transfer queue full, dropping frame from {}", &addr);
+                    }
                     continue;
                 }
                 _ => {
@@ -504,6 +550,34 @@ impl Core {
             .write_to_via(&full_msg, &Addr(target_key), &Addr(via_relay))
             .await?;
         Ok(())
+    }
+
+    /// Send a raw file transfer data/ACK frame inside the encrypted mesh session.
+    pub async fn send_transfer_frame(
+        &self,
+        target_key: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<(), ironwood::Error> {
+        let mut full_msg = Vec::with_capacity(1 + payload.len());
+        full_msg.push(TYPE_SESSION_TRANSFER);
+        full_msg.extend_from_slice(&payload);
+        self.inner.write_to(&full_msg, &Addr(target_key)).await?;
+        Ok(())
+    }
+
+    /// Access the file transfer relay hub.
+    pub fn transfer_hub(&self) -> Arc<crate::transfer::TransferHub> {
+        self.transfer_hub.clone()
+    }
+
+    /// Resolve a Yggdrasil IPv6 address to its full 32-byte public key via the RWC cache/lookup.
+    pub async fn resolve_key_for_ipv6(
+        &self,
+        ip: std::net::Ipv6Addr,
+        timeout: std::time::Duration,
+    ) -> Option<[u8; 32]> {
+        let rwc = self.path_notify_slot.lock().unwrap().clone()?;
+        rwc.resolve_key_for_addr(ip, timeout).await
     }
 
     /// Pin or clear a preferred 1-hop relay peer for outbound traffic to `dest`.

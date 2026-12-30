@@ -82,6 +82,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     opts.optflag("j", "json", "Output control command results as raw JSON");
     #[cfg(feature = "ctl")]
     opts.optflag("f", "follow", "Follow log output (with log/logs command)");
+    #[cfg(feature = "ctl")]
+    opts.optflag("y", "yes", "Auto-accept incoming file transfer (with receive command)");
     #[cfg(windows)]
     opts.optflag("", "service", "Run as a Windows service (launched by the Service Control Manager)");
     opts.optflag("h", "help", "Print this help");
@@ -115,6 +117,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| "tcp://localhost:9001".to_string());
         let json_output = matches.opt_present("json");
         let command = matches.free[0].clone();
+
+        if command.eq_ignore_ascii_case("send") {
+            if matches.free.len() != 3 {
+                eprintln!("Usage: yggdrasil send <path> <target>");
+                std::process::exit(1);
+            }
+            return yggdrasil::transfer::run_send(
+                &endpoint,
+                &matches.free[1],
+                &matches.free[2],
+            )
+            .await
+            .map_err(|e| e.into());
+        }
+
+        if command.eq_ignore_ascii_case("receive") || command.eq_ignore_ascii_case("recv") {
+            if matches.free.len() > 2 {
+                eprintln!("Usage: yggdrasil receive [dir] [-y]");
+                std::process::exit(1);
+            }
+            let out_dir = matches.free.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let auto_yes = matches.opt_present("yes");
+            return yggdrasil::transfer::run_receive(&endpoint, out_dir, auto_yes)
+                .await
+                .map_err(|e| e.into());
+        }
 
         // Parse key=value arguments
         let mut arguments = serde_json::Map::new();
@@ -1618,4 +1646,7 @@ fn print_ctl_commands() {
     println!("    debug_remoteGetPeers key=<hex>, debug_remoteGetTree key=<hex>");
     println!("  Path diagnostics:");
     println!("    getLookup key=<hex>, forceLookup key=<hex>");
+    println!("  File transfer:");
+    println!("    send <PATH> <TARGET>  (send file/folder to Yggdrasil IPv6, hostname, or key)");
+    println!("    receive|recv [DIR] [-y]  (receive incoming file/folder into DIR or current dir)");
 }

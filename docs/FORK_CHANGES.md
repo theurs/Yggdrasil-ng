@@ -12,6 +12,7 @@ Summary of features, default changes, fixes, and packaging added in this fork (`
 - **Signed automatic updates (`auto_update`)** — periodically checks GitHub Releases (`latest.json` + Ed25519 `latest.json.sig`), verifies size and SHA-256, and installs updates silently (`.msi`, `.deb`, `.pkg`, or bare binary). Skipped inside containers.
 - **Userspace SOCKS5 mode (`socks`, off by default)** (`crates/yggdrasil/src/socks.rs`, `docs/SOCKS.md`) — `smoltcp`-based no-auth SOCKS5 proxy (`CONNECT` TCP + `UDP ASSOCIATE`) and bidirectional TCP/UDP port forwarding (`local_tcp`, `remote_tcp`, `local_udp`, `remote_udp`) running over `ReadWriteCloser` when `if_name = "none"` (no TUN/root required).
 - **OpenWrt support & LuCI web UI** (`contrib/openwrt/`, `docs/OPENWRT.md`) — one-line installer (`install.sh`), `procd` init script with RAM/flash `peers.json` sync on stop, and a LuCI app (`Status` & `Settings`, `rpcd` ucode backend, ACLs).
+- **In-band file and folder transfer (`transfer.rs`)** — `yggdrasil send <path> <target>` and `yggdrasil receive|recv [dir] [-y]`. Uses `proto.rs` (`TYPE_PROTO_TRANSFER`) for `Offer`/`Accept`/`Reject`/`Cancel`/`Done` and a lightweight selective-ACK sliding window over `TYPE_SESSION_TRANSFER` (`0x03`) — works through strict OS firewalls and without TUN (`if_name = "none"`), with no new crates. File I/O runs in the CLI process while the daemon relays frames over `admin_listen`. Includes path-traversal/symlink checks, `(1)` collision suffixes, and per-file SHA-256 verification.
 - **Control & diagnostic CLI commands**:
   - `log` / `logs [N|lines=N] [-f]` — view/follow the daemon's in-memory log ring buffer.
   - `top [interval=<S>]` — live-refreshing peer table.
@@ -19,6 +20,7 @@ Summary of features, default changes, fixes, and packaging added in this fork (`
   - `update` — trigger an immediate signed update check inside the running daemon.
   - `dump [file=<PATH>] [sample_ms=<MS>]` — non-blocking CPU/state/delta diagnostic JSON dump (including Linux `/proc/self/task` metrics).
   - `dumplogs [file=<PATH>]` — dump current node state plus recent logs (with URI `password=` redacted).
+  - `send <path> <target>` / `receive|recv [dir] [-y]` — encrypted in-band file/folder transfer.
   - `-p` / `--peer URI` — repeatable startup peer flag.
 - **Config management & hot reload**:
   - Automatic file-watching reload (`auto_reload_interval`, including in-process restart when `private_key` changes).

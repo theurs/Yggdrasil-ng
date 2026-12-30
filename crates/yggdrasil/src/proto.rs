@@ -18,6 +18,7 @@ const TYPE_PROTO_NODEINFO_REQUEST: u8 = 1;
 const TYPE_PROTO_NODEINFO_RESPONSE: u8 = 2;
 pub(crate) const TYPE_PROTO_JUMPER: u8 = 3;
 const TYPE_PROTO_PEER_EXCHANGE: u8 = 4;
+pub(crate) const TYPE_PROTO_TRANSFER: u8 = 5;
 const TYPE_PROTO_DEBUG: u8 = 255;
 
 /// Debug message subtypes (third byte after TYPE_PROTO_DEBUG).
@@ -82,6 +83,8 @@ pub struct ProtoHandler {
     jumper_tx: Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
     /// Optional receiver for inbound Peer Exchange (PEX) packets.
     pex_tx: Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
+    /// Optional receiver for inbound file transfer signaling packets.
+    transfer_tx: Mutex<Option<mpsc::Sender<([u8; 32], Vec<u8>)>>>,
     /// Channel to send outgoing protocol messages.
     proto_tx: mpsc::Sender<(Addr, Vec<u8>)>,
 }
@@ -96,6 +99,7 @@ impl ProtoHandler {
             nodeinfo_callbacks: Arc::new(Mutex::new(HashMap::new())),
             jumper_tx: Mutex::new(None),
             pex_tx: Mutex::new(None),
+            transfer_tx: Mutex::new(None),
             proto_tx,
         });
 
@@ -157,6 +161,12 @@ impl ProtoHandler {
                 }
                 None
             }
+            TYPE_PROTO_TRANSFER => {
+                if let Some(tx) = self.transfer_tx.lock().await.as_ref() {
+                    let _ = tx.try_send((from_key, rest.to_vec()));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -199,6 +209,26 @@ impl ProtoHandler {
             .send((Addr(target_key), msg))
             .await
             .map_err(|_| "Failed to send pex message".to_string())
+    }
+
+    /// Register or clear the channel receiving inbound file transfer signaling frames.
+    pub async fn set_transfer_tx(&self, tx: Option<mpsc::Sender<([u8; 32], Vec<u8>)>>) {
+        *self.transfer_tx.lock().await = tx;
+    }
+
+    /// Send a raw file transfer signaling payload to `target_key` inside the encrypted mesh session.
+    pub async fn send_transfer_message(
+        &self,
+        target_key: [u8; 32],
+        payload: Vec<u8>,
+    ) -> Result<(), String> {
+        let mut msg = Vec::with_capacity(1 + payload.len());
+        msg.push(TYPE_PROTO_TRANSFER);
+        msg.extend_from_slice(&payload);
+        self.proto_tx
+            .send((Addr(target_key), msg))
+            .await
+            .map_err(|_| "Failed to send transfer message".to_string())
     }
 
     /// Handle debug protocol message.

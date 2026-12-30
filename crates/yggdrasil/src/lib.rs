@@ -17,6 +17,7 @@ pub mod multicast;
 pub mod proto;
 #[cfg(feature = "socks")]
 pub mod socks;
+pub mod transfer;
 pub mod transport;
 #[cfg(feature = "tun")]
 pub mod tun;

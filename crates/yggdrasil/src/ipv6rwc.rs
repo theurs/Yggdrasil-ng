@@ -504,6 +504,33 @@ impl ReadWriteCloser {
         }
     }
 
+    /// Resolve a Yggdrasil IPv6 address to its full 32-byte public key,
+    /// triggering a path lookup and waiting up to `timeout` if not cached.
+    pub async fn resolve_key_for_addr(
+        &self,
+        ip: std::net::Ipv6Addr,
+        timeout: Duration,
+    ) -> Option<[u8; 32]> {
+        let octets = ip.octets();
+        if let Some(key) = self.lookups.load().addr_to_info.get(&octets).copied() {
+            return Some(key);
+        }
+        let lookup_key = Address(octets).get_key();
+        let deadline = Instant::now() + timeout;
+        let mut next_lookup = Instant::now();
+        while Instant::now() < deadline {
+            if Instant::now() >= next_lookup {
+                self.core.send_lookup(Addr(lookup_key)).await;
+                next_lookup = Instant::now() + Duration::from_secs(2);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(key) = self.lookups.load().addr_to_info.get(&octets).copied() {
+                return Some(key);
+            }
+        }
+        None
+    }
+
     pub fn mtu(&self) -> u64 {
         self.mtu.load(Ordering::Relaxed) as u64
     }
