@@ -42,7 +42,7 @@ const MAX_DECOMPRESSED_CHUNK: usize = 128 * 1024;
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_CHUNK_SIZE: usize = 48 * 1024;
 #[cfg(any(feature = "ctl", test))]
-const TRANSFER_WINDOW: usize = 32; // <= 32 to fit in u32 selective-ACK bitmap (1.5 MiB in flight, below ironwood 2 MiB per-flow cap)
+const TRANSFER_WINDOW: usize = 24; // <= 32 to fit in u32 selective-ACK bitmap (1.125 MiB in flight, gentler on ironwood CoDel)
 #[cfg(any(feature = "ctl", test))]
 const TRANSFER_RETRANSMIT_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 #[cfg(any(feature = "ctl", test))]
@@ -1118,6 +1118,13 @@ fn unique_dest_path(base: &std::path::Path, is_dir: bool) -> std::path::PathBuf 
     parent.join(format!("{} ({})", file_name, rand::random::<u32>()))
 }
 
+#[cfg(any(feature = "ctl", test))]
+#[derive(Default)]
+struct ManifestReport {
+    grown: Vec<String>,
+    skipped: Vec<(String, String)>,
+}
+
 /// Runs manifest reading + buffered disk I/O + SHA-256 on a dedicated blocking
 /// thread so it overlaps cleanly with network send and never zeros chunk buffers.
 #[cfg(any(feature = "ctl", test))]
@@ -1135,12 +1142,12 @@ impl Drop for ManifestStreamer {
 
 #[cfg(any(feature = "ctl", test))]
 impl ManifestStreamer {
-    fn new(items: Vec<ManifestItem>) -> Self {
+    fn new(items: Vec<ManifestItem>, is_dir: bool, report: Arc<Mutex<ManifestReport>>) -> Self {
         let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>(TRANSFER_WINDOW);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_c = cancel.clone();
         std::thread::spawn(move || {
-            if let Err(e) = stream_manifest_blocking(items, &tx, &cancel_c) {
+            if let Err(e) = stream_manifest_blocking(items, is_dir, &report, &tx, &cancel_c) {
                 let _ = tx.blocking_send(Err(e));
             }
         });
@@ -1151,6 +1158,8 @@ impl ManifestStreamer {
 #[cfg(any(feature = "ctl", test))]
 fn stream_manifest_blocking(
     items: Vec<ManifestItem>,
+    is_dir: bool,
+    report: &Mutex<ManifestReport>,
     tx: &mpsc::Sender<Result<Vec<u8>, String>>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
@@ -1205,17 +1214,53 @@ fn stream_manifest_blocking(
                 if bytes.len() > u16::MAX as usize {
                     return Err(format!("path too long: '{}'", rel_path));
                 }
-                let file = std::fs::File::open(&disk_path)
-                    .map_err(|e| format!("open '{}': {}", disk_path.display(), e))?;
-                let actual_size = file
-                    .metadata()
-                    .map_err(|e| format!("stat '{}': {}", disk_path.display(), e))?
-                    .len();
-                if actual_size != size {
+                let file = match std::fs::File::open(&disk_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if is_dir {
+                            if let Ok(mut r) = report.lock() {
+                                r.skipped.push((rel_path, format!("open failed: {}", e)));
+                            }
+                            continue;
+                        }
+                        return Err(format!("open '{}': {}", disk_path.display(), e));
+                    }
+                };
+                let actual_size = match file.metadata() {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        if is_dir {
+                            if let Ok(mut r) = report.lock() {
+                                r.skipped.push((rel_path, format!("stat failed: {}", e)));
+                            }
+                            continue;
+                        }
+                        return Err(format!("stat '{}': {}", disk_path.display(), e));
+                    }
+                };
+                if actual_size < size {
+                    if is_dir {
+                        if let Ok(mut r) = report.lock() {
+                            r.skipped.push((
+                                rel_path,
+                                format!("file shrank ({} -> {} bytes)", size, actual_size),
+                            ));
+                        }
+                        continue;
+                    }
                     return Err(format!(
-                        "file '{}' changed size while sending",
-                        disk_path.display()
+                        "file '{}' shrank while sending ({} -> {} bytes)",
+                        disk_path.display(),
+                        size,
+                        actual_size
                     ));
+                }
+                if actual_size > size {
+                    // Live file grew since manifest scan: send the initial `size`-byte
+                    // snapshot so framing and SHA-256 stay valid without aborting.
+                    if let Ok(mut r) = report.lock() {
+                        r.grown.push(rel_path.clone());
+                    }
                 }
                 pending.push(STREAM_TAG_FILE);
                 pending.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
@@ -1715,7 +1760,8 @@ async fn connect_admin_transfer(
             .unwrap_or("unknown error");
         return Err(err.to_string());
     }
-    let writer = tokio::io::BufWriter::with_capacity(256 * 1024, write_half);
+    // Sized for one full IPC frame so header + payload coalesce into one syscall.
+    let writer = tokio::io::BufWriter::with_capacity(64 * 1024, write_half);
     Ok((resp["response"].clone(), reader, writer))
 }
 
@@ -1857,7 +1903,8 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
     let started = std::time::Instant::now();
     let diag = Arc::new(SenderDiag::default());
     let diag_p = diag.clone();
-    let mut streamer = ManifestStreamer::new(manifest.items);
+    let report = Arc::new(Mutex::new(ManifestReport::default()));
+    let mut streamer = ManifestStreamer::new(manifest.items, manifest.is_dir, report.clone());
     let progress = make_progress_printer(
         "Sending",
         manifest.name.clone(),
@@ -1865,7 +1912,6 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
         move || diag_p.format(),
     );
     let writer_c = writer.clone();
-    let writer_f = writer.clone();
     let res = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             let mut w = writer.lock().await;
@@ -1880,16 +1926,11 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
                 let writer_c = writer_c.clone();
                 async move {
                     let mut w = writer_c.lock().await;
-                    write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &peer_key, &frame).await
-                }
-            },
-            move || {
-                let writer_f = writer_f.clone();
-                async move {
-                    let mut w = writer_f.lock().await;
+                    write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &peer_key, &frame).await?;
                     w.flush().await.map_err(|e| format!("ipc flush: {}", e))
                 }
             },
+            || async { Ok(()) },
             &mut ack_rx,
             &mut sig_rx,
             &diag,
@@ -1923,6 +1964,23 @@ pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<()
                     fmt_bytes((manifest.total_size as f64 / elapsed) as u64),
                     diag.format()
                 );
+            }
+            if let Ok(r) = report.lock() {
+                if !r.grown.is_empty() {
+                    eprintln!(
+                        "Note: {} file(s) grew during transfer; sent initial snapshot bytes.",
+                        r.grown.len()
+                    );
+                }
+                if !r.skipped.is_empty() {
+                    eprintln!("Warning: skipped {} file(s):", r.skipped.len());
+                    for (path, reason) in r.skipped.iter().take(10) {
+                        eprintln!("  - {}: {}", path, reason);
+                    }
+                    if r.skipped.len() > 10 {
+                        eprintln!("  ... and {} more", r.skipped.len() - 10);
+                    }
+                }
             }
             Ok(())
         }
@@ -2475,7 +2533,8 @@ mod tests {
         let dropped = Arc::new(Mutex::new(std::collections::HashSet::<u32>::new()));
         let dropped_c = dropped.clone();
         let data_tx_c = data_tx.clone();
-        let mut streamer = ManifestStreamer::new(manifest.items);
+        let report = Arc::new(Mutex::new(ManifestReport::default()));
+        let mut streamer = ManifestStreamer::new(manifest.items, manifest.is_dir, report);
 
         let s_diag = SenderDiag::default();
         let sender = tokio::spawn(async move {
@@ -2559,6 +2618,78 @@ mod tests {
             std::fs::read(saved_root.join("nested/data.bin")).unwrap(),
             big_payload
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn manifest_streamer_handles_grown_and_skipped_files() {
+        let tmp = std::env::temp_dir().join(format!("ygg-xfer-live-{}", rand::random::<u64>()));
+        let src_dir = tmp.join("src");
+        let dst_dir = tmp.join("dst");
+        let folder = src_dir.join("logs");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let grown_path = folder.join("app.log");
+        let shrunk_path = folder.join("rot.log");
+        let gone_path = folder.join("gone.log");
+        let ok_path = folder.join("ok.log");
+        std::fs::write(&grown_path, b"hello").unwrap();
+        std::fs::write(&shrunk_path, b"0123456789").unwrap();
+        std::fs::write(&gone_path, b"temp").unwrap();
+        std::fs::write(&ok_path, b"good").unwrap();
+
+        let manifest = collect_manifest(&folder).unwrap();
+        // Simulate live changes between manifest scan and actual read.
+        std::fs::write(&grown_path, b"hello-and-new-lines").unwrap();
+        std::fs::write(&shrunk_path, b"01").unwrap();
+        std::fs::remove_file(&gone_path).unwrap();
+
+        let report = Arc::new(Mutex::new(ManifestReport::default()));
+        let (tx, mut rx) = mpsc::channel::<Result<Vec<u8>, String>>(TRANSFER_WINDOW);
+        let report_c = report.clone();
+        tokio::task::spawn_blocking(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            stream_manifest_blocking(manifest.items, true, &report_c, &tx, &cancel).unwrap();
+        })
+        .await
+        .unwrap();
+
+        let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW);
+        while let Some(chunk) = rx.recv().await {
+            ordered_tx.send(chunk.unwrap()).await.unwrap();
+        }
+        drop(ordered_tx);
+
+        let cancel_rx = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saved = receive_manifest_stream(1, &dst_dir, "logs", true, ordered_rx, cancel_rx, |_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(saved.join("app.log")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(saved.join("ok.log")).unwrap(), b"good");
+        assert!(!saved.join("rot.log").exists());
+        assert!(!saved.join("gone.log").exists());
+
+        let r = report.lock().unwrap();
+        assert_eq!(r.grown, vec!["logs/app.log".to_string()]);
+        assert_eq!(r.skipped.len(), 2);
+        assert!(r.skipped.iter().any(|(p, _)| p == "logs/rot.log"));
+        assert!(r.skipped.iter().any(|(p, _)| p == "logs/gone.log"));
+        drop(r);
+
+        // Single-file transfer must still fail if the file shrank before sending.
+        let single_manifest = collect_manifest(&shrunk_path).unwrap();
+        std::fs::write(&shrunk_path, b"").unwrap();
+        let single_report = Arc::new(Mutex::new(ManifestReport::default()));
+        let (tx2, _rx2) = mpsc::channel::<Result<Vec<u8>, String>>(4);
+        let single_res = tokio::task::spawn_blocking(move || {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            stream_manifest_blocking(single_manifest.items, false, &single_report, &tx2, &cancel)
+        })
+        .await
+        .unwrap();
+        assert!(single_res.is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

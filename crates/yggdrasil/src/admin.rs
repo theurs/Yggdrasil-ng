@@ -991,46 +991,29 @@ async fn run_transfer_relay_loop(
     writer: tokio::net::tcp::OwnedWriteHalf,
 ) {
     let write_task = tokio::spawn(async move {
-        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, writer);
+        // Sized for one full IPC frame (48 KiB chunk + headers) so header and
+        // payload coalesce into one syscall without batching multiple chunks.
+        let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, writer);
         while let Some((ipc_kind, peer_key, payload)) = rx.recv().await {
-            let mut wrote = false;
-            if pinned_peer.map_or(true, |pin| peer_key == pin) {
-                if let Err(e) = crate::transfer::write_ipc_frame_parts(
-                    &mut writer,
-                    ipc_kind,
-                    &peer_key,
-                    &payload,
-                )
-                .await
-                {
-                    tracing::debug!("transfer relay write ended: {}", e);
-                    break;
-                }
-                wrote = true;
-            }
-            // Batch any additional ready frames into one flush/syscall.
-            for _ in 0..31 {
-                match rx.try_recv() {
-                    Ok((k2, pk2, p2)) => {
-                        if pinned_peer.map_or(true, |pin| pk2 == pin) {
-                            if let Err(e) =
-                                crate::transfer::write_ipc_frame_parts(&mut writer, k2, &pk2, &p2)
-                                    .await
-                            {
-                                tracing::debug!("transfer relay write ended: {}", e);
-                                return;
-                            }
-                            wrote = true;
-                        }
-                    }
-                    Err(_) => break,
+            if let Some(pin) = pinned_peer {
+                if peer_key != pin {
+                    continue;
                 }
             }
-            if wrote {
-                if let Err(e) = writer.flush().await {
-                    tracing::debug!("transfer relay flush ended: {}", e);
-                    break;
-                }
+            if let Err(e) = crate::transfer::write_ipc_frame_parts(
+                &mut writer,
+                ipc_kind,
+                &peer_key,
+                &payload,
+            )
+            .await
+            {
+                tracing::debug!("transfer relay write ended: {}", e);
+                break;
+            }
+            if let Err(e) = writer.flush().await {
+                tracing::debug!("transfer relay flush ended: {}", e);
+                break;
             }
         }
     });
