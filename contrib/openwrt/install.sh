@@ -7,6 +7,8 @@ UPDATE_PUBKEY_HEX="860d8f060b446ceae5d381ca0fb55870adc6efe9ad8fbff38996cc9e73d49
 
 INSTALL_LUCI="auto"
 DO_START=1
+DO_KMOD=1
+DO_FIREWALL=1
 REQ_VERSION=""
 
 while [ $# -gt 0 ]; do
@@ -14,6 +16,8 @@ while [ $# -gt 0 ]; do
         --no-luci) INSTALL_LUCI="no" ;;
         --with-luci) INSTALL_LUCI="yes" ;;
         --no-start) DO_START=0 ;;
+        --no-kmod) DO_KMOD=0 ;;
+        --no-firewall) DO_FIREWALL=0 ;;
         --version)
             shift
             [ $# -gt 0 ] || { echo "Error: --version requires an argument" >&2; exit 1; }
@@ -25,6 +29,8 @@ Usage: install.sh [options]
   --no-luci          Skip LuCI web UI installation
   --with-luci        Force LuCI web UI installation
   --no-start         Do not enable or start the service
+  --no-kmod          Do not auto-install kmod-tun when /dev/net/tun is missing
+  --no-firewall      Do not auto-create the fw4 'ygg' firewall zone
   --version vX.Y.Z   Install a specific release tag (default: latest)
 EOF
             exit 0
@@ -256,14 +262,91 @@ else
     echo "==> LuCI not detected (or --no-luci specified), skipping web UI."
 fi
 
-if [ ! -e /dev/net/tun ]; then
-    echo "Warning: /dev/net/tun not found. Install kmod-tun (opkg install kmod-tun / apk add kmod-tun)." >&2
-fi
+ensure_tun() {
+    if [ -e /dev/net/tun ]; then
+        return 0
+    fi
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe tun >/dev/null 2>&1 || true
+        if [ -e /dev/net/tun ]; then
+            return 0
+        fi
+    fi
+    if [ "$DO_KMOD" -eq 1 ]; then
+        if command -v apk >/dev/null 2>&1; then
+            echo "==> /dev/net/tun not found, installing kmod-tun via apk..."
+            if ! apk add kmod-tun; then
+                apk update && apk add kmod-tun || true
+            fi
+        elif command -v opkg >/dev/null 2>&1; then
+            echo "==> /dev/net/tun not found, installing kmod-tun via opkg..."
+            if ! opkg install kmod-tun; then
+                opkg update && opkg install kmod-tun || true
+            fi
+        fi
+        if command -v modprobe >/dev/null 2>&1; then
+            modprobe tun >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ ! -e /dev/net/tun ]; then
+        echo "Warning: /dev/net/tun not found. Install kmod-tun (opkg install kmod-tun / apk add kmod-tun)." >&2
+    fi
+}
+
+configure_firewall() {
+    if [ "$DO_FIREWALL" -eq 0 ]; then
+        return 0
+    fi
+    if ! command -v uci >/dev/null 2>&1 || ! command -v fw4 >/dev/null 2>&1; then
+        return 0
+    fi
+    tun_dev="$(sed -n 's/^[[:space:]]*if_name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/yggdrasil/yggdrasil.toml 2>/dev/null | head -n 1 || true)"
+    if [ -z "$tun_dev" ] || [ "$tun_dev" = "auto" ]; then
+        tun_dev="ygg0"
+    fi
+    if [ "$tun_dev" = "none" ]; then
+        return 0
+    fi
+    net_proto="$(uci -q get network.ygg.proto || true)"
+    net_dev="$(uci -q get network.ygg.device || true)"
+    if [ "$net_proto" = "none" ] && [ "$net_dev" = "$tun_dev" ]; then
+        echo "Warning: network.ygg (proto=none, device=${tun_dev}) causes netifd to strip ${tun_dev}'s IPv6 address!" >&2
+        echo "         Remove network.ygg and attach ${tun_dev} directly via firewall.ygg.device." >&2
+    fi
+    if uci -q get firewall.ygg >/dev/null 2>&1; then
+        echo "==> Firewall zone 'ygg' already exists, keeping existing config."
+        return 0
+    fi
+    echo "==> Configuring fw4 firewall zone 'ygg' for ${tun_dev}..."
+    uci -q set firewall.ygg=zone
+    uci -q set firewall.ygg.name='ygg'
+    uci -q add_list firewall.ygg.device="$tun_dev"
+    uci -q set firewall.ygg.input='ACCEPT'
+    uci -q set firewall.ygg.output='ACCEPT'
+    uci -q set firewall.ygg.forward='REJECT'
+    uci -q set firewall.ygg.masq='0'
+    uci -q set firewall.ygg.mtu_fix='0'
+    uci commit firewall
+    if [ -x /etc/init.d/firewall ]; then
+        /etc/init.d/firewall reload >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_tun
+configure_firewall
 
 if [ "$DO_START" -eq 1 ]; then
     echo "==> Enabling and starting yggdrasil service..."
     /etc/init.d/yggdrasil enable
-    /etc/init.d/yggdrasil restart
+    if /etc/init.d/yggdrasil running >/dev/null 2>&1; then
+        /etc/init.d/yggdrasil restart
+    else
+        /etc/init.d/yggdrasil start
+    fi
+    sleep 1
+    if ! /etc/init.d/yggdrasil running >/dev/null 2>&1; then
+        echo "Warning: yggdrasil did not stay running. Check: logread | grep yggdrasil" >&2
+    fi
 fi
 
 echo "==> Done! Yggdrasil-ng v${VERSION} installed."
