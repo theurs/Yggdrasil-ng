@@ -618,8 +618,8 @@ where
     let mut base: u32 = 0;
     let mut next_seq: u32 = 0;
     let mut eof = false;
-    // seq -> (wire_frame, sent_at, gap_hits, uncompressed_len)
-    let mut in_flight: BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64)> = BTreeMap::new();
+    // seq -> (wire_frame, sent_at, gap_hits, uncompressed_len, fast_retxed)
+    let mut in_flight: BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64, bool)> = BTreeMap::new();
     let mut bytes_acked: u64 = 0;
     let mut last_progress = Instant::now();
     let mut stats = TransferStats::default();
@@ -629,7 +629,7 @@ where
     let _ = compress_lz4;
 
     let apply_ack = |ack: AckFrame,
-                     in_flight: &mut BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64)>,
+                     in_flight: &mut BTreeMap<u32, (Arc<Vec<u8>>, Instant, u32, u64, bool)>,
                      base: &mut u32,
                      bytes_acked: &mut u64,
                      fast_retx: &mut Vec<Arc<Vec<u8>>>|
@@ -645,7 +645,7 @@ where
         let mut max_acked = ack.base.checked_sub(1);
         while let Some((&seq, _)) = in_flight.first_key_value() {
             if seq < ack.base {
-                let (_, (_, _, _, orig_len)) = in_flight.pop_first().unwrap();
+                let (_, (_, _, _, orig_len, _)) = in_flight.pop_first().unwrap();
                 *bytes_acked = bytes_acked.saturating_add(orig_len);
                 progressed = true;
             } else {
@@ -660,7 +660,7 @@ where
             if (ack.bitmap & (1u32 << offset)) != 0 {
                 let seq = ack.base.wrapping_add(offset);
                 max_acked = Some(max_acked.map_or(seq, |m| m.max(seq)));
-                if let Some((_, _, _, orig_len)) = in_flight.remove(&seq) {
+                if let Some((_, _, _, orig_len, _)) = in_flight.remove(&seq) {
                     *bytes_acked = bytes_acked.saturating_add(orig_len);
                     progressed = true;
                     newly_sacked = true;
@@ -670,13 +670,14 @@ where
         if newly_sacked {
             if let Some(hi) = max_acked {
                 let now = Instant::now();
-                for (&seq, (frame, sent_at, gap_hits, _)) in in_flight.iter_mut() {
-                    if seq < hi {
+                for (&seq, (frame, sent_at, gap_hits, _, fast_retxed)) in in_flight.iter_mut() {
+                    if seq < hi && !*fast_retxed {
                         *gap_hits = gap_hits.saturating_add(1);
                         if *gap_hits >= FAST_RETRANSMIT_THRESHOLD {
                             fast_retx.push(Arc::clone(frame));
                             *sent_at = now;
                             *gap_hits = 0;
+                            *fast_retxed = true;
                         }
                     }
                 }
@@ -728,7 +729,7 @@ where
                     stats.wire_bytes = stats.wire_bytes.saturating_add(frame.len() as u64);
                     send_frame(Arc::clone(&frame)).await?;
                     need_flush = true;
-                    in_flight.insert(next_seq, (frame, Instant::now(), 0, orig_len));
+                    in_flight.insert(next_seq, (frame, Instant::now(), 0, orig_len, false));
                     next_seq = next_seq.wrapping_add(1);
                 }
                 _ => {
@@ -746,7 +747,7 @@ where
         // On timeout, retransmit only the oldest unacked chunk (avoiding a
         // full-window retransmit storm that overflows receiver queues).
         let mut next_deadline = now + std::time::Duration::from_millis(250);
-        if let Some((frame, sent_at, gap_hits, _)) = in_flight.values_mut().next() {
+        if let Some((frame, sent_at, gap_hits, _, _)) = in_flight.values_mut().next() {
             let due = *sent_at + TRANSFER_RETRANSMIT_AFTER;
             if now >= due {
                 diag.retx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2692,5 +2693,75 @@ mod tests {
         assert!(single_res.is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn send_stream_fast_retransmits_once_per_chunk() {
+        struct CountSource(u32);
+        impl ChunkSource for CountSource {
+            async fn next_chunk(&mut self, _max_len: usize) -> Result<Option<Vec<u8>>, String> {
+                if self.0 == 0 {
+                    Ok(None)
+                } else {
+                    self.0 -= 1;
+                    Ok(Some(vec![0x42u8; 64]))
+                }
+            }
+        }
+
+        let id = 1234u64;
+        let mut src = CountSource(10);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<AckFrame>(16);
+        let (sig_tx, mut sig_rx) = mpsc::channel::<TransferSignal>(4);
+        let sent = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let sent_c = sent.clone();
+        let diag = SenderDiag::default();
+
+        // 7 cumulative SACKs past missing seq 0 must trigger only one fast retransmit.
+        for s in 1..=7u32 {
+            ack_tx
+                .send(AckFrame {
+                    id,
+                    base: 0,
+                    bitmap: 1u32 << s,
+                })
+                .await
+                .unwrap();
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = sig_tx
+                .send(TransferSignal::Done {
+                    id,
+                    ok: true,
+                    error: None,
+                })
+                .await;
+        });
+
+        send_stream_reliable(
+            id,
+            false,
+            &mut src,
+            move |raw| {
+                let df = decode_data_frame_with(&raw, false).unwrap();
+                let sent_c = sent_c.clone();
+                async move {
+                    sent_c.lock().unwrap().push(df.seq);
+                    Ok(())
+                }
+            },
+            || async { Ok(()) },
+            &mut ack_rx,
+            &mut sig_rx,
+            &diag,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(diag.fretx.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let seq0_count = sent.lock().unwrap().iter().filter(|&&s| s == 0).count();
+        assert_eq!(seq0_count, 2, "expected 1 initial send + 1 fast retransmit");
     }
 }
