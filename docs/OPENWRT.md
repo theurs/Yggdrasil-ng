@@ -5,7 +5,7 @@
 ## Requirements
 
 - OpenWrt router (recommended: >= 128 MB RAM and enough flash for ~8–12 MB binary)
-- `kmod-tun` (`/dev/net/tun`):
+- `kmod-tun` (`/dev/net/tun`) — `install.sh` tries to load/install it automatically via `apk` or `opkg` (disable with `--no-kmod`). Manual fallback:
   ```sh
   opkg update && opkg install kmod-tun   # OpenWrt <= 24.10
   # or on apk-based snapshots:
@@ -38,9 +38,13 @@ curl -fsSL https://raw.githubusercontent.com/theurs/Yggdrasil-ng/master/contrib/
 | `--no-luci` | Do not install the LuCI web interface |
 | `--with-luci` | Force installing the LuCI web interface |
 | `--no-start` | Do not enable/start the service after installing |
+| `--no-kmod` | Do not auto-install `kmod-tun` when `/dev/net/tun` is missing |
+| `--no-firewall` | Do not auto-create the `fw4` `ygg` firewall zone |
 | `--version vX.Y.Z` | Install a specific release tag instead of `latest` |
 
 By default, the LuCI plugin is installed automatically **only if LuCI is detected on the router**.
+
+On `fw4` systems (OpenWrt 22.03+), `install.sh` automatically creates a `ygg` firewall zone attached directly via `list device 'ygg0'` (`input=ACCEPT`, `output=ACCEPT`, `forward=REJECT`, `masq=0`, `mtu_fix=0`) so only Yggdrasil's built-in `[firewall]` filters inbound mesh traffic. Do **not** create a `network.ygg` interface with `proto='none'`, because `netifd` strips the IPv6 address and `200::/7` route from `ygg0` on reload.
 
 ## Installed Files
 

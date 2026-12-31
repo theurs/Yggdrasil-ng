@@ -120,16 +120,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
 
         if command.eq_ignore_ascii_case("send") {
             if matches.free.len() != 3 {
-                eprintln!("Usage: yggdrasil send <path> <target>");
+                eprintln!("Usage: yggdrasil send <target> <path>  (or <path> <target>)");
                 std::process::exit(1);
             }
-            return yggdrasil::transfer::run_send(
-                &endpoint,
-                &matches.free[1],
-                &matches.free[2],
-            )
-            .await
-            .map_err(|e| e.into());
+            let (path, target) =
+                yggdrasil::transfer::order_send_args(&matches.free[1], &matches.free[2]);
+            return yggdrasil::transfer::run_send(&endpoint, path, target)
+                .await
+                .map_err(|e| e.into());
         }
 
         if command.eq_ignore_ascii_case("receive") || command.eq_ignore_ascii_case("recv") {
@@ -1670,7 +1668,7 @@ fn print_ctl_commands() {
     println!("  Path diagnostics:");
     println!("    getLookup key=<hex>, forceLookup key=<hex>");
     println!("  File transfer:");
-    println!("    send <PATH> <TARGET>  (send file/folder to Yggdrasil IPv6, hostname, or key)");
+    println!("    send <TARGET> <PATH>  (or <PATH> <TARGET>; IPv6, hostname, or key)");
     println!("    receive|recv [DIR] [-y]  (receive incoming file/folder into DIR or current dir)");
     println!("    sendbench <TARGET> [MB]  (in-memory transfer benchmark, default 2048 MiB)");
     println!("    recvbench                (discard sink for sendbench, no disk/SHA-256)");

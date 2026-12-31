@@ -1780,6 +1780,39 @@ fn parse_key_32(hex_str: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "invalid public key length".to_string())
 }
 
+#[cfg(any(feature = "ctl", test))]
+fn looks_like_transfer_target(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::Ipv6Addr>()
+        .map_or(false, |ip| crate::address::is_valid_address(&ip.octets()))
+}
+
+/// Accept both `send <path> <target>` and `send <target> <path>`.
+#[cfg(any(feature = "ctl", test))]
+pub fn order_send_args<'a>(first: &'a str, second: &'a str) -> (&'a str, &'a str) {
+    let first_exists = std::path::Path::new(first).exists();
+    let second_exists = std::path::Path::new(second).exists();
+    if first_exists && !second_exists {
+        return (first, second);
+    }
+    if !first_exists && second_exists {
+        return (second, first);
+    }
+    if looks_like_transfer_target(first) && !looks_like_transfer_target(second) {
+        (second, first)
+    } else {
+        (first, second)
+    }
+}
+
 #[cfg(feature = "ctl")]
 pub async fn run_send(endpoint: &str, path_str: &str, target: &str) -> Result<(), String> {
     let manifest = collect_manifest(std::path::Path::new(path_str))?;
@@ -2016,6 +2049,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
         self_addr,
         dest_dir.display()
     );
+    eprintln!("Send files with: yggdrasil send {} <path>", self_addr);
 
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
     let (data_tx, mut data_rx) = mpsc::channel::<DataFrame>(RELAY_CHAN_CAP * 2);
@@ -3206,5 +3240,22 @@ mod tests {
         assert_eq!(diag.fretx.load(std::sync::atomic::Ordering::Relaxed), 1);
         let seq0_count = sent.lock().unwrap().iter().filter(|&&s| s == 0).count();
         assert_eq!(seq0_count, 2, "expected 1 initial send + 1 fast retransmit");
+    }
+
+    #[test]
+    fn order_send_args_accepts_both_orders() {
+        let addr = "201:433d:ccbc:7601:8187:40d7:ca64:94ef";
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let missing = "__definitely_missing_ygg_send_test__";
+
+        assert_eq!(order_send_args(missing, addr), (missing, addr));
+        assert_eq!(order_send_args(addr, missing), (missing, addr));
+        assert_eq!(order_send_args(key, missing), (missing, key));
+        assert_eq!(order_send_args(missing, key), (missing, key));
+
+        // Existing path always wins regardless of position.
+        assert_eq!(order_send_args(addr, "."), (".", addr));
+        assert_eq!(order_send_args(".", addr), (".", addr));
+        assert_eq!(order_send_args("my_host", "."), (".", "my_host"));
     }
 }
