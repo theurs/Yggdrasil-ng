@@ -978,9 +978,21 @@ pub(crate) async fn peer_writer(
     // and make spurious disconnects on lossy paths more likely, not less. We
     // still answer immediately whenever we have nothing else to send.
     let mut keepalive_owed = false;
+    // Rate-limit reactive keepalives under load (still replies immediately when
+    // idle and well within peer_timeout, avoiding ~500-700 extra flushes/sec).
+    let keepalive_coalesce = (peer_timeout / 6).min(Duration::from_millis(250));
+    let mut last_send_at: Option<std::time::Instant> = None;
 
     loop {
         inc(&counters.writer_iters);
+        let idle_wait = if keepalive_owed {
+            last_send_at
+                .map(|t| keepalive_coalesce.saturating_sub(t.elapsed()))
+                .unwrap_or(Duration::ZERO)
+        } else {
+            IDLE_KEEPALIVE_INTERVAL
+        };
+        let mut keepalive_timer_fired = false;
         // ── Priority: protocol channel > traffic queue > idle keepalive ───
         //
         // `biased` ensures the protocol channel is always drained first.
@@ -995,19 +1007,24 @@ pub(crate) async fn peer_writer(
                 }
             },
             _ = traffic_notify.notified() => None,  // traffic queued
-            _ = tokio::time::sleep(IDLE_KEEPALIVE_INTERVAL) => {
-                // Idle timeout — send a keepalive to keep the connection alive
-                if !write_and_flush(peer_id, &mut conn_write, &keepalive_frame, &last_write).await {
-                    break;
+            _ = tokio::time::sleep(idle_wait) => {
+                if !keepalive_owed {
+                    // Idle timeout — send a keepalive to keep the connection alive
+                    if !write_and_flush(peer_id, &mut conn_write, &keepalive_frame, &last_write).await {
+                        break;
+                    }
+                    last_send_at = Some(std::time::Instant::now());
+                    counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
+                    inc(&counters.writer_flushes);
+                    inc(&counters.writer_keepalives_sent);
+                    inc(&counters.tx_frames[wire::PacketType::KeepAlive as usize]);
+                    add(&counters.tx_bytes, keepalive_frame.len() as u64);
+                    keepalive_owed = false;
+                    counters.keepalive_owed.store(false, Ordering::Relaxed);
+                    continue;
                 }
-                counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
-                inc(&counters.writer_flushes);
-                inc(&counters.writer_keepalives_sent);
-                inc(&counters.tx_frames[wire::PacketType::KeepAlive as usize]);
-                add(&counters.tx_bytes, keepalive_frame.len() as u64);
-                keepalive_owed = false;
-                counters.keepalive_owed.store(false, Ordering::Relaxed);
-                continue;
+                keepalive_timer_fired = true;
+                None
             },
         };
 
@@ -1063,6 +1080,7 @@ pub(crate) async fn peer_writer(
                         }
                     }
                     mark_written(&last_write);
+                    last_send_at = Some(std::time::Instant::now());
                     counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
                     inc(&counters.writer_flushes);
                     if let Some(p) = ptype {
@@ -1097,6 +1115,7 @@ pub(crate) async fn peer_writer(
                                     inc(&counters.writer_keepalive_loop_fail);
                                     break;
                                 }
+                                last_send_at = Some(std::time::Instant::now());
                                 counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
                                 inc(&counters.writer_flushes);
                                 if let Some(p) = peek_frame_type(&data) {
@@ -1146,6 +1165,7 @@ pub(crate) async fn peer_writer(
             }
             if drained.wrote {
                 mark_written(&last_write);
+                last_send_at = Some(std::time::Instant::now());
                 counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
                 inc(&counters.writer_flushes);
                 inc(&counters.writer_drain_batches);
@@ -1165,13 +1185,15 @@ pub(crate) async fn peer_writer(
             }
         }
 
-        // Nothing went out this iteration, so answer the peer explicitly.
-        // Skipped while the channel still holds frames: those are written on
-        // the very next iteration and serve as the answer themselves.
-        if keepalive_owed && rx.is_empty() {
+        // Nothing went out this iteration, so answer the peer explicitly once
+        // the coalescing gap has elapsed (or immediately if idle).
+        let keepalive_ready = keepalive_timer_fired
+            || last_send_at.map_or(true, |t| t.elapsed() >= keepalive_coalesce);
+        if keepalive_owed && rx.is_empty() && keepalive_ready {
             if !write_and_flush(peer_id, &mut conn_write, &keepalive_frame, &last_write).await {
                 break;
             }
+            last_send_at = Some(std::time::Instant::now());
             counters.last_write_ms.store(diag.uptime_ms(), Ordering::Relaxed);
             inc(&counters.writer_flushes);
             inc(&counters.writer_keepalives_sent);

@@ -381,6 +381,7 @@ struct SenderDiag {
     sack: ironwood::diag::AtomicU64,
     lz4: ironwood::diag::AtomicU64,
     raw: ironwood::diag::AtomicU64,
+    wait_us: ironwood::diag::AtomicU64,
 }
 
 #[cfg(feature = "ctl")]
@@ -767,8 +768,13 @@ where
             flush_frames().await?;
         }
 
+        let wait_started = Instant::now();
         tokio::select! {
             maybe_ack = ack_rx.recv() => {
+                diag.wait_us.fetch_add(
+                    wait_started.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let Some(ack) = maybe_ack else {
                     return Err("connection to daemon closed".to_string());
                 };
@@ -2250,6 +2256,443 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
                 fmt_bytes(total_size),
                 elapsed,
                 fmt_bytes((total_size as f64 / elapsed) as u64),
+                diag.format()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(feature = "ctl")]
+const BENCH_OFFER_NAME: &str = "__bench__";
+
+#[cfg(feature = "ctl")]
+struct BenchChunkSource {
+    remaining: u64,
+    pattern: Vec<u8>,
+}
+
+#[cfg(feature = "ctl")]
+impl BenchChunkSource {
+    fn new(total_bytes: u64) -> Self {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let pattern: Vec<u8> = (0..TRANSFER_CHUNK_SIZE)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        Self {
+            remaining: total_bytes,
+            pattern,
+        }
+    }
+}
+
+#[cfg(feature = "ctl")]
+impl ChunkSource for BenchChunkSource {
+    async fn next_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let take = self
+            .remaining
+            .min(max_len as u64)
+            .min(self.pattern.len() as u64) as usize;
+        self.remaining -= take as u64;
+        Ok(Some(self.pattern[..take].to_vec()))
+    }
+}
+
+/// Pure in-memory transfer benchmark (no disk I/O, no SHA-256, no LZ4).
+#[cfg(feature = "ctl")]
+pub async fn run_send_bench(endpoint: &str, target: &str, mb: u64) -> Result<(), String> {
+    if mb == 0 {
+        return Err("benchmark size must be > 0 MiB".to_string());
+    }
+    let total_size = mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| "benchmark size overflow".to_string())?;
+    let mut transfer_id: u64 = rand::random();
+    if transfer_id == 0 {
+        transfer_id = 1;
+    }
+
+    eprintln!(
+        "Bench: resolving {} for {} in-memory transfer (no disk, no SHA-256, no LZ4)...",
+        target,
+        fmt_bytes(total_size)
+    );
+    let req = serde_json::json!({
+        "request": "transferSend",
+        "arguments": {
+            "target": target,
+            "id": transfer_id,
+        },
+        "keepalive": false,
+    });
+    let (info, mut reader, writer) = connect_admin_transfer(endpoint, req).await?;
+    let peer_key_hex = info
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or("missing key in daemon response")?;
+    let peer_addr = info
+        .get("address")
+        .and_then(|v| v.as_str())
+        .unwrap_or(target)
+        .to_string();
+    let peer_key = parse_key_32(peer_key_hex)?;
+
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let (ack_tx, mut ack_rx) = mpsc::channel::<AckFrame>(128);
+    let (sig_tx, mut sig_rx) = mpsc::channel::<TransferSignal>(32);
+
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let Ok(Some((kind, frame))) = read_ipc_frame(&mut reader).await else {
+                break;
+            };
+            if frame.len() < 32 || &frame[..32] != &peer_key[..] {
+                continue;
+            }
+            let body = &frame[32..];
+            match kind {
+                IPC_FRAME_SIGNAL => {
+                    if let Ok(sig) = serde_json::from_slice::<TransferSignal>(body) {
+                        let _ = sig_tx.send(sig).await;
+                    }
+                }
+                IPC_FRAME_DATA => {
+                    if let Some(ack) = decode_ack_frame(body) {
+                        let _ = ack_tx.try_send(ack);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let offer = TransferSignal::Offer {
+        id: transfer_id,
+        name: BENCH_OFFER_NAME.to_string(),
+        is_dir: false,
+        file_count: 1,
+        total_size,
+        codecs: vec![],
+    };
+
+    eprintln!(
+        "Waiting for {} (run `yggdrasil recvbench` on target)...",
+        peer_addr
+    );
+    let offer_deadline = std::time::Instant::now() + TRANSFER_OFFER_TIMEOUT;
+    let mut accepted = false;
+    while std::time::Instant::now() < offer_deadline {
+        {
+            let mut w = writer.lock().await;
+            send_ipc_signal(&mut *w, &peer_key, &offer).await?;
+        }
+        let wait = tokio::time::sleep(TRANSFER_OFFER_RETRY);
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                let mut w = writer.lock().await;
+                let _ = send_ipc_signal(&mut *w, &peer_key, &TransferSignal::Cancel { id: transfer_id }).await;
+                relay_task.abort();
+                return Err("cancelled".to_string());
+            }
+            sig = sig_rx.recv() => match sig {
+                Some(TransferSignal::Accept { id, .. }) if id == transfer_id => {
+                    accepted = true;
+                    break;
+                }
+                Some(TransferSignal::Reject { id, reason }) if id == transfer_id => {
+                    relay_task.abort();
+                    return Err(reason.unwrap_or_else(|| "rejected by receiver".to_string()));
+                }
+                Some(TransferSignal::Cancel { id }) if id == transfer_id => {
+                    relay_task.abort();
+                    return Err("cancelled by receiver".to_string());
+                }
+                None => {
+                    relay_task.abort();
+                    return Err("connection to daemon closed".to_string());
+                }
+                _ => {}
+            },
+            _ = &mut wait => {}
+        }
+    }
+    if !accepted {
+        let mut w = writer.lock().await;
+        let _ = send_ipc_signal(&mut *w, &peer_key, &TransferSignal::Cancel { id: transfer_id }).await;
+        relay_task.abort();
+        return Err("timed out waiting for receiver to accept".to_string());
+    }
+
+    let started = std::time::Instant::now();
+    let diag = Arc::new(SenderDiag::default());
+    let diag_p = diag.clone();
+    let mut src = BenchChunkSource::new(total_size);
+    let progress = make_progress_printer("Bench TX", format!("{} MiB", mb), total_size, move || {
+        diag_p.format()
+    });
+    let writer_c = writer.clone();
+    let res = tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            let mut w = writer.lock().await;
+            let _ = send_ipc_signal(&mut *w, &peer_key, &TransferSignal::Cancel { id: transfer_id }).await;
+            Err("cancelled".to_string())
+        }
+        r = send_stream_reliable(
+            transfer_id,
+            false,
+            &mut src,
+            move |frame| {
+                let writer_c = writer_c.clone();
+                async move {
+                    let mut w = writer_c.lock().await;
+                    write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &peer_key, &frame).await?;
+                    w.flush().await.map_err(|e| format!("ipc flush: {}", e))
+                }
+            },
+            || async { Ok(()) },
+            &mut ack_rx,
+            &mut sig_rx,
+            &diag,
+            progress,
+        ) => r,
+    };
+
+    relay_task.abort();
+    eprintln!();
+    match res {
+        Ok(_) => {
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let wait_pct = (diag.wait_us.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / (started.elapsed().as_micros().max(1) as f64)
+                * 100.0)
+                .min(100.0);
+            eprintln!(
+                "Bench TX done: {} in {:.1}s ({}/s, window_wait={:.1}%) {}.",
+                fmt_bytes(total_size),
+                elapsed,
+                fmt_bytes((total_size as f64 / elapsed) as u64),
+                wait_pct,
+                diag.format()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Sink receiver for `sendbench` (drops payload in memory, no disk I/O or SHA-256).
+#[cfg(feature = "ctl")]
+pub async fn run_receive_bench(endpoint: &str) -> Result<(), String> {
+    let req = serde_json::json!({
+        "request": "transferReceive",
+        "arguments": {},
+        "keepalive": false,
+    });
+    let (info, mut reader, writer) = connect_admin_transfer(endpoint, req).await?;
+    let self_addr = info
+        .get("self_address")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    eprintln!("Bench RX waiting on {} (discarding to memory)...", self_addr);
+
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let (data_tx, mut data_rx) = mpsc::channel::<DataFrame>(RELAY_CHAN_CAP * 2);
+    let (sig_tx, mut sig_rx) = mpsc::channel::<([u8; 32], TransferSignal)>(32);
+    let diag = Arc::new(ReceiverDiag::default());
+    let diag_r = diag.clone();
+
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let Ok(Some((kind, frame))) = read_ipc_frame(&mut reader).await else {
+                break;
+            };
+            if frame.len() < 32 {
+                continue;
+            }
+            let mut from_key = [0u8; 32];
+            from_key.copy_from_slice(&frame[..32]);
+            let body = &frame[32..];
+            match kind {
+                IPC_FRAME_SIGNAL => {
+                    if let Ok(sig) = serde_json::from_slice::<TransferSignal>(body) {
+                        let _ = sig_tx.send((from_key, sig)).await;
+                    }
+                }
+                IPC_FRAME_DATA => match decode_data_frame_with(body, false) {
+                    Some(df) => {
+                        if data_tx.send(df).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        diag_r.bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                _ => {}
+            }
+        }
+    });
+
+    let (sender_key, transfer_id, total_size) = loop {
+        let (from_key, sig) = tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                relay_task.abort();
+                return Err("cancelled".to_string());
+            }
+            item = sig_rx.recv() => match item {
+                Some(v) => v,
+                None => {
+                    relay_task.abort();
+                    return Err("connection to daemon closed".to_string());
+                }
+            }
+        };
+        let TransferSignal::Offer {
+            id,
+            name,
+            total_size,
+            ..
+        } = sig
+        else {
+            continue;
+        };
+        if name != BENCH_OFFER_NAME {
+            let mut w = writer.lock().await;
+            let _ = send_ipc_signal(
+                &mut *w,
+                &from_key,
+                &TransferSignal::Reject {
+                    id,
+                    reason: Some("receiver is in recvbench mode".to_string()),
+                },
+            )
+            .await;
+            continue;
+        }
+        eprintln!(
+            "Accepting bench {} from {}...",
+            fmt_bytes(total_size),
+            crate::address::addr_for_key(&from_key)
+        );
+        break (from_key, id, total_size);
+    };
+
+    {
+        let mut w = writer.lock().await;
+        send_ipc_signal(
+            &mut *w,
+            &sender_key,
+            &TransferSignal::Accept {
+                id: transfer_id,
+                codec: None,
+            },
+        )
+        .await?;
+    }
+
+    let started = std::time::Instant::now();
+    let (ordered_tx, mut ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW * 2);
+    let writer_ack = writer.clone();
+    let diag_net = diag.clone();
+    let recv_net_task = tokio::spawn(async move {
+        recv_stream_reliable(transfer_id, &mut data_rx, ordered_tx, &diag_net, move |ack| {
+            let writer_ack = writer_ack.clone();
+            async move {
+                let mut w = writer_ack.lock().await;
+                write_ipc_frame_parts(&mut *w, IPC_FRAME_DATA, &sender_key, &ack).await?;
+                w.flush().await.map_err(|e| format!("ipc flush: {}", e))
+            }
+        })
+        .await
+    });
+
+    let diag_p = diag.clone();
+    let progress = make_progress_printer("Bench RX", fmt_bytes(total_size), total_size, move || {
+        diag_p.format()
+    });
+    let sink_res = tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            let mut w = writer.lock().await;
+            let _ = send_ipc_signal(&mut *w, &sender_key, &TransferSignal::Cancel { id: transfer_id }).await;
+            Err("cancelled".to_string())
+        }
+        maybe_sig = async {
+            loop {
+                match sig_rx.recv().await {
+                    Some((k, TransferSignal::Cancel { id })) if k == sender_key && id == transfer_id => {
+                        return Err("bench cancelled by sender".to_string());
+                    }
+                    None => {
+                        return Err("connection to daemon closed".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        } => maybe_sig,
+        r = async {
+            let mut received = 0u64;
+            while received < total_size {
+                let Some(chunk) = ordered_rx.recv().await else {
+                    return Err("unexpected end of bench stream".to_string());
+                };
+                received = received.saturating_add(chunk.len() as u64);
+                progress(received);
+            }
+            Ok(received)
+        } => r,
+    };
+
+    drop(ordered_rx);
+    match &sink_res {
+        Ok(_) => {
+            let done = TransferSignal::Done {
+                id: transfer_id,
+                ok: true,
+                error: None,
+            };
+            for i in 0..2 {
+                {
+                    let mut w = writer.lock().await;
+                    let _ = send_ipc_signal(&mut *w, &sender_key, &done).await;
+                }
+                if i == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                }
+            }
+        }
+        Err(err) => {
+            let done = TransferSignal::Done {
+                id: transfer_id,
+                ok: false,
+                error: Some(err.clone()),
+            };
+            let mut w = writer.lock().await;
+            let _ = send_ipc_signal(&mut *w, &sender_key, &done).await;
+        }
+    }
+
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), recv_net_task).await;
+    relay_task.abort();
+    eprintln!();
+
+    match sink_res {
+        Ok(bytes) => {
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            eprintln!(
+                "Bench RX done: {} in {:.1}s ({}/s) {}.",
+                fmt_bytes(bytes),
+                elapsed,
+                fmt_bytes((bytes as f64 / elapsed) as u64),
                 diag.format()
             );
             Ok(())

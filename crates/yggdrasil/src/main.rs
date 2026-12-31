@@ -144,6 +144,29 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| e.into());
         }
 
+        if command.eq_ignore_ascii_case("sendbench") {
+            if !(2..=3).contains(&matches.free.len()) {
+                eprintln!("Usage: yggdrasil sendbench <target> [mb]");
+                std::process::exit(1);
+            }
+            let mb: u64 = match matches.free.get(2) {
+                Some(s) => s.strip_prefix("mb=").unwrap_or(s).parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid size '{}' (expected integer MiB)", s);
+                    std::process::exit(1);
+                }),
+                None => 2048,
+            };
+            return yggdrasil::transfer::run_send_bench(&endpoint, &matches.free[1], mb)
+                .await
+                .map_err(|e| e.into());
+        }
+
+        if command.eq_ignore_ascii_case("recvbench") {
+            return yggdrasil::transfer::run_receive_bench(&endpoint)
+                .await
+                .map_err(|e| e.into());
+        }
+
         // Parse key=value arguments
         let mut arguments = serde_json::Map::new();
         let is_logs_cmd = command.eq_ignore_ascii_case("log") || command.eq_ignore_ascii_case("logs");
@@ -1649,4 +1672,6 @@ fn print_ctl_commands() {
     println!("  File transfer:");
     println!("    send <PATH> <TARGET>  (send file/folder to Yggdrasil IPv6, hostname, or key)");
     println!("    receive|recv [DIR] [-y]  (receive incoming file/folder into DIR or current dir)");
+    println!("    sendbench <TARGET> [MB]  (in-memory transfer benchmark, default 2048 MiB)");
+    println!("    recvbench                (discard sink for sendbench, no disk/SHA-256)");
 }
