@@ -58,6 +58,8 @@ const ACK_COALESCE_COUNT: u32 = 4;
 #[cfg(any(feature = "ctl", test))]
 const ACK_COALESCE_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 #[cfg(feature = "ctl")]
+const RECV_ORDERED_CHAN_CAP: usize = 256; // ~12 MiB buffer before disk backpressure pauses ACKs
+#[cfg(feature = "ctl")]
 const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
 #[cfg(all(test, not(feature = "ctl")))]
 const FILE_IO_BUF_SIZE: usize = 1024 * 1024;
@@ -2192,7 +2194,7 @@ pub async fn run_receive(endpoint: &str, out_dir: &str, auto_yes: bool) -> Resul
     }
 
     let started = std::time::Instant::now();
-    let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(TRANSFER_WINDOW * 2);
+    let (ordered_tx, ordered_rx) = mpsc::channel::<Vec<u8>>(RECV_ORDERED_CHAN_CAP);
     let writer_ack = writer.clone();
     let diag_net = diag.clone();
     let recv_net_task = tokio::spawn(async move {

@@ -220,8 +220,9 @@ yggdrasil getTree
 - `dumplogs [file=<PATH>]` - Print or save current node state plus logs since last restart
 
 *File transfer (in-band over the encrypted session, no extra ports needed):*
-- `send <PATH> <TARGET>` - Send a file or folder to a Yggdrasil IPv6 address, hostname resolving to `200::/8`, or 64-hex public key (automatic per-chunk LZ4 compression with bypass for incompressible data)
-- `receive [DIR] [-y]` (alias: `recv`) - Wait for and save an incoming file or folder into `DIR` (default: current directory); `-y` skips the `[y/N]` prompt. Collisions append a `(1)` suffix
+- `send <TARGET> <PATH>` (or `<PATH> <TARGET>`) - Send a file or folder to a Yggdrasil IPv6 address, hostname resolving to `200::/8`, or 64-hex public key (automatic per-chunk LZ4 compression with bypass for incompressible data; growing files in folders send the initial snapshot, vanished/shrunk/unreadable files are skipped with a summary)
+- `receive [DIR] [-y]` (alias: `recv`) - Wait for and save an incoming file or folder into `DIR` (default: current directory), printing a ready-to-copy `yggdrasil send <addr> <path>` command; `-y` skips the `[y/N]` prompt. Collisions append a `(1)` suffix
+- `sendbench <TARGET> [MB]` / `recvbench` - In-memory transfer benchmark (no disk I/O, SHA-256, or LZ4; default 2048 MiB)
 
 By default, control commands connect to `tcp://localhost:9001`. You can specify a different address:
 
